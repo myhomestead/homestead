@@ -2,55 +2,37 @@
 const examples = [
   {
     domain: 'Finance',
-    title: 'Expense App + Agent',
-    badge: 'Runnable 60s demo',
-    prompt: "Process today's submitted receipts.",
-    outcomes: [
-      { tag: 'Auto', kind: 'auto', text: 'Categorized $18 coffee receipt immediately and synced to the app.' },
-      { tag: 'Approval', kind: 'approval', text: 'Held $1,850 laptop for Finance, then Pull Worker paid on sign-off.' },
-      { tag: 'Redacted', kind: 'protected', text: 'Internal audit notes stayed visible to Finance UI, stripped from MCP.' },
-    ],
+    title: 'Expense approval',
+    badge: '60s runnable demo',
+    desc: 'Categorize small receipts automatically, keep internal audit notes hidden from agents, and hold large purchases for Finance sign-off before triggering a payout worker.',
     href: '/docs/expense-approval-agent/',
-    linkLabel: 'Read & run the 60s walkthrough →',
-    external: false,
+    linkLabel: 'Run the 60s walkthrough →',
   },
   {
     domain: 'Support',
-    title: 'Support Desk + Refund Agent',
-    prompt: "Resolve today's duplicate-charge tickets.",
-    outcomes: [
-      { tag: 'Auto', kind: 'auto', text: 'Linked customer order and drafted grounded reply in shared collections.' },
-      { tag: 'Approval', kind: 'approval', text: 'Queued $140 refund via action_refund for Support Lead review.' },
-      { tag: 'Redacted', kind: 'protected', text: 'Payment method tokens never leave SQLite or reach the model.' },
-    ],
+    title: 'Customer refunds',
+    desc: 'Let support agents link orders and draft replies directly in your collections while routing actual refunds through an approval-gated custom action.',
     href: '/docs/hooks-and-actions/',
-    linkLabel: 'See how Custom Actions work →',
-    external: false,
+    linkLabel: 'See custom actions →',
   },
   {
     domain: 'DevOps',
-    title: 'Release Tracker + Agent',
-    prompt: 'Prepare and ship v2.4 to production.',
-    outcomes: [
-      { tag: 'Auto', kind: 'auto', text: 'Updated staging checklist and assembled release notes over MCP.' },
-      { tag: 'Approval', kind: 'approval', text: 'Paused production promotion for on-call SRE sign-off.' },
-      { tag: 'Scoped', kind: 'protected', text: 'Attenuated device token cannot delete history or edit grants.' },
-    ],
+    title: 'Production releases',
+    desc: 'Automate staging checklists and release notes with a scoped agent token while requiring an on-call human approval before promoting to production.',
     href: '/docs/permissions-v2/',
-    linkLabel: 'Explore scoped agent grants →',
-    external: false,
+    linkLabel: 'Explore permissions →',
   },
 ];
 
 const serveCmd = 'homestead serve --open';
 ---
 
-<section id="use-cases" class="section-block is-tinted">
+<section id="examples" class="section-block is-tinted">
   <div class="wrap">
     <div class="section-head-left">
-      <h2 class="section-title">Apps and agent workflows built on Homestead.</h2>
+      <h2 class="section-title">Built for real workflows.</h2>
       <p class="section-lead">
-        Store your collections, users, files, and Pull Workers in one SQLite backend — and let connected agents handle routine work while pausing high-stakes actions for human sign-off.
+        Store your app's data in SQLite and let agents handle routine work while humans sign off on high-stakes actions.
       </p>
     </div>
 
@@ -64,27 +46,8 @@ const serveCmd = 'homestead serve --open';
             </div>
             {item.badge && <span class="example-badge">{item.badge}</span>}
           </div>
-
-          <div class="example-prompt">
-            <span class="example-prompt-caret" aria-hidden="true">›</span>
-            <span>"{item.prompt}"</span>
-          </div>
-
-          <ul class="simple-usecase-rules">
-            {item.outcomes.map((row) => (
-              <li>
-                <span class={`rule-tag is-${row.kind === 'protected' ? 'blocked' : row.kind}`}>{row.tag}</span>
-                <span>{row.text}</span>
-              </li>
-            ))}
-          </ul>
-
-          <a
-            class="simple-usecase-link"
-            href={item.href}
-            target={item.external ? '_blank' : undefined}
-            rel={item.external ? 'noreferrer' : undefined}
-          >
+          <p class="example-desc">{item.desc}</p>
+          <a class="simple-usecase-link" href={item.href}>
             {item.linkLabel}
           </a>
         </article>
@@ -98,12 +61,11 @@ const serveCmd = 'homestead serve --open';
     <div>
       <h2 class="section-title">100% open source. One SQLite file you own.</h2>
       <p class="section-lead">
-        Self-host Homestead as a single Rust binary, run the macOS menu-bar app, or embed it in your own Rust server.
+        Self-host Homestead as a single Rust binary, run the macOS menu-bar app, or embed it in your own server.
       </p>
       <div class="closing-actions">
         <a class="btn btn-primary btn-lg" href="/docs/getting-started/">Get started</a>
-        <a class="btn btn-secondary btn-lg" href="/llms.txt" target="_blank" rel="noreferrer">Docs for agents (llms.txt)</a>
-        <a class="btn btn-secondary btn-lg" href="https://github.com/myhomestead/homestead" target="_blank" rel="noreferrer">Star on GitHub</a>
+        <a class="btn btn-secondary btn-lg" href="https://github.com/myhomestead/homestead" target="_blank" rel="noreferrer">View on GitHub</a>
       </div>
     </div>
 

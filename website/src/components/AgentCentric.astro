@@ -1,298 +1,172 @@
 ---
-const quickstarts = [
-  {
-    id: 'server',
-    label: 'Start server',
-    cmd: 'homestead serve --open',
-  },
+const tabs = [
   {
     id: 'sdk',
-    label: 'JS / TS SDK',
-    cmd: 'const hs = createClient({ url: "http://localhost:8787", token });',
+    label: 'App SDK',
+    filename: 'app.ts',
+    code: `import { createClient } from "@myhomestead/sdk";
+
+const hs = createClient({
+  url: "http://localhost:8787",
+  token: process.env.HOMESTEAD_TOKEN,
+});
+
+// Create, query, and subscribe in real time
+await hs.collection("projects").create({
+  name: "Mobile app",
+  status: "active",
+});
+
+const active = await hs.collection("projects").list({
+  filter: 'status == "active"',
+});
+
+hs.collection("projects").watch((ev) => {
+  console.log(ev.op, ev.record);
+});`,
   },
   {
     id: 'mcp',
-    label: 'Claude Code MCP',
-    cmd: 'claude mcp add --transport http homestead http://localhost:8787/mcp',
+    label: 'Connect MCP',
+    filename: 'terminal',
+    code: `# 1. Start Homestead locally
+homestead serve --open
+
+# 2. Connect Claude Code, Cursor, or any MCP client
+claude mcp add --transport http homestead \\
+  http://localhost:8787/mcp
+
+# Routine writes commit immediately (200 OK).
+# High-stakes writes pause as a Proposal (202 Accepted)
+# and wake the agent over SSE once a human approves.`,
   },
   {
-    id: 'demo',
-    label: '60s Agent Demo',
-    cmd: 'cargo build -p homestead --bin homestead && node examples/expense-approval-agent/demo.mjs',
+    id: 'policy',
+    label: 'Approval Rule',
+    filename: 'expenses.policy.json',
+    code: `{
+  "default_posture": "owner_and_grants",
+  "update": {
+    "require_proposal":
+      "actor.is_agent && next.amount > 100"
+  },
+  "delete": {
+    "require_proposal": "actor.is_agent"
+  },
+  "fields": {
+    "internal_audit_note": {
+      "read": "!actor.is_agent",
+      "write": "!actor.is_agent"
+    }
+  }
+}`,
   },
 ];
 ---
 
-<section id="for-agents" class="section-block is-tinted">
-  <div class="wrap">
-    <div class="section-head-center">
-      <h2 class="section-title">One policy kernel for apps and agents.</h2>
+<section id="how-it-works" class="section-block">
+  <div class="wrap showcase-split">
+    <div class="showcase-copy">
+      <h2 class="section-title">Simple for your app. Safe for your agents.</h2>
       <p class="section-lead">
-        Define collections and tri-state CEL rules once. Routine app and agent writes commit automatically, sensitive fields stay redacted, and risky mutations wait for human approval.
+        Define your collections and rules once. Your frontend SDK and connected AI agents work against the exact same database and guardrails.
       </p>
-    </div>
 
-    <div class="flow-grid">
-      <article class="flow-card">
-        <div class="flow-card-head">
-          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-            <path d="m12 3 8 4.5-8 4.5-8-4.5L12 3Z" />
-            <path d="m4 12 8 4.5 8-4.5" />
-            <path d="m4 16.5 8 4.5 8-4.5" />
+      <ul class="showcase-points">
+        <li>
+          <svg class="icon-ok" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M20 6 9 17l-5-5" />
           </svg>
-          <span>App or agent sends a write</span>
-        </div>
-        <div class="flow-card-body">
-          <p class="flow-card-desc">
-            Whether a call arrives via AEP REST, <code>@myhomestead/sdk</code>, or <code>/mcp</code>, it enters the exact same pipeline with verified actor identity.
-          </p>
-          <div class="request-inner-card">
-            <div class="request-inner-title">Update project status</div>
-            <div class="request-inner-meta">
-              <div><strong>Surface:</strong> <code>PATCH /v1/projects/p_01f3e9</code> or MCP <code>update_record</code></div>
-              <div><strong>Actor:</strong> <code>actor.is_agent == true</code></div>
-              <div><strong>Change:</strong> <code>status</code> → <code>"active"</code></div>
-            </div>
+          <div>
+            <strong>Routine writes run automatically</strong>
+            <span>Standard app updates and low-risk agent edits commit straight to SQLite.</span>
           </div>
-        </div>
-      </article>
-
-      <div class="flow-arrow" aria-hidden="true">
-        <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-          <path d="M5 12h14M13 6l6 6-6 6" />
-        </svg>
-      </div>
-
-      <article class="flow-card">
-        <div class="flow-card-head">
-          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-            <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10Z" />
-            <path d="m9 12 2 2 4-4" />
+        </li>
+        <li>
+          <svg class="icon-ok" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M20 6 9 17l-5-5" />
           </svg>
-          <span>Homestead checks CEL rules</span>
-        </div>
-        <div class="flow-card-body">
-          <p class="flow-card-desc">
-            Every request evaluates Permissions v2 tri-state CEL. Click an outcome to preview:
-          </p>
-          <div class="policy-options" role="group" aria-label="Choose policy outcome">
-            <button type="button" class="policy-option" data-policy-mode="allow" aria-pressed="false">
-              <span class="policy-radio" aria-hidden="true"></span>
-              <span class="policy-option-copy">
-                <span class="policy-option-title">Allow</span>
-                <span class="policy-option-desc">Commit routine updates immediately</span>
-                <code class="policy-cel-chip">allow: is_owner(actor, record)</code>
-              </span>
-            </button>
-            <button type="button" class="policy-option" data-policy-mode="propose" aria-pressed="true">
-              <span class="policy-radio" aria-hidden="true"></span>
-              <span class="policy-option-copy">
-                <span class="policy-option-title">Require approval</span>
-                <span class="policy-option-desc">Stage as a proposal for human review</span>
-                <code class="policy-cel-chip">require_proposal: actor.is_agent &amp;&amp; "status" in changed_fields</code>
-              </span>
-            </button>
-            <button type="button" class="policy-option" data-policy-mode="deny" aria-pressed="false">
-              <span class="policy-radio" aria-hidden="true"></span>
-              <span class="policy-option-copy">
-                <span class="policy-option-title">Deny</span>
-                <span class="policy-option-desc">Block write or hide restricted fields</span>
-                <code class="policy-cel-chip">fields.internal_notes.write: "!actor.is_agent"</code>
-              </span>
-            </button>
+          <div>
+            <strong>Sensitive fields stay hidden</strong>
+            <span>Private notes and secrets are stripped from agent reads before leaving the server.</span>
           </div>
-        </div>
-      </article>
-
-      <div class="flow-arrow" aria-hidden="true">
-        <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-          <path d="M5 12h14M13 6l6 6-6 6" />
-        </svg>
-      </div>
-
-      <article class="flow-card" aria-live="polite">
-        <div class="flow-card-head">
-          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-            <circle cx="12" cy="8" r="4" />
-            <path d="M5 20a7 7 0 0 1 14 0" />
+        </li>
+        <li>
+          <svg class="icon-ok" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M20 6 9 17l-5-5" />
           </svg>
-          <span id="flow-step3-title">A person decides</span>
-        </div>
-        <div class="flow-card-body">
-          <div class="outcome-panel" data-outcome-panel="propose">
-            <p class="flow-card-desc">
-              Staged as a pending proposal linked to an AEP-151 Operation. Waiting apps and MCP agents wake over SSE once decided.
-            </p>
-            <div class="proposal-box" style="margin-top: 12px;">
-              <div class="proposal-box-head">
-                <div class="proposal-box-title">Pending proposal</div>
-                <span class="http-badge is-202">202 Accepted</span>
-              </div>
-              <div class="proposal-diff-inline">
-                <div class="diff-chip">draft</div>
-                <div style="color: var(--ink-muted); font-weight: 600;" aria-hidden="true">→</div>
-                <div class="diff-chip is-after">active</div>
-              </div>
-              <div class="drawer-actions" style="margin-top: 12px;">
-                <span class="drawer-btn" style="display: inline-flex; align-items: center; justify-content: center;">Reject</span>
-                <span class="drawer-btn is-approve" style="display: inline-flex; align-items: center; justify-content: center;">Approve</span>
-              </div>
-            </div>
+          <div>
+            <strong>Risky changes wait for a human</strong>
+            <span>High-stakes writes pause in the review inbox and wake the waiting agent over SSE.</span>
           </div>
+        </li>
+      </ul>
 
-          <div class="outcome-panel" data-outcome-panel="allow" hidden>
-            <p class="flow-card-desc">
-              Routine changes commit straight to SQLite, enqueue <code>after_*</code> Pull Workers atomically, and stream to connected apps.
-            </p>
-            <div class="proposal-box" style="margin-top: 12px;">
-              <div class="proposal-box-head">
-                <div class="proposal-box-title">Committed immediately</div>
-                <span class="http-badge is-200">200 OK</span>
-              </div>
-              <pre class="outcome-code"><code>&#123; "path": "projects/p_01f3e9", "status": "active" &#125;</code></pre>
-            </div>
-          </div>
-
-          <div class="outcome-panel" data-outcome-panel="deny" hidden>
-            <p class="flow-card-desc">
-              Blocked before touching SQLite. Agents can never approve their own proposals or read redacted fields via filters or search.
-            </p>
-            <div class="proposal-box" style="margin-top: 12px;">
-              <div class="proposal-box-head">
-                <div class="proposal-box-title">Action blocked</div>
-                <span class="http-badge is-403">403 Forbidden</span>
-              </div>
-              <pre class="outcome-code"><code>&#123; "status": 403, "title": "Permission denied" &#125;</code></pre>
-            </div>
-          </div>
-        </div>
-      </article>
-    </div>
-
-    <div class="pillars-strip">
-      <div class="pillar-item">
-        <span class="pillar-icon" aria-hidden="true">
-          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
-            <path d="M12 22v-5M9 8V2M15 8V2" />
-            <path d="M18 8v5a6 6 0 0 1-12 0V8Z" />
-          </svg>
-        </span>
-        <div>
-          <h3>Define once, serve REST &amp; MCP</h3>
-          <p>Every collection automatically gets AEP CRUD, live OpenAPI 3.1, TypeScript types, SSE streams, and Streamable HTTP MCP tools with zero-polling wakeup.</p>
-        </div>
-      </div>
-
-      <div class="pillar-item">
-        <span class="pillar-icon" aria-hidden="true">
-          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
-            <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10Z" />
-            <path d="m9 12 2 2 4-4" />
-          </svg>
-        </span>
-        <div>
-          <h3>Agent identity &amp; field redaction</h3>
-          <p>Server-enforced <code>actor.is_agent</code> hides internal notes and secrets across MCP, REST, search, and streams — plus <code>tokens:attenuate</code> for subagents.</p>
-        </div>
-      </div>
-
-      <div class="pillar-item">
-        <span class="pillar-icon" aria-hidden="true">
-          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
-            <path d="M6 3v12" />
-            <circle cx="18" cy="6" r="3" />
-            <circle cx="6" cy="18" r="3" />
-            <path d="M18 9a9 9 0 0 1-9 9" />
-          </svg>
-        </span>
-        <div>
-          <h3>Pull Workers &amp; one audit trail</h3>
-          <p>Run lifecycle hooks and typed Custom Actions in any language — callable by both your app SDK and MCP agents — with one unified history.</p>
-        </div>
+      <div class="showcase-links">
+        <a class="text-link" href="/docs/aep-client-sdk/">Read the SDK guide →</a>
+        <a class="text-link" href="/docs/agents/">Explore MCP &amp; approvals →</a>
       </div>
     </div>
 
-    <div class="quickstart-bar">
-      <div class="qs-bar-head">
-        <div class="qs-tabs" role="tablist" aria-label="Quickstart commands">
-          {quickstarts.map((item, idx) => (
+    <div class="code-showcase-card">
+      <div class="code-showcase-head">
+        <div class="code-tabs" role="tablist" aria-label="Homestead code examples">
+          {tabs.map((tab, i) => (
             <button
               type="button"
               role="tab"
-              class="qs-tab"
-              aria-selected={idx === 0 ? 'true' : 'false'}
-              data-qs-tab={item.id}
-              data-qs-cmd={item.cmd}
+              class="code-tab"
+              aria-selected={i === 0 ? 'true' : 'false'}
+              data-code-tab={tab.id}
             >
-              {item.label}
+              {tab.label}
             </button>
           ))}
         </div>
-        <a class="qs-llms-link" href="/llms.txt" target="_blank" rel="noreferrer">
-          Coding agent docs (<code>llms.txt</code>) →
-        </a>
+        <button type="button" class="inline-copy-btn" id="copy-showcase-code">Copy</button>
       </div>
-      <div class="qs-code-row">
-        <code id="qs-active-cmd">{quickstarts[0].cmd}</code>
-        <button type="button" class="inline-copy-btn" id="copy-qs-inline" data-copy={quickstarts[0].cmd}>
-          Copy
-        </button>
-      </div>
+
+      {tabs.map((tab, i) => (
+        <div class="code-panel" data-code-panel={tab.id} hidden={i !== 0}>
+          <pre><code>{tab.code}</code></pre>
+        </div>
+      ))}
     </div>
   </div>
 </section>
 
 <script>
-  const policyBtns = document.querySelectorAll('[data-policy-mode]');
-  const outcomePanels = document.querySelectorAll('[data-outcome-panel]');
-  const step3Title = document.getElementById('flow-step3-title');
+  const codeTabs = document.querySelectorAll<HTMLButtonElement>('[data-code-tab]');
+  const codePanels = document.querySelectorAll<HTMLElement>('[data-code-panel]');
+  const copyCodeBtn = document.getElementById('copy-showcase-code');
 
-  const titles: Record<string, string> = {
-    allow: 'Change runs immediately',
-    propose: 'A person decides',
-    deny: 'Request is blocked',
-  };
+  function getActiveCode(): string {
+    const visible = Array.from(codePanels).find((p) => !p.hidden);
+    return visible?.querySelector('code')?.textContent ?? '';
+  }
 
-  policyBtns.forEach((btn) => {
-    btn.addEventListener('click', () => {
-      const mode = btn.getAttribute('data-policy-mode') || 'propose';
-      policyBtns.forEach((other) => other.setAttribute('aria-pressed', String(other === btn)));
-      outcomePanels.forEach((panel) => {
-        (panel as HTMLElement).hidden = panel.getAttribute('data-outcome-panel') !== mode;
-      });
-      if (step3Title && titles[mode]) {
-        step3Title.textContent = titles[mode];
-      }
-    });
-  });
-
-  const qsTabs = document.querySelectorAll<HTMLButtonElement>('[data-qs-tab]');
-  const qsCode = document.getElementById('qs-active-cmd');
-  const copyQsBtn = document.getElementById('copy-qs-inline');
-
-  qsTabs.forEach((tab) => {
+  codeTabs.forEach((tab) => {
     tab.addEventListener('click', () => {
-      const cmd = tab.getAttribute('data-qs-cmd') || '';
-      qsTabs.forEach((other) => other.setAttribute('aria-selected', String(other === tab)));
-      if (qsCode) qsCode.textContent = cmd;
-      if (copyQsBtn) {
-        copyQsBtn.setAttribute('data-copy', cmd);
-        copyQsBtn.textContent = 'Copy';
-      }
+      const id = tab.getAttribute('data-code-tab');
+      codeTabs.forEach((other) => other.setAttribute('aria-selected', String(other === tab)));
+      codePanels.forEach((panel) => {
+        panel.hidden = panel.getAttribute('data-code-panel') !== id;
+      });
+      if (copyCodeBtn) copyCodeBtn.textContent = 'Copy';
     });
   });
 
-  copyQsBtn?.addEventListener('click', async () => {
-    const text = copyQsBtn.getAttribute('data-copy');
+  copyCodeBtn?.addEventListener('click', async () => {
+    const text = getActiveCode();
     if (!text) return;
     try {
       await navigator.clipboard.writeText(text);
-      copyQsBtn.textContent = 'Copied';
+      copyCodeBtn.textContent = 'Copied';
       setTimeout(() => {
-        copyQsBtn.textContent = 'Copy';
+        copyCodeBtn.textContent = 'Copy';
       }, 1800);
     } catch {
-      copyQsBtn.textContent = 'Copy failed';
+      copyCodeBtn.textContent = 'Failed';
     }
   });
 </script>

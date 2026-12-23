@@ -1,44 +1,44 @@
 ---
 const features = [
   {
-    title: 'SQLite, AEP REST & OpenAPI',
-    desc: 'Define collections once for standard AEP CRUD, CEL filtering, :batchGet, ?expand=, hybrid FTS5 + semantic search, live OpenAPI 3.1, and TypeScript typegen.',
+    title: 'SQLite database & API',
+    desc: 'Dynamic collections, instant REST API, search, and real-time sync.',
     href: '/docs/aep-client-sdk/',
   },
   {
-    title: 'Auth v2 & Scoped Grants',
-    desc: 'Isolated superusers, built-in users, WebAuthn passkeys, OAuth 2.1, device flow, and tokens:attenuate for minting narrower subagent tokens.',
+    title: 'Authentication',
+    desc: 'Built-in users, passkeys, OAuth 2.1, and scoped tokens for apps and agents.',
     href: '/docs/auth-v2/',
   },
   {
-    title: 'Tri-State CEL & Proposals',
-    desc: 'Row and field-level CEL policies with !actor.is_agent redaction, 202 Accepted AEP-151 Operations, policies:explain, and a built-in Review Inbox UI.',
+    title: 'File storage',
+    desc: 'Store and serve media alongside records with per-file access rules.',
+    href: '/docs/aep-client-sdk/',
+  },
+  {
+    title: 'Rules & approvals',
+    desc: 'Allow routine writes, hide sensitive fields, and hold risky agent changes for review.',
     href: '/docs/access-and-proposals/',
   },
   {
-    title: 'Native MCP Server',
-    desc: 'Streamable HTTP /mcp with 22 built-in tools, dynamic Custom Actions, and live SSE resource subscriptions for Claude Code, Cursor, and custom agents.',
+    title: 'Native MCP server',
+    desc: 'Connect Claude Code, Cursor, or custom agents to /mcp with zero glue code.',
     href: '/docs/agents/',
   },
   {
-    title: 'Pull Workers & Custom Actions',
-    desc: 'Run before_*/after_* lifecycle hooks and typed domain actions in any language with zero open ports, transactional outbox retries, and automatic MCP exposure.',
+    title: 'Hooks & workers',
+    desc: 'Run background jobs and custom actions in any language with automatic retries.',
     href: '/docs/hooks-and-actions/',
-  },
-  {
-    title: 'Audit Trail & Encrypted Backups',
-    desc: 'Full record revisions, proposal history, worker invocation logs, and encrypted deduplicated snapshots with emergency recovery keys.',
-    href: '/docs/backups/',
   },
 ];
 ---
 
-<section id="features" class="section-block">
+<section id="features" class="section-block is-tinted">
   <div class="wrap">
     <div class="section-head-left">
-      <h2 class="section-title">Everything your app and agents need in one binary.</h2>
+      <h2 class="section-title">Everything in one SQLite binary.</h2>
       <p class="section-lead">
-        Define schemas and policies once in SQLite — serve your web/mobile SDK, REST clients, Pull Workers, and MCP agents from the same source of truth.
+        One self-hosted backend shared by your web apps, SDKs, and connected agents.
       </p>
     </div>
 

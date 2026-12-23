@@ -2,14 +2,14 @@
 import '../styles/site.css';
 import SiteHeader from '../components/SiteHeader.astro';
 import HeroConsole from '../components/HeroConsole.astro';
-import AgentCentric from '../components/AgentCentric.astro';
 import FeatureGrid from '../components/FeatureGrid.astro';
+import AgentCentric from '../components/AgentCentric.astro';
 import UseCases from '../components/UseCases.astro';
 import SiteFooter from '../components/SiteFooter.astro';
 
 const pageTitle = 'Homestead | A backend built for apps and agents';
 const pageDescription =
-  'Homestead is an open source, self-hosted Backend-as-a-Service built for apps and AI agents with SQLite, MCP, CEL permissions, and human-in-the-loop approvals.';
+  'Homestead is an open source, self-hosted Backend-as-a-Service built for apps and AI agents with SQLite, auth, file storage, MCP, and human-in-the-loop approvals.';
 const canonicalUrl = new URL(Astro.url.pathname, Astro.site ?? 'https://myhomestead.dev').toString();
 const ogImageUrl = new URL('/og-card.png', Astro.site ?? 'https://myhomestead.dev').toString();
 ---
@@ -40,8 +40,8 @@ const ogImageUrl = new URL('/og-card.png', Astro.site ?? 'https://myhomestead.de
   <SiteHeader />
   <main>
     <HeroConsole />
-    <AgentCentric />
     <FeatureGrid />
+    <AgentCentric />
     <UseCases />
   </main>
   <SiteFooter />
