@@ -2327,7 +2327,7 @@ function buildClientCore({
     throw new HomesteadError(412, "Precondition failed", "mutate exceeded maxRetries");
   }
 
-  async function searchRecords(q, opts = {}) {
+  function buildSearchParams(q, opts = {}) {
     const params = new URLSearchParams();
     if (typeof q === "string") params.set("q", q);
     const colls = opts.collections || opts.collection;
@@ -2340,8 +2340,47 @@ function buildClientCore({
     if (typeof maxPage === "number" && maxPage > 0) {
       params.set("max_page_size", String(maxPage));
     }
+    if (typeof opts.filter === "string" && opts.filter.trim()) {
+      params.set("filter", opts.filter.trim());
+    }
+    const mode = opts.mode ?? opts.search_mode ?? opts.searchMode;
+    if (typeof mode === "string" && mode.trim()) {
+      params.set("mode", mode.trim());
+    }
+    if (Array.isArray(opts.fields) && opts.fields.length > 0) {
+      params.set("fields", opts.fields.join(","));
+    } else if (typeof opts.fields === "string" && opts.fields.trim()) {
+      params.set("fields", opts.fields.trim());
+    }
+    if (opts.recency_boost === true || opts.recencyBoost === true) {
+      params.set("recency_boost", "true");
+    }
+    return params;
+  }
+
+  async function searchRecordsDetailed(q, opts = {}) {
+    const params = buildSearchParams(q, opts);
     const res = await request("GET", `search?${params.toString()}`);
-    return res && Array.isArray(res.results) ? res.results : [];
+    return {
+      results: res && Array.isArray(res.results) ? res.results : [],
+      mode_used: res && typeof res.mode_used === "string" ? res.mode_used : "fts",
+    };
+  }
+
+  async function searchRecords(q, opts = {}) {
+    const res = await searchRecordsDetailed(q, opts);
+    return res.results;
+  }
+
+  async function reindexSearch(opts = {}) {
+    const body = {};
+    if (typeof opts.collection === "string" && opts.collection.trim()) {
+      body.collection = opts.collection.trim();
+    }
+    if (opts.force === true) {
+      body.force = true;
+    }
+    return request("POST", "search:reindex", body);
   }
 
   async function cachedMetaRequest(metaKey, path) {
@@ -3617,6 +3656,8 @@ function buildClientCore({
     },
     openapi: () => request("GET", "openapi.json"),
     search: searchRecords,
+    searchDetailed: searchRecordsDetailed,
+    reindexSearch,
     collection: collectionHandle,
     parent: parentScope,
     // Polymorphic AEP-122 path shortcuts

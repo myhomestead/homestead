@@ -34,6 +34,7 @@ pub mod ops;
 pub mod permissions;
 pub mod preprocess;
 pub mod proposals;
+pub mod search;
 pub mod serve;
 pub mod sync;
 
@@ -73,6 +74,7 @@ pub fn router_shared(hub: Arc<Hub>) -> Router {
     if tokio::runtime::Handle::try_current().is_ok() {
         backups::start(hub.clone());
         hooks_runtime::start(hub.clone());
+        search::SearchIndexer::start(hub.clone());
         let startup_hooks = hub.extensions.take_startup_hooks();
         if !startup_hooks.is_empty() {
             let hb = HomesteadHandle { hub: hub.clone() };
@@ -120,6 +122,7 @@ pub fn router_shared(hub: Arc<Hub>) -> Router {
         .route("/v1/ai/capabilities", get(ai::get_capabilities))
         .route("/v1/ai:generate", post(ai::post_generate))
         .route("/v1/search", get(search_records))
+        .route("/v1/search:reindex", post(reindex_search))
         .route("/v1/operations", get(proposals::list_operations))
         .route(
             "/v1/operations/{id}",
@@ -791,19 +794,38 @@ pub fn ok_json(value: impl serde::Serialize) -> ApiResult {
 struct SearchQuery {
     q: Option<String>,
     collection: Option<String>,
+    filter: Option<String>,
+    mode: Option<String>,
+    fields: Option<String>,
+    #[serde(default)]
+    recency_boost: bool,
     max_page_size: Option<usize>,
 }
 
 async fn search_records(
     State(hub): State<AppState>,
     Auth(who): Auth,
+    headers: HeaderMap,
     Query(q): Query<SearchQuery>,
 ) -> ApiResult {
-    let query = q.q.as_deref().unwrap_or("").trim();
+    let query = q.q.as_deref().unwrap_or("").trim().to_string();
+    let mode = search::SearchMode::parse(q.mode.as_deref())?;
     if query.is_empty() {
-        return ok_json(json!({ "results": [] }));
+        return ok_json(json!({
+            "results": [],
+            "mode_used": if mode == search::SearchMode::Semantic { "semantic" } else { "fts" }
+        }));
     }
     let collections: Option<Vec<String>> = q.collection.as_deref().and_then(|raw| {
+        let list: Vec<String> = raw
+            .split(',')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .collect();
+        (!list.is_empty()).then_some(list)
+    });
+    let fields: Option<Vec<String>> = q.fields.as_deref().and_then(|raw| {
         let list: Vec<String> = raw
             .split(',')
             .map(str::trim)
@@ -815,10 +837,64 @@ async fn search_records(
     let limit = q
         .max_page_size
         .unwrap_or(homestead_core::search::DEFAULT_SEARCH_LIMIT);
-    let results = hub
-        .store
-        .search(&who, query, collections.as_deref(), limit)?;
-    ok_json(json!({ "results": results }))
+    let actor = auth::actor_from_headers(&hub, &headers, &who)?;
+    let hub_bg = hub.clone();
+    let req = search::SearchRequest {
+        query,
+        collections,
+        filter: q.filter,
+        mode,
+        limit,
+        fields,
+        recency_boost: q.recency_boost,
+    };
+    let resp = tokio::task::spawn_blocking(move || {
+        search::execute_search(&hub_bg, &who, Some(&actor), req)
+    })
+    .await
+    .map_err(|e| ApiError(Error::Internal(format!("search task failed: {e}"))))??;
+    ok_json(resp)
+}
+
+#[derive(Deserialize, Default)]
+struct ReindexRequest {
+    collection: Option<String>,
+    #[serde(default)]
+    force: bool,
+}
+
+async fn reindex_search(
+    State(hub): State<AppState>,
+    Auth(who): Auth,
+    headers: HeaderMap,
+    body: axum::body::Bytes,
+) -> ApiResult {
+    let actor = auth::actor_from_headers(&hub, &headers, &who)?;
+    if !actor.is_superuser || actor.is_agent {
+        return Err(ApiError(Error::PermissionDenied(
+            "only direct superusers can trigger search reindexing".into(),
+        )));
+    }
+    let req: ReindexRequest = if body.is_empty() {
+        ReindexRequest::default()
+    } else {
+        serde_json::from_slice(&body)
+            .map_err(|e| ApiError(Error::invalid(format!("invalid JSON body: {e}"))))?
+    };
+    let collection = req
+        .collection
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let force = req.force;
+    let hub_bg = hub.clone();
+    let report =
+        tokio::task::spawn_blocking(move || search::reindex(&hub_bg, collection.as_deref(), force))
+            .await
+            .map_err(|e| ApiError(Error::Internal(format!("reindex task failed: {e}"))))??;
+    hub.store.log_auth(&who.path(), "search.reindex", "search")?;
+    ok_json(report)
 }
 
 async fn list_types(State(hub): State<AppState>, Auth(_): Auth) -> ApiResult {

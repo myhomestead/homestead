@@ -1685,12 +1685,14 @@ mod tests {
                             kind: Kind::String,
                             required: true,
                             description: String::new(),
+                            searchable: None,
                         },
                         Field {
                             name: "done".into(),
                             kind: Kind::Bool,
                             required: false,
                             description: String::new(),
+                            searchable: None,
                         },
                     ],
                     policy: Some(CollectionPolicy::agent_safe_default()),
@@ -2062,6 +2064,7 @@ mod tests {
                         kind: Kind::String,
                         required: true,
                         description: String::new(),
+                        searchable: None,
                     }],
                     policy: Some(CollectionPolicy {
                         create: Some(VerbPolicy {
@@ -2115,6 +2118,7 @@ mod tests {
                             kind: Kind::String,
                             required: true,
                             description: String::new(),
+                            searchable: None,
                         }],
                         policy: None,
                     },
@@ -2129,6 +2133,7 @@ mod tests {
                             kind: Kind::String,
                             required: true,
                             description: String::new(),
+                            searchable: None,
                         }],
                         policy: Some(CollectionPolicy {
                             update: Some(VerbPolicy {

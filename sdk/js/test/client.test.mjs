@@ -844,3 +844,37 @@ test("nested collections: parent-scoped CRUD, AEP-159 wildcards, expand=parent, 
   );
 });
 
+test("searchDetailed and reindexSearch send hybrid, filter, fields, recency_boost params", async () => {
+  const fetch = fakeFetch([
+    [
+      200,
+      {
+        results: [{ path: "memories/m1", collection: "memories", score: 0.91, match_source: "hybrid" }],
+        mode_used: "hybrid",
+      },
+    ],
+    [200, { fts_indexed: 3, embeddings_indexed: 2, embeddings_skipped: 1, model_id: "nomic-embed" }],
+  ]);
+  const hs = createClient({ url: "http://localhost:8787", token: "t", fetch });
+
+  const resp = await hs.searchDetailed("auth migration", {
+    collections: ["memories", "decisions"],
+    filter: 'project == "homestead"',
+    mode: "hybrid",
+    fields: ["title", "project"],
+    recencyBoost: true,
+    limit: 10,
+  });
+  assert.equal(resp.mode_used, "hybrid");
+  assert.equal(resp.results.length, 1);
+  assert.equal(
+    fetch.calls[0].url,
+    "http://localhost:8787/v1/search?q=auth+migration&collection=memories%2Cdecisions&max_page_size=10&filter=project+%3D%3D+%22homestead%22&mode=hybrid&fields=title%2Cproject&recency_boost=true",
+  );
+
+  const report = await hs.reindexSearch({ collection: "memories", force: true });
+  assert.equal(report.fts_indexed, 3);
+  assert.equal(fetch.calls[1].method, "POST");
+  assert.equal(fetch.calls[1].url, "http://localhost:8787/v1/search:reindex");
+  assert.deepEqual(JSON.parse(fetch.calls[1].body), { collection: "memories", force: true });
+});

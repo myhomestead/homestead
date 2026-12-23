@@ -23,7 +23,8 @@ Collections & Data:
   homestead collection update <name> [--fields <json>] [--type-name <singular>] [--description <text>]
   homestead collection delete <name> [--force]
   homestead query <collection> [--parent <parent>] [--filter <cel>] [--order-by <field>] [--limit <n>] [--json]
-  homestead search <query> [--collection <name>] [--limit <n>] [--json]
+  homestead search <query> [--collection <name>] [--filter <cel>] [--mode auto|hybrid|fts|semantic] [--fields <f1,f2>] [--recency-boost] [--limit <n>] [--json]
+  homestead search reindex [--collection <name>] [--force]
 
 Client SDK & OpenAPI:
   homestead typegen [--out <file>]
@@ -540,13 +541,38 @@ async fn main() {
             println!("{}", serde_json::to_string_pretty(&res).unwrap_or_default());
         }
         "search" => {
-            let q = positional
-                .get(1)
-                .unwrap_or_else(|| fail("usage: homestead search <query>"));
-            let limit: usize = flag("--limit").and_then(|n| n.parse().ok()).unwrap_or(25);
-            let res = client::search_records(&client(), q, flag("--collection").as_deref(), limit)
+            if positional.get(1).map(|s| s.as_str()) == Some("reindex") {
+                let res = client::reindex_search(
+                    &client(),
+                    flag("--collection").as_deref(),
+                    has("--force"),
+                )
                 .unwrap_or_else(|e| fail(e));
-            println!("{}", serde_json::to_string_pretty(&res).unwrap_or_default());
+                println!("{}", serde_json::to_string_pretty(&res).unwrap_or_default());
+            } else {
+                let q = positional
+                    .get(1)
+                    .unwrap_or_else(|| fail("usage: homestead search <query> | homestead search reindex"));
+                let limit: usize = flag("--limit").and_then(|n| n.parse().ok()).unwrap_or(25);
+                let coll = flag("--collection");
+                let filt = flag("--filter");
+                let mode = flag("--mode");
+                let fields = flag("--fields");
+                let res = client::search_records_with_params(
+                    &client(),
+                    q,
+                    &client::SearchRecordsParams {
+                        collection: coll.as_deref(),
+                        filter: filt.as_deref(),
+                        mode: mode.as_deref(),
+                        fields: fields.as_deref(),
+                        recency_boost: has("--recency-boost"),
+                        limit,
+                    },
+                )
+                .unwrap_or_else(|e| fail(e));
+                println!("{}", serde_json::to_string_pretty(&res).unwrap_or_default());
+            }
         }
         "typegen" => {
             let dts = client()

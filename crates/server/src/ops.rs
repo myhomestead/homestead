@@ -365,24 +365,32 @@ pub fn list_with_actor(
         .to_ascii_lowercase();
 
     let mut res = hub.store.list(collection, &params)?;
-    // Hybrid semantic + FTS5 Reciprocal Rank Fusion when `embed` tier is active
-    // and no explicit CEL filter or pagination cursor would be bypassed.
+    // Hybrid semantic + FTS5 Reciprocal Rank Fusion when `embed` tier is active,
+    // supporting CEL `filter` and full Permissions v2 grants on page 1.
     if let Some(ref query) = search_q {
-        if params.filter.is_none()
-            && params.page_token.is_none()
+        if params.page_token.is_none()
             && matches!(search_mode.as_str(), "auto" | "hybrid" | "semantic")
         {
             let page_cap = params
                 .max_page_size
                 .unwrap_or(homestead_core::store::DEFAULT_PAGE_SIZE)
                 .clamp(1, homestead_core::store::MAX_PAGE_SIZE) as usize;
-            if let Ok((model_id, qvec)) = crate::ai::AiService::embed_text(hub, who, query) {
-                if let Ok(sem_hits) = hub.store.semantic_search(
-                    collection,
-                    params.owners.as_deref(),
+            let parsed_filter = match params
+                .filter
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                Some(f) => homestead_core::filter::parse(f)?,
+                None => None,
+            };
+            if let Ok((model_id, qvec)) = crate::ai::AiService::embed_text_for_search(hub, who, query) {
+                let colls = [collection.to_string()];
+                if let Ok(sem_hits) = hub.store.semantic_search_collections(
+                    &colls,
                     &model_id,
                     &qvec,
-                    50,
+                    (page_cap * 4).clamp(50, 200),
                 ) {
                     if !sem_hits.is_empty() {
                         let fts_paths: Vec<String> = if search_mode == "semantic" {
@@ -433,6 +441,12 @@ pub fn list_with_actor(
                                             &rec,
                                         )
                                         .unwrap_or(rec);
+                                    if let Some(ref expr) = parsed_filter {
+                                        let doc = redacted.to_json();
+                                        if !homestead_core::filter::eval(expr, &doc) {
+                                            continue;
+                                        }
+                                    }
                                     merged.push(redacted);
                                 }
                             }
@@ -609,7 +623,7 @@ pub async fn create_in_parent_or_propose(
         Some(&outbox_ctx),
     )?;
     note(hub, who, collection, true);
-    maybe_index_embedding(hub, who, &res);
+    maybe_index_embedding(hub, &res);
     hub.extensions.fire_after_change(
         hub,
         crate::library::RecordEvent {
@@ -714,7 +728,7 @@ fn create_in_parent_inner(
         who.acting_person().as_deref(),
     )?;
     note(hub, who, collection, true);
-    maybe_index_embedding(hub, who, &res);
+    maybe_index_embedding(hub, &res);
     let actor = match actor_override {
         Some(a) => a.clone(),
         None => hub
@@ -736,62 +750,12 @@ fn create_in_parent_inner(
     Ok(res)
 }
 
-fn embedding_text_for(res: &Resource) -> String {
-    let mut parts = Vec::new();
-    for key in [
-        "title",
-        "name",
-        "merchant_or_org",
-        "doc_type",
-        "custom_type",
-        "summary",
-        "notes",
-        "description",
-        "extracted_text",
-    ] {
-        if let Some(s) = res.data.get(key).and_then(Value::as_str) {
-            let t = s.trim();
-            if !t.is_empty() {
-                parts.push(t.to_string());
-            }
-        }
-    }
-    if let Some(tags) = res.data.get("tags").and_then(Value::as_array) {
-        let joined: Vec<&str> = tags.iter().filter_map(Value::as_str).collect();
-        if !joined.is_empty() {
-            parts.push(joined.join(" "));
-        }
-    }
-    let combined = parts.join("\n");
-    if combined.len() > 8000 {
-        combined.chars().take(8000).collect()
-    } else {
-        combined
-    }
+pub(crate) fn maybe_index_embedding_pub(hub: &Hub, _who: &Principal, res: &Resource) {
+    maybe_index_embedding(hub, res);
 }
 
-pub(crate) fn maybe_index_embedding_pub(hub: &Hub, who: &Principal, res: &Resource) {
-    maybe_index_embedding(hub, who, res);
-}
-
-fn maybe_index_embedding(hub: &Hub, who: &Principal, res: &Resource) {
-    let text = embedding_text_for(res);
-    if text.is_empty() {
-        return;
-    }
-    if let Ok((model_id, vec)) = crate::ai::AiService::embed_text(hub, who, &text) {
-        use sha2::{Digest, Sha256};
-        let digest = Sha256::digest(text.as_bytes());
-        let hash: String = digest.iter().map(|b| format!("{b:02x}")).collect();
-        let _ = hub.store.upsert_record_embedding(
-            &res.path(),
-            &res.collection,
-            &res.owner,
-            &model_id,
-            &hash,
-            &vec,
-        );
-    }
+fn maybe_index_embedding(hub: &Hub, res: &Resource) {
+    hub.search_indexer.enqueue(hub, &res.path());
 }
 
 pub fn update(
@@ -970,7 +934,7 @@ pub async fn update_by_path_or_propose(
         Some(&outbox_ctx),
     )?;
     note(hub, who, collection, true);
-    maybe_index_embedding(hub, who, &res);
+    maybe_index_embedding(hub, &res);
     hub.extensions.fire_after_change(
         hub,
         crate::library::RecordEvent {
@@ -1039,7 +1003,7 @@ fn update_by_path_inner(
         who.acting_person().as_deref(),
     )?;
     note(hub, who, &res.collection, true);
-    maybe_index_embedding(hub, who, &res);
+    maybe_index_embedding(hub, &res);
     let actor = match actor_override {
         Some(a) => a.clone(),
         None => hub
@@ -1259,6 +1223,7 @@ pub fn undelete_by_path_or_propose(
                 who.acting_person().as_deref(),
             )?;
             note(hub, who, collection, true);
+            maybe_index_embedding(hub, &res);
             let actor = match actor_override {
                 Some(a) => a.clone(),
                 None => hub
@@ -1413,6 +1378,7 @@ pub fn undelete_with_version_and_depth(
         who.acting_person().as_deref(),
     )?;
     note(hub, who, &res.collection, true);
+    maybe_index_embedding(hub, &res);
     let actor = hub
         .store
         .actor_context(who)

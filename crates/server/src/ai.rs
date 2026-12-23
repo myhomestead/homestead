@@ -2121,7 +2121,41 @@ pub struct AiService;
 impl AiService {
     /// Computes the caller's live AI capabilities, respecting scopes (`ai:use`,
     /// `ai:vision` + `blobs:read`), per-app `local_only` lock, and remaining daily quota.
-    /// Computes an embedding vector using the Homestead's `embed` tier (Task 29),
+    /// Returns the active embedding model identifier if the `embed` tier is configured
+    /// (or `"sandbox_stub"` in stub sandbox mode).
+    pub fn active_embed_model(hub: &Hub) -> Option<String> {
+        if matches!(hub.sandbox_ai_mode(), SandboxAiMode::Stub) {
+            return Some("sandbox_stub".into());
+        }
+        let settings = hub.store.ai_settings().ok()?;
+        let target = resolve_tier_target_from_store(&settings, &hub.store, "embed", true).ok()?;
+        Some(match target {
+            ResolvedTarget::Local { model, .. } | ResolvedTarget::Cloud { model, .. } => model,
+        })
+    }
+
+    /// System-authority embedding call used by Homestead's background search indexer
+    /// and `POST /v1/search:reindex`. Decoupled from caller `ai:use` app scopes.
+    pub fn embed_text_system(
+        hub: &Hub,
+        text: &str,
+    ) -> std::result::Result<(String, Vec<f32>), AiError> {
+        Self::embed_text_internal(hub, None, "system/search-indexer", text, false)
+    }
+
+    /// Query-time embedding call for hybrid/semantic search. Does not require the
+    /// caller to carry an explicit `ai:use` scope, while still enforcing per-app
+    /// `local_only` locks against cloud providers.
+    pub fn embed_text_for_search(
+        hub: &Hub,
+        principal: &Principal,
+        text: &str,
+    ) -> std::result::Result<(String, Vec<f32>), AiError> {
+        let actor = principal.path();
+        Self::embed_text_internal(hub, Some(principal), &actor, text, false)
+    }
+
+    /// Computes an embedding vector using the Homestead's `embed` tier,
     /// enforcing `ai:use` scope, `local_only` locks, daily quotas, audit logging,
     /// and API-key redaction, while providing deterministic sandbox stub vectors.
     pub fn embed_text(
@@ -2129,13 +2163,26 @@ impl AiService {
         principal: &Principal,
         text: &str,
     ) -> std::result::Result<(String, Vec<f32>), AiError> {
+        let actor = principal.path();
+        Self::embed_text_internal(hub, Some(principal), &actor, text, true)
+    }
+
+    fn embed_text_internal(
+        hub: &Hub,
+        principal: Option<&Principal>,
+        actor: &str,
+        text: &str,
+        require_ai_scope: bool,
+    ) -> std::result::Result<(String, Vec<f32>), AiError> {
         let started = Instant::now();
-        if let Principal::App { .. } = principal {
-            if !principal.has_exact_scope("ai:use") {
-                return Err(AiError::PermissionDenied(format!(
-                    "{} needs the ai:use scope for AI embeddings",
-                    principal.path()
-                )));
+        if require_ai_scope {
+            if let Some(p @ Principal::App { .. }) = principal {
+                if !p.has_exact_scope("ai:use") {
+                    return Err(AiError::PermissionDenied(format!(
+                        "{} needs the ai:use scope for AI embeddings",
+                        p.path()
+                    )));
+                }
             }
         }
         let trimmed = text.trim();
@@ -2149,13 +2196,12 @@ impl AiService {
         let settings = hub.store.ai_settings()?;
         let target = resolve_tier_target_from_store(&settings, &hub.store, "embed", true)?;
         let provider_kind = target.provider_kind();
-        let actor = principal.path();
         let today = utc_today();
-        let app_quota_id = if let Principal::App { id, .. } = principal {
+        let app_quota_id = if let Some(Principal::App { id, .. }) = principal {
             let policy = hub.store.app_ai_policy(id)?;
             if policy.local_only && provider_kind == "cloud" {
                 let _ = hub.store.log_ai_access(
-                    &actor,
+                    actor,
                     "embed",
                     provider_kind,
                     0,
@@ -2168,38 +2214,42 @@ impl AiService {
                     "app is restricted to local AI only; cloud embed tier blocked".into(),
                 ));
             }
-            let is_cloud = provider_kind == "cloud";
-            let call_limit = policy.daily_call_limit.unwrap_or(if is_cloud {
-                settings.default_daily_calls_cloud
+            if require_ai_scope {
+                let is_cloud = provider_kind == "cloud";
+                let call_limit = policy.daily_call_limit.unwrap_or(if is_cloud {
+                    settings.default_daily_calls_cloud
+                } else {
+                    settings.default_daily_calls_local
+                });
+                let token_limit = if is_cloud {
+                    Some(
+                        policy
+                            .daily_token_limit
+                            .unwrap_or(settings.default_daily_tokens_cloud),
+                    )
+                } else {
+                    policy.daily_token_limit
+                };
+                if let Err(err) =
+                    hub.store
+                        .check_and_reserve_ai_quota(id, &today, call_limit, token_limit)
+                {
+                    let _ = hub.store.log_ai_access(
+                        actor,
+                        "embed",
+                        provider_kind,
+                        0,
+                        0,
+                        0,
+                        started.elapsed().as_millis() as u64,
+                        "quota_exceeded",
+                    );
+                    return Err(AiError::QuotaExceeded(err.to_string()));
+                }
+                Some(id.clone())
             } else {
-                settings.default_daily_calls_local
-            });
-            let token_limit = if is_cloud {
-                Some(
-                    policy
-                        .daily_token_limit
-                        .unwrap_or(settings.default_daily_tokens_cloud),
-                )
-            } else {
-                policy.daily_token_limit
-            };
-            if let Err(err) =
-                hub.store
-                    .check_and_reserve_ai_quota(id, &today, call_limit, token_limit)
-            {
-                let _ = hub.store.log_ai_access(
-                    &actor,
-                    "embed",
-                    provider_kind,
-                    0,
-                    0,
-                    0,
-                    started.elapsed().as_millis() as u64,
-                    "quota_exceeded",
-                );
-                return Err(AiError::QuotaExceeded(err.to_string()));
+                None
             }
-            Some(id.clone())
         } else {
             None
         };
@@ -2232,7 +2282,7 @@ impl AiService {
             Err(e) => {
                 let msg = sanitize_ureq_error(e, api_key.as_deref());
                 let _ = hub.store.log_ai_access(
-                    &actor,
+                    actor,
                     "embed",
                     provider_kind,
                     0,
@@ -2274,7 +2324,7 @@ impl AiService {
             let _ = hub.store.add_ai_token_usage(aid, &today, est_tokens, 0);
         }
         let _ = hub.store.log_ai_access(
-            &actor,
+            actor,
             "embed",
             provider_kind,
             0,
@@ -3270,6 +3320,7 @@ pub async fn patch_settings(
     let saved = hub.store.set_ai_settings(&next, key_ref)?;
     hub.store
         .log_auth(&who.path(), "ai_settings.update", "homestead/ai-settings")?;
+    hub.search_indexer.request_backfill();
     ok_json(settings_response(&hub, &saved)?)
 }
 

@@ -208,9 +208,15 @@ pub fn build_openapi_with_automation(
             "properties": {
                 "path": { "type": "string" },
                 "collection": { "type": "string" },
+                "id": { "type": "string" },
+                "owner": { "type": "string" },
                 "title": { "type": "string" },
                 "snippet": { "type": "string" },
-                "score": { "type": "number" }
+                "rank": { "type": "number" },
+                "score": { "type": "number" },
+                "match_source": { "type": "string", "enum": ["fts", "semantic", "hybrid"] },
+                "update_time": { "type": "string", "format": "date-time" },
+                "fields": { "type": "object" }
             },
             "required": ["path", "collection"]
         }),
@@ -1008,11 +1014,15 @@ pub fn build_openapi_with_automation(
         json!({
             "get": {
                 "operationId": "search_records",
-                "summary": "Global SQLite FTS5 search across permitted collections",
+                "summary": "Hybrid full-text (FTS5) + semantic search across permitted collections",
                 "tags": ["platform"],
                 "parameters": [
                     { "name": "q", "in": "query", "required": true, "schema": { "type": "string" } },
                     { "name": "collection", "in": "query", "description": "Comma-separated collection names.", "schema": { "type": "string" } },
+                    { "name": "filter", "in": "query", "description": "Optional AEP-160 CEL filter.", "schema": { "type": "string" } },
+                    { "name": "mode", "in": "query", "description": "Search mode: auto, hybrid, fts, or semantic.", "schema": { "type": "string", "enum": ["auto", "hybrid", "fts", "semantic"] } },
+                    { "name": "fields", "in": "query", "description": "Comma-separated field names to project onto each hit.", "schema": { "type": "string" } },
+                    { "name": "recency_boost", "in": "query", "description": "Apply a mild recency tie-breaker favoring newer records.", "schema": { "type": "boolean" } },
                     { "name": "max_page_size", "in": "query", "schema": { "type": "integer" } }
                 ],
                 "responses": {
@@ -1023,9 +1033,54 @@ pub fn build_openapi_with_automation(
                                 "schema": {
                                     "type": "object",
                                     "properties": {
-                                        "results": { "type": "array", "items": { "$ref": "#/components/schemas/SearchHit" } }
+                                        "results": { "type": "array", "items": { "$ref": "#/components/schemas/SearchHit" } },
+                                        "mode_used": { "type": "string", "enum": ["fts", "hybrid", "semantic"] }
                                     },
-                                    "required": ["results"]
+                                    "required": ["results", "mode_used"]
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }),
+    );
+
+    paths.insert(
+        "/v1/search:reindex".into(),
+        json!({
+            "post": {
+                "operationId": "reindex_search",
+                "summary": "Rebuild FTS5 index and refresh semantic embeddings (direct superusers only)",
+                "tags": ["platform"],
+                "requestBody": {
+                    "required": false,
+                    "content": {
+                        "application/json": {
+                            "schema": {
+                                "type": "object",
+                                "properties": {
+                                    "collection": { "type": "string" },
+                                    "force": { "type": "boolean" }
+                                }
+                            }
+                        }
+                    }
+                },
+                "responses": {
+                    "200": {
+                        "description": "Reindex counts.",
+                        "content": {
+                            "application/json": {
+                                "schema": {
+                                    "type": "object",
+                                    "properties": {
+                                        "fts_indexed": { "type": "integer" },
+                                        "embeddings_indexed": { "type": "integer" },
+                                        "embeddings_skipped": { "type": "integer" },
+                                        "model_id": { "type": ["string", "null"] }
+                                    },
+                                    "required": ["fts_indexed", "embeddings_indexed", "embeddings_skipped"]
                                 }
                             }
                         }

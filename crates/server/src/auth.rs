@@ -136,6 +136,7 @@ pub struct Hub {
     tools_tx: tokio::sync::watch::Sender<u64>,
     pub(crate) mcp_sessions: crate::mcp::McpSessions,
     pub hooks: std::sync::Arc<crate::hooks_runtime::HookRuntime>,
+    pub search_indexer: std::sync::Arc<crate::search::SearchIndexer>,
     pub extensions: std::sync::Arc<crate::library::ExtensionRegistry>,
 }
 
@@ -199,6 +200,7 @@ impl Hub {
             tools_tx,
             mcp_sessions: crate::mcp::McpSessions::default(),
             hooks,
+            search_indexer: std::sync::Arc::new(crate::search::SearchIndexer::new()),
             extensions: std::sync::Arc::new(crate::library::ExtensionRegistry::default()),
         };
         Ok(hub)
