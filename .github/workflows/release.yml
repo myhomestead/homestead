@@ -130,7 +130,9 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: cli-${{ matrix.target }}
-          path: dist/homestead-*.*
+          path: |
+            dist/*.tar.gz
+            dist/*.zip
 
   publish-docker:
     name: Publish Docker image (GHCR)
@@ -237,6 +239,7 @@ jobs:
       - name: Download all release artifacts
         uses: actions/download-artifact@v4
         with:
+          pattern: cli-*
           path: release-assets
           merge-multiple: true
 
