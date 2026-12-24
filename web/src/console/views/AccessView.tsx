@@ -24,6 +24,14 @@ import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
+import {
+  Select,
+  SelectContent,
+  SelectGroup,
+  SelectItem,
+  SelectTrigger,
+  SelectValue,
+} from "@/components/ui/select";
 import { Skeleton } from "@/components/ui/skeleton";
 import { Alert, AlertDescription } from "@/components/ui/alert";
 
@@ -420,14 +428,20 @@ export function AccessView() {
                           onChange={(e) => setMemberSubject(e.target.value)}
                           className="h-8 flex-1 min-w-40 font-mono text-xs"
                         />
-                        <select
+                        <Select
                           value={memberRole}
-                          onChange={(e) => setMemberRole(e.target.value as "member" | "manager")}
-                          className="h-8 rounded-md border border-input bg-background px-2 text-xs"
+                          onValueChange={(v) => setMemberRole(v as "member" | "manager")}
                         >
-                          <option value="member">member</option>
-                          <option value="manager">manager</option>
-                        </select>
+                          <SelectTrigger size="sm" className="w-28 text-xs">
+                            <SelectValue />
+                          </SelectTrigger>
+                          <SelectContent>
+                            <SelectGroup>
+                              <SelectItem value="member">member</SelectItem>
+                              <SelectItem value="manager">manager</SelectItem>
+                            </SelectGroup>
+                          </SelectContent>
+                        </Select>
                         <Button type="button" size="sm" className="h-8" onClick={() => handleAddMember(g.id)}>
                           Save
                         </Button>
@@ -537,16 +551,21 @@ export function AccessView() {
                     <Label htmlFor="gr-effect" className="text-xs">
                       Effect
                     </Label>
-                    <select
-                      id="gr-effect"
+                    <Select
                       value={grantEffect}
-                      onChange={(e) => setGrantEffect(e.target.value as any)}
-                      className="h-9 w-full rounded-md border border-input bg-background px-2.5 text-sm"
+                      onValueChange={(v) => setGrantEffect(v as any)}
                     >
-                      <option value="allow">allow</option>
-                      <option value="require_proposal">require_proposal</option>
-                      <option value="deny">deny (explicit forbid)</option>
-                    </select>
+                      <SelectTrigger id="gr-effect" className="w-full text-xs">
+                        <SelectValue />
+                      </SelectTrigger>
+                      <SelectContent>
+                        <SelectGroup>
+                          <SelectItem value="allow">allow</SelectItem>
+                          <SelectItem value="require_proposal">require_proposal</SelectItem>
+                          <SelectItem value="deny">deny (explicit forbid)</SelectItem>
+                        </SelectGroup>
+                      </SelectContent>
+                    </Select>
                   </div>
                 </div>
                 <div className="grid gap-3 sm:grid-cols-4">
@@ -687,18 +706,23 @@ export function AccessView() {
                     <Label htmlFor="sim-verb" className="text-xs">
                       Verb
                     </Label>
-                    <select
-                      id="sim-verb"
+                    <Select
                       value={simVerb}
-                      onChange={(e) => setSimVerb(e.target.value as any)}
-                      className="h-9 w-full rounded-md border border-input bg-background px-2.5 text-sm"
+                      onValueChange={(v) => setSimVerb(v as any)}
                     >
-                      <option value="read">read</option>
-                      <option value="create">create</option>
-                      <option value="update">update</option>
-                      <option value="extend">extend</option>
-                      <option value="delete">delete</option>
-                    </select>
+                      <SelectTrigger id="sim-verb" className="w-full text-xs">
+                        <SelectValue />
+                      </SelectTrigger>
+                      <SelectContent>
+                        <SelectGroup>
+                          <SelectItem value="read">read</SelectItem>
+                          <SelectItem value="create">create</SelectItem>
+                          <SelectItem value="update">update</SelectItem>
+                          <SelectItem value="extend">extend</SelectItem>
+                          <SelectItem value="delete">delete</SelectItem>
+                        </SelectGroup>
+                      </SelectContent>
+                    </Select>
                   </div>
                   <div className="space-y-1">
                     <Label htmlFor="sim-resource" className="text-xs">

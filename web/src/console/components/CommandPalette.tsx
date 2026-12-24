@@ -1,20 +1,21 @@
 import { useEffect, useState } from "react";
 import {
-  Bot,
   Database,
   FileText,
+  Folder,
   Inbox,
   KeyRound,
   Moon,
+  Plug,
   Settings,
   Shield,
   Sun,
+  Table2,
   Users,
   Workflow,
 } from "lucide-react";
 import { toast } from "sonner";
 import { api } from "@/lib/api";
-import { collectionIcon, title } from "@/lib/format";
 import { isDarkActive, setColorScheme } from "@/lib/theme";
 import { useHomestead } from "../context/HomesteadContext";
 import {
@@ -75,6 +76,7 @@ export function CommandPalette({ open, onOpenChange }: CommandPaletteProps) {
     };
   }, [open, cmdQuery]);
 
+  const parentSet = new Set(types.map((t) => t.parent).filter(Boolean));
   const dataCollections = types.filter((t) => t.name !== "users");
 
   return (
@@ -101,8 +103,8 @@ export function CommandPalette({ open, onOpenChange }: CommandPaletteProps) {
                   <FileText className="mr-2 size-4 shrink-0 text-primary" />
                   <div className="min-w-0 flex-1">
                     <div className="truncate text-sm font-medium">{hit.title}</div>
-                    <div className="truncate text-xs text-muted-foreground">
-                      {title(hit.collection)}
+                    <div className="truncate font-mono text-xs text-muted-foreground">
+                      {hit.collection}
                       {hit.snippet ? ` · ${hit.snippet}` : ""}
                     </div>
                   </div>
@@ -121,7 +123,7 @@ export function CommandPalette({ open, onOpenChange }: CommandPaletteProps) {
             { href: "#/access", label: "Access & Policy", icon: Shield },
             { href: "#/tokens", label: "API Tokens", icon: KeyRound },
             { href: "#/users", label: "Users & Auth", icon: Users },
-            { href: "#/ai", label: "AI & MCP", icon: Bot },
+            { href: "#/integrations", label: "Integrations", icon: Plug },
             { href: "#/settings", label: "Settings", icon: Settings },
           ].map(({ href, label, icon: Icon }) => (
             <CommandItem
@@ -141,18 +143,26 @@ export function CommandPalette({ open, onOpenChange }: CommandPaletteProps) {
           <>
             <CommandSeparator />
             <CommandGroup heading="Collections">
-              {dataCollections.map((t) => (
-                <CommandItem
-                  key={t.name}
-                  onSelect={() => {
-                    onOpenChange(false);
-                    navigate(`#/c/${t.name}`);
-                  }}
-                >
-                  <span className="mr-2">{collectionIcon(t.name)}</span>
-                  {title(t.name)}
-                </CommandItem>
-              ))}
+              {dataCollections.map((t) => {
+                const hasChildren = parentSet.has(t.name);
+                return (
+                  <CommandItem
+                    key={t.name}
+                    value={t.name}
+                    onSelect={() => {
+                      onOpenChange(false);
+                      navigate(`#/c/${t.name}`);
+                    }}
+                  >
+                    {hasChildren ? (
+                      <Folder className="mr-2 size-4 text-primary" />
+                    ) : (
+                      <Table2 className="mr-2 size-4 text-muted-foreground" />
+                    )}
+                    <span className="font-mono text-xs">{t.name}</span>
+                  </CommandItem>
+                );
+              })}
             </CommandGroup>
           </>
         )}

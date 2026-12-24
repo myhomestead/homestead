@@ -36,21 +36,6 @@ export function timeOfDayGreeting(): string {
   return "Good evening";
 }
 
-export function collectionIcon(name: string): string {
-  const n = String(name || "").toLowerCase();
-  if (/recipe|meal|cook|food|kitchen/.test(n)) return "🍳";
-  if (/grocer|shop|pantry|cart|market/.test(n)) return "🛒";
-  if (/receipt|expense|budget|transact|bill|money|finance/.test(n)) return "🧾";
-  if (/doc|file|note|pdf|paper/.test(n)) return "📄";
-  if (/chore|task|todo|habit/.test(n)) return "✅";
-  if (/event|cal|sched|trip|travel/.test(n)) return "📅";
-  if (/photo|image|media|album/.test(n)) return "🖼️";
-  if (/book|read|movie|music/.test(n)) return "📚";
-  if (/health|med|doctor|rx/.test(n)) return "🩺";
-  if (/home|house|maint|garden|plant/.test(n)) return "🏡";
-  return "🗂️";
-}
-
 export function isPlainObject(v: unknown): v is Record<string, unknown> {
   return v !== null && typeof v === "object" && !Array.isArray(v);
 }

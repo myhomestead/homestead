@@ -4,10 +4,7 @@ import {
   Download,
   HardDrive,
   KeyRound,
-  Loader2,
-  Palette,
   RefreshCw,
-  Save,
   ShieldCheck,
 } from "lucide-react";
 import { toast } from "sonner";
@@ -20,10 +17,12 @@ import { Alert, AlertDescription } from "@/components/ui/alert";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
+import { Field, FieldDescription, FieldLabel } from "@/components/ui/field";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { RadioGroup, RadioGroupItem } from "@/components/ui/radio-group";
 import { Skeleton } from "@/components/ui/skeleton";
+import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 
 async function copyText(text: string, msg = "Copied to clipboard") {
   try {
@@ -42,12 +41,8 @@ function formatBytes(bytes: number): string {
 }
 
 export function SettingsView({ query: _query }: { query?: string }) {
-  const { homestead, refreshHomestead } = useHomestead();
+  const { homestead } = useHomestead();
   const [loading, setLoading] = useState(true);
-
-  // Appearance
-  const [displayName, setDisplayName] = useState("");
-  const [savingName, setSavingName] = useState(false);
   const [colorMode, setColorMode] = useState<ColorSchemeMode>(getColorScheme);
 
   // Backups
@@ -83,24 +78,6 @@ export function SettingsView({ query: _query }: { query?: string }) {
     load();
   }, [load]);
 
-  useEffect(() => {
-    if (homestead?.display_name) setDisplayName(String(homestead.display_name));
-  }, [homestead?.display_name]);
-
-  const saveName = async () => {
-    if (!displayName.trim()) return;
-    setSavingName(true);
-    try {
-      await api("PATCH", "homestead", { display_name: displayName.trim() });
-      await refreshHomestead();
-      toast.success("Homestead name saved");
-    } catch (err: any) {
-      toast.error(err?.message || "Could not save name");
-    } finally {
-      setSavingName(false);
-    }
-  };
-
   const runBackupNow = async () => {
     setBackingUp(true);
     try {
@@ -130,30 +107,50 @@ export function SettingsView({ query: _query }: { query?: string }) {
   const saveBackupFolder = async () => {
     try {
       await api("PATCH", "homestead/backup-settings", { folder: backupDir.trim() });
-      toast.success("Saved backup folder");
+      toast.success("Backup folder saved");
       await load();
     } catch (err: any) {
       toast.error(err?.message || "Could not update backup folder");
     }
   };
 
+  const handleBlobModeChange = async (value: "deduplicated" | "db_only") => {
+    if (value === backupBlobMode) return;
+    setBackupBlobMode(value);
+    try {
+      const res = await api<any>("PATCH", "homestead/backup-settings", {
+        blob_mode: value,
+      });
+      setBackupSettings(res || {});
+      setBackupRepo(res?.repo || backupRepo);
+      toast.success(
+        value === "db_only"
+          ? "Switched to database-only backups"
+          : "Switched to deduplicated backups (blobs included)",
+      );
+    } catch (e: any) {
+      setBackupBlobMode(backupSettings?.blob_mode === "db_only" ? "db_only" : "deduplicated");
+      toast.error(e?.message || "Could not update backup mode");
+    }
+  };
+
   if (loading) {
     return (
-      <div className="space-y-4">
-        <Skeleton className="h-10 w-56" />
-        <Skeleton className="h-44 w-full rounded-xl" />
+      <div className="flex flex-col gap-4">
+        <Skeleton className="h-9 w-48" />
+        <Skeleton className="h-44 w-full" />
       </div>
     );
   }
 
   return (
-    <div className="space-y-6">
+    <div className="flex flex-col gap-6">
       <PageHeader
         title="Settings"
-        description="Manage backups, appearance, and security."
+        description="Manage encrypted backups, color scheme, and recent security events."
       />
 
-      {/* 1. Encrypted Backups */}
+      {/* Encrypted Backups */}
       <Card>
         <CardHeader>
           <div className="flex items-center gap-2">
@@ -161,20 +158,19 @@ export function SettingsView({ query: _query }: { query?: string }) {
             <CardTitle className="text-base">Encrypted Backups &amp; Recovery</CardTitle>
           </div>
           <CardDescription>
-            Automatic daily encrypted backups of your SQLite database and files to iCloud Drive,
-            Dropbox, Google Drive, or an external drive.
+            Daily encrypted snapshots of the SQLite database and attached blobs to a local or synced directory.
           </CardDescription>
         </CardHeader>
-        <CardContent className="space-y-4">
+        <CardContent className="flex flex-col gap-5">
           {recoveryKey && (
-            <Alert className="border-primary/30 bg-accent/40">
+            <Alert>
               <KeyRound className="size-4" />
-              <AlertDescription className="space-y-2 text-xs">
+              <AlertDescription className="flex flex-col gap-2 text-xs">
                 <p className="font-medium text-foreground">
                   Save this emergency recovery key now (shown once):
                 </p>
                 <div className="flex flex-wrap items-center gap-2">
-                  <code className="rounded bg-background px-2.5 py-1 font-mono text-xs break-all">
+                  <code className="rounded bg-muted px-2.5 py-1 font-mono text-xs break-all text-foreground">
                     {recoveryKey}
                   </code>
                   <Button
@@ -183,6 +179,7 @@ export function SettingsView({ query: _query }: { query?: string }) {
                     variant="outline"
                     onClick={() => copyText(recoveryKey, "Recovery key copied")}
                   >
+                    <Copy data-icon="inline-start" />
                     Copy
                   </Button>
                 </div>
@@ -190,156 +187,161 @@ export function SettingsView({ query: _query }: { query?: string }) {
             </Alert>
           )}
 
-          <div className="flex flex-wrap items-center gap-2">
-            <Input
-              value={backupDir}
-              onChange={(e) => setBackupDir(e.target.value)}
-              placeholder="Backup folder path (e.g. ~/Library/Mobile Documents/com~apple~CloudDocs/Homestead Backups)"
-              className="flex-1 min-w-[260px]"
-            />
-            <Button type="button" variant="outline" onClick={saveBackupFolder}>
-              Save path
-            </Button>
-          </div>
+          <Field>
+            <FieldLabel htmlFor="backup-dir-input">Backup directory</FieldLabel>
+            <div className="flex flex-wrap items-center gap-2">
+              <Input
+                id="backup-dir-input"
+                value={backupDir}
+                onChange={(e) => setBackupDir(e.target.value)}
+                placeholder="/Volumes/Backup/homestead-backups"
+                className="min-w-[260px] flex-1 font-mono text-xs"
+              />
+              <Button type="button" variant="outline" onClick={saveBackupFolder}>
+                Save path
+              </Button>
+            </div>
+          </Field>
 
-          <div className="space-y-2">
-            <Label>Photos &amp; files in backups</Label>
-            <div className="grid gap-2 sm:grid-cols-2">
+          <Field>
+            <FieldLabel>Blob storage mode</FieldLabel>
+            <RadioGroup
+              aria-label="Backup blob mode"
+              value={backupBlobMode}
+              onValueChange={(v) => handleBlobModeChange(v as "deduplicated" | "db_only")}
+              className="grid gap-3 sm:grid-cols-2"
+            >
               {[
                 {
                   value: "deduplicated" as const,
                   title: "Deduplicated (Recommended)",
-                  desc: "Each photo or file is encrypted once and shared across daily snapshots.",
+                  desc: "Each file is encrypted once and shared across daily snapshots.",
                 },
                 {
                   value: "db_only" as const,
                   title: "Database only",
-                  desc: "Records, settings, and users only — smallest cloud footprint.",
+                  desc: "Records, schemas, and users only — smallest storage footprint.",
                 },
-              ].map((opt) => {
-                const active = backupBlobMode === opt.value;
-                return (
-                  <button
-                    key={opt.value}
-                    type="button"
-                    onClick={async () => {
-                      if (active) return;
-                      setBackupBlobMode(opt.value);
-                      try {
-                        const res = await api<any>("PATCH", "homestead/backup-settings", {
-                          blob_mode: opt.value,
-                        });
-                        setBackupSettings(res || {});
-                        setBackupRepo(res?.repo || backupRepo);
-                        toast.success(
-                          opt.value === "db_only"
-                            ? "Switched to database-only backups"
-                            : "Switched to deduplicated backups (photos included)",
-                        );
-                      } catch (e: any) {
-                        setBackupBlobMode(backupSettings?.blob_mode === "db_only" ? "db_only" : "deduplicated");
-                        toast.error(e?.message || "Could not update backup mode");
-                      }
-                    }}
-                    className={`rounded-lg border p-3 text-left transition-colors ${
-                      active
-                        ? "border-primary bg-accent/50"
-                        : "border-border hover:bg-muted/40"
-                    }`}
-                  >
-                    <div className="flex items-center justify-between gap-2">
-                      <span className="text-sm font-medium text-foreground">{opt.title}</span>
-                      {active && <Badge variant="secondary">Active</Badge>}
-                    </div>
-                    <p className="mt-1 text-xs text-muted-foreground">{opt.desc}</p>
-                  </button>
-                );
-              })}
-            </div>
+              ].map((opt) => (
+                <Label
+                  key={opt.value}
+                  htmlFor={`blob-mode-${opt.value}`}
+                  className="flex cursor-pointer items-start gap-3 rounded-lg border border-border p-3 font-normal transition-colors hover:bg-muted/40 has-data-[state=checked]:border-primary has-data-[state=checked]:bg-accent/50"
+                >
+                  <RadioGroupItem
+                    id={`blob-mode-${opt.value}`}
+                    value={opt.value}
+                    className="mt-0.5"
+                  />
+                  <div className="flex flex-col gap-1">
+                    <span className="text-sm font-medium text-foreground">{opt.title}</span>
+                    <span className="text-xs text-muted-foreground">{opt.desc}</span>
+                  </div>
+                </Label>
+              ))}
+            </RadioGroup>
             {backupRepo && (backupRepo.snapshot_count > 0 || backupRepo.blob_count > 0) && (
-              <p className="text-xs text-muted-foreground">
+              <FieldDescription className="text-xs">
                 Repository usage:{" "}
-                <strong>
-                  {backupRepo.snapshot_count || 0}{" "}
-                  {backupRepo.snapshot_count === 1 ? "snapshot" : "snapshots"}
+                <strong className="font-mono tabular-nums text-foreground">
+                  {backupRepo.snapshot_count || 0}
                 </strong>{" "}
-                ({formatBytes(backupRepo.snapshot_bytes || 0)})
+                {backupRepo.snapshot_count === 1 ? "snapshot" : "snapshots"} (
+                <span className="font-mono tabular-nums">{formatBytes(backupRepo.snapshot_bytes || 0)}</span>)
                 {backupRepo.blob_count > 0
-                  ? ` sharing ${backupRepo.blob_count} deduplicated ${
+                  ? ` · ${backupRepo.blob_count} deduplicated ${
                       backupRepo.blob_count === 1 ? "file" : "files"
                     } (${formatBytes(backupRepo.blob_bytes || 0)})`
-                  : " (no deduplicated files stored)"}
-                .
-              </p>
+                  : ""}
+              </FieldDescription>
             )}
-          </div>
+          </Field>
 
           <div className="flex flex-wrap gap-2">
             <Button type="button" disabled={backingUp} onClick={runBackupNow}>
-              <RefreshCw className={`mr-1.5 size-4 ${backingUp ? "animate-spin" : ""}`} />
+              <RefreshCw data-icon="inline-start" className={backingUp ? "animate-spin" : undefined} />
               {backingUp ? "Backing up…" : "Back up now"}
             </Button>
             {!(backupSettings?.recovery_key_set || backupSettings?.has_recovery_key) && (
               <Button type="button" variant="outline" onClick={createRecoveryKey}>
-                <KeyRound className="mr-1.5 size-4" />
+                <KeyRound data-icon="inline-start" />
                 Create recovery key
               </Button>
             )}
           </div>
 
           {backups.length > 0 && (
-            <div className="divide-y divide-border rounded-lg border border-border">
-              {backups.slice(0, 10).map((b: any) => (
-                <div
-                  key={b.name}
-                  className="flex flex-wrap items-center justify-between gap-2 px-3 py-2 text-xs"
-                >
-                  <div className="flex flex-wrap items-center gap-2 min-w-0">
-                    <span className="truncate font-mono text-foreground">{b.name}</span>
-                    {b.blob_mode === "db_only" ? (
-                      <Badge variant="outline">DB only</Badge>
-                    ) : b.format === 2 ? (
-                      <Badge variant="secondary">Deduplicated</Badge>
-                    ) : (
-                      <Badge variant="outline">Portable</Badge>
-                    )}
-                    <span className="text-muted-foreground">
-                      {formatBytes(b.size_bytes || 0)}
-                      {b.format === 2 &&
-                      b.blob_mode !== "db_only" &&
-                      typeof b.blob_count === "number" &&
-                      b.blob_count > 0
-                        ? ` + ${b.blob_count} ${b.blob_count === 1 ? "file" : "files"} (${formatBytes(b.blob_bytes || 0)})`
-                        : ""}
-                    </span>
-                  </div>
-                  <a
-                    href={`/v1/backups/${encodeURIComponent(b.name)}:download`}
-                    className="inline-flex items-center gap-1 text-primary hover:underline"
-                  >
-                    <Download className="size-3.5" />
-                    Download portable
-                  </a>
-                </div>
-              ))}
+            <div className="rounded-md border border-border">
+              <Table>
+                <TableHeader>
+                  <TableRow>
+                    <TableHead>Snapshot</TableHead>
+                    <TableHead>Format</TableHead>
+                    <TableHead className="text-right">Size</TableHead>
+                    <TableHead className="text-right">Export</TableHead>
+                  </TableRow>
+                </TableHeader>
+                <TableBody>
+                  {backups.slice(0, 10).map((b: any) => (
+                    <TableRow key={b.name}>
+                      <TableCell className="font-mono text-xs">{b.name}</TableCell>
+                      <TableCell>
+                        {b.blob_mode === "db_only" ? (
+                          <Badge variant="outline">DB only</Badge>
+                        ) : b.format === 2 ? (
+                          <Badge variant="secondary">Deduplicated</Badge>
+                        ) : (
+                          <Badge variant="outline">Portable</Badge>
+                        )}
+                      </TableCell>
+                      <TableCell className="text-right font-mono text-xs tabular-nums text-muted-foreground">
+                        {formatBytes(b.size_bytes || 0)}
+                        {b.format === 2 &&
+                        b.blob_mode !== "db_only" &&
+                        typeof b.blob_count === "number" &&
+                        b.blob_count > 0
+                          ? ` + ${b.blob_count} files`
+                          : ""}
+                      </TableCell>
+                      <TableCell className="text-right">
+                        <Button asChild variant="ghost" size="sm" className="h-7 text-xs">
+                          <a href={`/v1/backups/${encodeURIComponent(b.name)}:download`}>
+                            <Download data-icon="inline-start" />
+                            Download
+                          </a>
+                        </Button>
+                      </TableCell>
+                    </TableRow>
+                  ))}
+                </TableBody>
+              </Table>
             </div>
           )}
         </CardContent>
       </Card>
 
+      {/* Appearance */}
       <Card>
         <CardHeader>
           <CardTitle className="text-base">Appearance</CardTitle>
-          <CardDescription>Choose a theme for this browser.</CardDescription>
+          <CardDescription>Choose a color scheme for this browser.</CardDescription>
         </CardHeader>
         <CardContent>
           <RadioGroup
             aria-label="Color mode"
             value={colorMode}
-            onValueChange={(value) => { const mode = value as ColorSchemeMode; setColorMode(mode); setColorScheme(mode, homestead); }}
-            className="flex flex-wrap gap-5"
+            onValueChange={(value) => {
+              const mode = value as ColorSchemeMode;
+              setColorMode(mode);
+              setColorScheme(mode, homestead);
+            }}
+            className="flex flex-wrap gap-6"
           >
-            {([['system', 'Auto'], ['light', 'Light'], ['dark', 'Dark']] as const).map(([mode, label]) => (
+            {([
+              ["system", "System"],
+              ["light", "Light"],
+              ["dark", "Dark"],
+            ] as const).map(([mode, label]) => (
               <div key={mode} className="flex items-center gap-2">
                 <RadioGroupItem value={mode} id={`theme-${mode}`} />
                 <Label htmlFor={`theme-${mode}`}>{label}</Label>
@@ -349,53 +351,48 @@ export function SettingsView({ query: _query }: { query?: string }) {
         </CardContent>
       </Card>
 
-      {/* 3. Homestead Name */}
-      <Card>
-        <CardHeader>
-          <div className="flex items-center gap-2">
-            <Palette className="size-4 text-primary" />
-            <CardTitle className="text-base">Homestead Identity</CardTitle>
-          </div>
-        </CardHeader>
-        <CardContent className="flex flex-wrap gap-2">
-          <Input
-            value={displayName}
-            onChange={(e) => setDisplayName(e.target.value)}
-            placeholder="Ellis Homestead"
-            className="max-w-sm"
-          />
-          <Button type="button" disabled={savingName} onClick={saveName}>
-            <Save className="mr-1.5 size-4" />
-            {savingName ? "Saving…" : "Save"}
-          </Button>
-        </CardContent>
-      </Card>
-
-      {/* 4. Security & Auth Events */}
+      {/* Security & Auth Events */}
       <Card>
         <CardHeader>
           <div className="flex items-center gap-2">
             <ShieldCheck className="size-4 text-primary" />
-            <CardTitle className="text-base">Recent Security &amp; Access Log</CardTitle>
+            <CardTitle className="text-base">Security &amp; Access Log</CardTitle>
           </div>
+          <CardDescription>Most recent authentication and administrative events.</CardDescription>
         </CardHeader>
         <CardContent>
           {events.length === 0 ? (
             <p className="text-xs text-muted-foreground">No security events recorded yet.</p>
           ) : (
-            <div className="divide-y divide-border rounded-lg border border-border text-xs">
-              {events.map((ev, idx) => (
-                <div key={idx} className="flex flex-wrap items-center justify-between gap-2 px-3 py-2">
-                  <div className="flex items-center gap-2">
-                    <Badge variant="outline" className="text-[10px]">
-                      {ev.action}
-                    </Badge>
-                    <span className="text-foreground">{ev.actor}</span>
-                    {ev.target && <span className="text-muted-foreground">→ {ev.target}</span>}
-                  </div>
-                  <span className="text-muted-foreground">{when(ev.time)}</span>
-                </div>
-              ))}
+            <div className="rounded-md border border-border">
+              <Table>
+                <TableHeader>
+                  <TableRow>
+                    <TableHead>Event</TableHead>
+                    <TableHead>Actor</TableHead>
+                    <TableHead>Target</TableHead>
+                    <TableHead className="text-right">Time</TableHead>
+                  </TableRow>
+                </TableHeader>
+                <TableBody>
+                  {events.map((ev, idx) => (
+                    <TableRow key={idx}>
+                      <TableCell>
+                        <Badge variant="outline" className="font-mono text-[11px]">
+                          {ev.action}
+                        </Badge>
+                      </TableCell>
+                      <TableCell className="font-mono text-xs">{ev.actor || "—"}</TableCell>
+                      <TableCell className="font-mono text-xs text-muted-foreground">
+                        {ev.target || "—"}
+                      </TableCell>
+                      <TableCell className="text-right text-xs text-muted-foreground">
+                        {when(ev.time)}
+                      </TableCell>
+                    </TableRow>
+                  ))}
+                </TableBody>
+              </Table>
             </div>
           )}
         </CardContent>

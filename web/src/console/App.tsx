@@ -109,13 +109,15 @@ function ConsoleRouter() {
   if (bootError) {
     return (
       <div className="flex min-h-screen items-center justify-center bg-background p-6">
-        <div className="w-full max-w-md space-y-4">
-          <h1 className="text-xl font-semibold">Your Homestead isn't answering</h1>
+        <div className="flex w-full max-w-md flex-col gap-4">
+          <h1 className="text-xl font-semibold">Unable to reach Homestead</h1>
           <Alert variant="destructive">
             <AlertTitle>Connection error</AlertTitle>
             <AlertDescription>{bootError}</AlertDescription>
           </Alert>
-          <Button onClick={boot}>Try again</Button>
+          <Button onClick={boot} className="w-fit">
+            Retry
+          </Button>
         </div>
       </div>
     );
@@ -209,7 +211,7 @@ function ConsoleRouter() {
     content = <AccessView />;
   } else if (path === "/automation") {
     content = <AutomationView />;
-  } else if ((m = path.match(/^\/(?:ai|studio)(?:\?(.*))?$/))) {
+  } else if ((m = path.match(/^\/(?:integrations|ai|studio)(?:\?(.*))?$/))) {
     content = <AiAgentsView query={m[1]} />;
   } else if ((m = path.match(/^\/settings(?:\?(.*))?$/))) {
     content = <SettingsView query={m[1]} />;
@@ -223,7 +225,7 @@ export function App() {
     <TooltipProvider>
       <HomesteadProvider>
         <ConsoleRouter />
-        <Toaster richColors position="bottom-right" />
+        <Toaster position="bottom-right" />
       </HomesteadProvider>
     </TooltipProvider>
   );

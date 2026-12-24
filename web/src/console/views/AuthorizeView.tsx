@@ -85,10 +85,9 @@ function ConnectAgentFlow({ id, req }: { id: string; req: any }) {
       <Card>
         <CardContent className="space-y-4 pt-6">
           <p className="text-sm text-foreground">
-            <strong>{req.client_name}</strong> wants to connect to{" "}
-            <strong>{(homestead?.display_name as string) || "your Homestead"}</strong> over MCP.
+            <strong>{req.client_name}</strong> wants to connect to <strong>Homestead</strong> over MCP.
             Choose what it can do — you can change these permissions or disconnect anytime under{" "}
-            <strong>AI &amp; MCP</strong>.
+            <strong>Integrations</strong>.
           </p>
 
           <div className="space-y-2.5 rounded-lg border border-border bg-muted/25 p-3.5">

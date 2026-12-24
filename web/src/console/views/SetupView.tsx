@@ -1,13 +1,13 @@
 import { useState, type DragEvent, type FormEvent } from "react";
-import { ArrowLeft, RotateCcw, Upload } from "lucide-react";
+import { ArrowLeft, Upload } from "lucide-react";
 import { api, ApiError } from "@/lib/api";
-import { DEFAULT_EMBLEM } from "@/lib/theme";
 import { cn } from "@/lib/utils";
 import { SetupLayout } from "../components/SetupLayout";
-import { Input } from "@/components/ui/input";
-import { Label } from "@/components/ui/label";
-import { Button } from "@/components/ui/button";
 import { Alert, AlertDescription } from "@/components/ui/alert";
+import { Button } from "@/components/ui/button";
+import { Field, FieldGroup, FieldLabel } from "@/components/ui/field";
+import { Input } from "@/components/ui/input";
+import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 
 interface SetupViewProps {
   setupCode?: string | null;
@@ -121,132 +121,110 @@ export function SetupView({
   if (mode === "restore") {
     return (
       <SetupLayout
-        step={null}
-        emblem={<RotateCcw className="size-5 text-primary" />}
-        title="Restore from a backup"
-        subtitle="Bring back your collections, users, files, and settings from an encrypted backup."
+        title="Restore from backup"
+        subtitle="Restore collections, users, files, and settings from an encrypted backup."
       >
-        <form onSubmit={handleRestore} className="space-y-5">
-          {!setupCode && (
-            <div className="space-y-1.5">
-              <Label htmlFor="restore-code" className="text-sm font-medium">
-                Setup code
-              </Label>
-              <Input
-                id="restore-code"
-                value={code}
-                onChange={(e) => setCode(e.target.value)}
-                autoComplete="off"
-                className="h-11 text-[15px]"
-                required
-              />
-            </div>
-          )}
-
-          <div className="grid grid-cols-2 gap-1.5 rounded-lg bg-muted p-1">
-            <button
-              type="button"
-              onClick={() => {
-                setError("");
-                setRestoreSource("folder");
-              }}
-              className={cn(
-                "rounded-md px-2.5 py-1.5 text-xs font-medium transition-colors",
-                restoreSource === "folder"
-                  ? "bg-card text-foreground shadow-xs"
-                  : "text-muted-foreground hover:text-foreground",
-              )}
-            >
-              Backup folder
-            </button>
-            <button
-              type="button"
-              onClick={() => {
-                setError("");
-                setRestoreSource("file");
-              }}
-              className={cn(
-                "rounded-md px-2.5 py-1.5 text-xs font-medium transition-colors",
-                restoreSource === "file"
-                  ? "bg-card text-foreground shadow-xs"
-                  : "text-muted-foreground hover:text-foreground",
-              )}
-            >
-              Portable file (.hsbackup)
-            </button>
-          </div>
-
-          {restoreSource === "folder" ? (
-            <div className="space-y-1.5">
-              <Label htmlFor="backup-folder-path" className="text-sm font-medium">
-                Backup folder path
-              </Label>
-              <Input
-                id="backup-folder-path"
-                value={folderPath}
-                onChange={(e) => setFolderPath(e.target.value)}
-                placeholder="/Volumes/Backup/Homestead Backups"
-                autoComplete="off"
-                className="h-11 text-[15px]"
-                required
-              />
-            </div>
-          ) : (
-            <div className="space-y-1.5">
-              <Label htmlFor="backup-file" className="text-sm font-medium">
-                Portable backup file
-              </Label>
-              <label
-                htmlFor="backup-file"
-                onDragOver={(e) => {
-                  e.preventDefault();
-                  setDragOver(true);
-                }}
-                onDragLeave={() => setDragOver(false)}
-                onDrop={handleDrop}
-                className={cn(
-                  "flex cursor-pointer flex-col items-center justify-center gap-2 rounded-xl border border-dashed px-4 py-6 text-center text-sm transition-[background-color,border-color] duration-200",
-                  dragOver
-                    ? "border-primary bg-accent/60"
-                    : "border-border bg-muted/35 hover:border-primary/45",
-                )}
-              >
-                <Upload className="size-5 text-muted-foreground" />
-                {file ? (
-                  <span className="font-medium text-foreground">{file.name}</span>
-                ) : (
-                  <span className="text-muted-foreground">
-                    Drop a .hsbackup file here, or click to browse
-                  </span>
-                )}
-                <input
-                  id="backup-file"
-                  type="file"
-                  accept=".hsbackup"
-                  className="sr-only"
-                  onChange={(e) => {
-                    const picked = e.target.files?.[0] || null;
-                    if (picked) setFile(picked);
-                  }}
+        <form onSubmit={handleRestore} className="flex flex-col gap-4">
+          <FieldGroup className="gap-4">
+            {!setupCode && (
+              <Field>
+                <FieldLabel htmlFor="restore-code">Setup code</FieldLabel>
+                <Input
+                  id="restore-code"
+                  value={code}
+                  onChange={(e) => setCode(e.target.value)}
+                  autoComplete="off"
+                  autoCorrect="off"
+                  spellCheck={false}
+                  className="font-mono text-xs"
+                  required
                 />
-              </label>
-            </div>
-          )}
+              </Field>
+            )}
 
-          <div className="space-y-1.5">
-            <Label htmlFor="recovery-key" className="text-sm font-medium">
-              Recovery key
-            </Label>
-            <Input
-              id="recovery-key"
-              value={recoveryKey}
-              onChange={(e) => setRecoveryKey(e.target.value)}
-              autoComplete="off"
-              placeholder="XXXX-XXXX-XXXX-…"
-              className="h-11 font-mono text-sm"
-              required
-            />
-          </div>
+            <Tabs
+              value={restoreSource}
+              onValueChange={(v) => {
+                setError("");
+                setRestoreSource(v as "folder" | "file");
+              }}
+            >
+              <TabsList className="grid w-full grid-cols-2">
+                <TabsTrigger value="folder">Backup folder</TabsTrigger>
+                <TabsTrigger value="file">Portable file</TabsTrigger>
+              </TabsList>
+
+              <TabsContent value="folder" className="pt-3">
+                <Field>
+                  <FieldLabel htmlFor="backup-folder-path">Backup folder path</FieldLabel>
+                  <Input
+                    id="backup-folder-path"
+                    value={folderPath}
+                    onChange={(e) => setFolderPath(e.target.value)}
+                    placeholder="/Volumes/Backup/Homestead Backups"
+                    autoComplete="off"
+                    className="font-mono text-xs"
+                    required
+                  />
+                </Field>
+              </TabsContent>
+
+              <TabsContent value="file" className="pt-3">
+                <Field>
+                  <FieldLabel htmlFor="backup-file">Portable backup file (.hsbackup)</FieldLabel>
+                  <label
+                    htmlFor="backup-file"
+                    onDragOver={(e) => {
+                      e.preventDefault();
+                      setDragOver(true);
+                    }}
+                    onDragLeave={() => setDragOver(false)}
+                    onDrop={handleDrop}
+                    className={cn(
+                      "flex cursor-pointer flex-col items-center justify-center gap-2 rounded-lg border border-dashed px-4 py-6 text-center text-xs transition-colors",
+                      dragOver
+                        ? "border-primary bg-accent/60"
+                        : "border-border bg-muted/40 hover:border-primary/50",
+                    )}
+                  >
+                    <Upload className="size-4 text-muted-foreground" />
+                    {file ? (
+                      <span className="font-mono font-medium text-foreground">{file.name}</span>
+                    ) : (
+                      <span className="text-muted-foreground">
+                        Drop a .hsbackup file here, or click to browse
+                      </span>
+                    )}
+                    <input
+                      id="backup-file"
+                      type="file"
+                      accept=".hsbackup"
+                      className="sr-only"
+                      onChange={(e) => {
+                        const picked = e.target.files?.[0] || null;
+                        if (picked) setFile(picked);
+                      }}
+                    />
+                  </label>
+                </Field>
+              </TabsContent>
+            </Tabs>
+
+            <Field>
+              <FieldLabel htmlFor="recovery-key">Recovery key</FieldLabel>
+              <Input
+                id="recovery-key"
+                value={recoveryKey}
+                onChange={(e) => setRecoveryKey(e.target.value)}
+                autoComplete="off"
+                autoCorrect="off"
+                spellCheck={false}
+                placeholder="XXXX-XXXX-XXXX-…"
+                className="font-mono text-xs"
+                required
+              />
+            </Field>
+          </FieldGroup>
 
           {error && (
             <Alert variant="destructive">
@@ -254,19 +232,19 @@ export function SetupView({
             </Alert>
           )}
 
-          <div className="flex items-center gap-3 pt-1">
+          <div className="flex items-center gap-2 pt-1">
             <Button
               type="button"
-              variant="ghost"
+              variant="outline"
               onClick={() => {
                 setError("");
                 setMode("setup");
               }}
             >
-              <ArrowLeft className="mr-1.5 size-4" />
+              <ArrowLeft data-icon="inline-start" />
               Back
             </Button>
-            <Button type="submit" className="h-11 flex-1 text-[15px]" disabled={busy}>
+            <Button type="submit" className="flex-1" disabled={busy}>
               {busy ? "Restoring…" : "Restore backup"}
             </Button>
           </div>
@@ -277,93 +255,96 @@ export function SetupView({
 
   return (
     <SetupLayout
-      step={null}
-      emblem={DEFAULT_EMBLEM}
       title="Create superuser account"
-      subtitle="Set up your initial operator account to manage collections, users, permissions, hooks, and API tokens."
+      subtitle="Set up your initial operator account to manage collections, users, policies, hooks, and tokens."
       footer={
         <>
           <span>Restoring an existing instance?</span>
-          <button
+          <Button
             type="button"
+            variant="link"
+            size="sm"
+            className="h-auto p-0 text-xs"
             onClick={() => {
               setError("");
               setMode("restore");
             }}
-            className="font-medium text-foreground underline decoration-border underline-offset-4 transition-colors duration-150 hover:text-primary hover:decoration-primary"
           >
-            Restore from a backup
-          </button>
+            Restore from backup
+          </Button>
         </>
       }
     >
-      <form onSubmit={handleBootstrapSuperuser} className="space-y-4">
-        {!setupCode && (
-          <div className="space-y-1.5">
-            <Label htmlFor="hb-setup-code" className="text-sm font-medium">
-              Setup code (from terminal output, if required)
-            </Label>
+      <form onSubmit={handleBootstrapSuperuser} className="flex flex-col gap-4">
+        <FieldGroup className="gap-4">
+          {!setupCode && (
+            <Field>
+              <FieldLabel htmlFor="hb-setup-code">Setup code (if required)</FieldLabel>
+              <Input
+                id="hb-setup-code"
+                value={code}
+                onChange={(e) => setCode(e.target.value)}
+                autoComplete="off"
+                autoCorrect="off"
+                spellCheck={false}
+                placeholder="Optional if started without a setup code"
+                className="font-mono text-xs"
+              />
+            </Field>
+          )}
+          <Field>
+            <FieldLabel htmlFor="hb-su-email">Email</FieldLabel>
             <Input
-              id="hb-setup-code"
-              value={code}
-              onChange={(e) => setCode(e.target.value)}
-              autoComplete="off"
-              placeholder="Optional if started without a setup code"
-              className="h-11 font-mono text-sm"
+              id="hb-su-email"
+              name="email"
+              type="email"
+              required
+              autoComplete="username"
+              autoCorrect="off"
+              autoCapitalize="none"
+              spellCheck={false}
+              placeholder="admin@example.com"
+              value={suEmail}
+              onChange={(e) => setSuEmail(e.target.value)}
+              autoFocus
             />
-          </div>
-        )}
-        <div className="space-y-1.5">
-          <Label htmlFor="hb-su-email" className="text-sm font-medium">
-            Email
-          </Label>
-          <Input
-            id="hb-su-email"
-            type="email"
-            required
-            autoComplete="email"
-            placeholder="admin@example.com"
-            value={suEmail}
-            onChange={(e) => setSuEmail(e.target.value)}
-            className="h-11 text-[15px]"
-            autoFocus
-          />
-        </div>
-        <div className="space-y-1.5">
-          <Label htmlFor="hb-su-name" className="text-sm font-medium">
-            Display name (optional)
-          </Label>
-          <Input
-            id="hb-su-name"
-            placeholder="Alex"
-            value={suName}
-            onChange={(e) => setSuName(e.target.value)}
-            className="h-11 text-[15px]"
-          />
-        </div>
-        <div className="space-y-1.5">
-          <Label htmlFor="hb-su-password" className="text-sm font-medium">
-            Password (8+ characters)
-          </Label>
-          <Input
-            id="hb-su-password"
-            type="password"
-            required
-            minLength={8}
-            autoComplete="new-password"
-            value={suPassword}
-            onChange={(e) => setSuPassword(e.target.value)}
-            className="h-11 text-[15px]"
-          />
-        </div>
+          </Field>
+          <Field>
+            <FieldLabel htmlFor="hb-su-name">Display name (optional)</FieldLabel>
+            <Input
+              id="hb-su-name"
+              name="name"
+              autoComplete="name"
+              placeholder="Admin"
+              value={suName}
+              onChange={(e) => setSuName(e.target.value)}
+            />
+          </Field>
+          <Field>
+            <FieldLabel htmlFor="hb-su-password">Password (8+ characters)</FieldLabel>
+            <Input
+              id="hb-su-password"
+              name="password"
+              type="password"
+              required
+              minLength={8}
+              autoComplete="new-password"
+              value={suPassword}
+              onChange={(e) => setSuPassword(e.target.value)}
+            />
+          </Field>
+        </FieldGroup>
+
         {error && (
           <Alert variant="destructive">
             <AlertDescription>{error}</AlertDescription>
           </Alert>
         )}
-        <Button type="submit" disabled={busy} className="h-11 w-full text-[15px] font-medium">
+
+        <Button type="submit" disabled={busy} className="w-full">
           {busy ? "Creating account…" : "Create superuser account"}
         </Button>
+
         <p className="text-center text-xs text-muted-foreground">
           Or bootstrap via CLI:{" "}
           <code className="font-mono">homestead superuser create --email … --password …</code>

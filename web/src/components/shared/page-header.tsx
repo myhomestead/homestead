@@ -1,4 +1,5 @@
 import type { ReactNode } from "react";
+import { ArrowLeft } from "lucide-react";
 import { cn } from "@/lib/utils";
 
 interface PageHeaderProps {
@@ -25,20 +26,21 @@ export function PageHeader({
         className,
       )}
     >
-      <div className="space-y-1.5">
+      <div className="flex flex-col gap-1">
         {backHref && (
           <a
             href={backHref}
-            className="inline-flex items-center gap-1 text-[13px] font-medium text-muted-foreground transition-colors duration-150 hover:text-foreground"
+            className="inline-flex w-fit items-center gap-1.5 text-xs font-medium text-muted-foreground transition-colors hover:text-foreground"
           >
-            ← {backLabel || "Back"}
+            <ArrowLeft className="size-3.5" />
+            <span>{backLabel || "Back"}</span>
           </a>
         )}
-        <h1 className="font-serif text-[1.9rem] leading-[1.12] font-semibold tracking-[-0.035em] text-foreground sm:text-[2.25rem]">
+        <h1 className="text-xl font-semibold tracking-tight text-foreground sm:text-2xl">
           {title}
         </h1>
         {description && (
-          <p className="max-w-[60ch] text-[15px] leading-[1.5] text-muted-foreground">
+          <p className="max-w-[64ch] text-sm text-muted-foreground">
             {description}
           </p>
         )}

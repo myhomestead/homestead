@@ -1,8 +1,8 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { Fragment, useCallback, useEffect, useMemo, useState } from "react";
 import {
   BotOff,
-  ChevronRight,
   Edit3,
+  Folder,
   FolderTree,
   History,
   Lock,
@@ -15,7 +15,6 @@ import {
 import { toast } from "sonner";
 import { api } from "@/lib/api";
 import {
-  collectionIcon,
   collectionKeyFromRecordPath,
   collectionLeafSegment,
   encodePathSegments,
@@ -33,15 +32,32 @@ import { SchemaForm } from "../components/SchemaForm";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
+import {
+  Breadcrumb,
+  BreadcrumbItem,
+  BreadcrumbLink,
+  BreadcrumbList,
+  BreadcrumbPage,
+  BreadcrumbSeparator,
+} from "@/components/ui/breadcrumb";
 import { Input } from "@/components/ui/input";
 import { Switch } from "@/components/ui/switch";
 import { Skeleton } from "@/components/ui/skeleton";
 import { Alert, AlertDescription } from "@/components/ui/alert";
 import {
+  AlertDialog,
+  AlertDialogAction,
+  AlertDialogCancel,
+  AlertDialogContent,
+  AlertDialogDescription,
+  AlertDialogFooter,
+  AlertDialogHeader,
+  AlertDialogTitle,
+} from "@/components/ui/alert-dialog";
+import {
   Dialog,
   DialogContent,
   DialogDescription,
-  DialogFooter,
   DialogHeader,
   DialogTitle,
 } from "@/components/ui/dialog";
@@ -66,6 +82,8 @@ export function RecordView({ recordPath }: { recordPath: string }) {
   const [grants, setGrants] = useState<any[]>([]);
   const [childRecords, setChildRecords] = useState<Record<string, any[]>>({});
   const [creatingChild, setCreatingChild] = useState<CollectionType | null>(null);
+  const [deleteConfirmOpen, setDeleteConfirmOpen] = useState(false);
+  const [deletingRecord, setDeletingRecord] = useState(false);
   const [cascadeDeleteError, setCascadeDeleteError] = useState<string | null>(null);
   const [cascadeDeleting, setCascadeDeleting] = useState(false);
   const [shareOpen, setShareOpen] = useState(false);
@@ -163,14 +181,16 @@ export function RecordView({ recordPath }: { recordPath: string }) {
   const entries = Object.entries(dataObj).filter(([k]) => !metaKeys.has(k));
 
   const handleDelete = async () => {
-    if (!window.confirm("Delete this record? You can restore it later from history.")) return;
+    setDeletingRecord(true);
     try {
       const headers: Record<string, string> = {};
       if (record.__etag) headers["If-Match"] = record.__etag;
       await api("DELETE", apiPath, undefined, headers);
       toast.success("Record deleted");
+      setDeleteConfirmOpen(false);
       navigate(backHref);
     } catch (e: any) {
+      setDeleteConfirmOpen(false);
       if (e?.status === 409) {
         setCascadeDeleteError(
           e?.message || "This record has nested child records. Delete it and all descendants?",
@@ -178,6 +198,8 @@ export function RecordView({ recordPath }: { recordPath: string }) {
         return;
       }
       toast.error(e?.message || String(e));
+    } finally {
+      setDeletingRecord(false);
     }
   };
 
@@ -276,25 +298,31 @@ export function RecordView({ recordPath }: { recordPath: string }) {
   return (
     <div className="space-y-6">
       {ancestors.length > 0 && (
-        <nav aria-label="Record hierarchy" className="flex flex-wrap items-center gap-1 text-xs text-muted-foreground">
-          <a href="#/data" className="hover:text-foreground hover:underline">
-            Data
-          </a>
-          {ancestors.map((anc) => (
-            <span key={anc.path} className="inline-flex items-center gap-1">
-              <ChevronRight className="size-3" />
-              <a href={`#/r/${anc.path}`} className="font-mono hover:text-foreground hover:underline">
-                {anc.segment}/{anc.id}
-              </a>
-            </span>
-          ))}
-          <ChevronRight className="size-3" />
-          <a href={backHref} className="hover:text-foreground hover:underline">
-            {words(leaf)}
-          </a>
-          <ChevronRight className="size-3" />
-          <span className="font-mono text-foreground">{id}</span>
-        </nav>
+        <Breadcrumb>
+          <BreadcrumbList className="font-mono text-xs">
+            <BreadcrumbItem>
+              <BreadcrumbLink href="#/data">data</BreadcrumbLink>
+            </BreadcrumbItem>
+            {ancestors.map((anc) => (
+              <Fragment key={anc.path}>
+                <BreadcrumbSeparator />
+                <BreadcrumbItem>
+                  <BreadcrumbLink href={`#/r/${anc.path}`}>
+                    {anc.segment}/{anc.id}
+                  </BreadcrumbLink>
+                </BreadcrumbItem>
+              </Fragment>
+            ))}
+            <BreadcrumbSeparator />
+            <BreadcrumbItem>
+              <BreadcrumbLink href={backHref}>{leaf}</BreadcrumbLink>
+            </BreadcrumbItem>
+            <BreadcrumbSeparator />
+            <BreadcrumbItem>
+              <BreadcrumbPage>{id}</BreadcrumbPage>
+            </BreadcrumbItem>
+          </BreadcrumbList>
+        </Breadcrumb>
       )}
 
       <PageHeader
@@ -328,8 +356,8 @@ export function RecordView({ recordPath }: { recordPath: string }) {
                 Restore
               </Button>
             ) : (
-              <Button variant="destructive" size="sm" onClick={handleDelete}>
-                <Trash2 className="mr-1.5 size-4" />
+              <Button variant="destructive" size="sm" onClick={() => setDeleteConfirmOpen(true)}>
+                <Trash2 data-icon="inline-start" />
                 Delete
               </Button>
             )}
@@ -411,9 +439,9 @@ export function RecordView({ recordPath }: { recordPath: string }) {
                 <div key={child.name} className="rounded-lg border border-border p-3 space-y-2.5">
                   <div className="flex flex-wrap items-center justify-between gap-2">
                     <div className="flex items-center gap-2">
-                      <span aria-hidden="true">{collectionIcon(childLeaf)}</span>
-                      <a href={childListHref} className="text-sm font-semibold hover:underline">
-                        {title(childLeaf)}
+                      <Folder className="size-4 text-primary" />
+                      <a href={childListHref} className="font-mono text-sm font-semibold hover:underline">
+                        {childLeaf}
                       </a>
                       <Badge variant="secondary" className="text-[11px] font-normal">
                         {items.length}
@@ -624,31 +652,55 @@ export function RecordView({ recordPath }: { recordPath: string }) {
         </DialogContent>
       </Dialog>
 
-      <Dialog open={Boolean(cascadeDeleteError)} onOpenChange={(o) => !o && setCascadeDeleteError(null)}>
-        <DialogContent className="max-w-md">
-          <DialogHeader>
-            <DialogTitle>Cascade delete nested children?</DialogTitle>
-            <DialogDescription>{cascadeDeleteError}</DialogDescription>
-          </DialogHeader>
+      <AlertDialog open={deleteConfirmOpen} onOpenChange={setDeleteConfirmOpen}>
+        <AlertDialogContent>
+          <AlertDialogHeader>
+            <AlertDialogTitle>Delete this record?</AlertDialogTitle>
+            <AlertDialogDescription>
+              <code className="font-mono">{recordPath}</code> will be soft-deleted and can be restored from history.
+            </AlertDialogDescription>
+          </AlertDialogHeader>
+          <AlertDialogFooter>
+            <AlertDialogCancel>Cancel</AlertDialogCancel>
+            <AlertDialogAction
+              variant="destructive"
+              disabled={deletingRecord}
+              onClick={(e) => {
+                e.preventDefault();
+                handleDelete();
+              }}
+            >
+              {deletingRecord ? "Deleting…" : "Delete"}
+            </AlertDialogAction>
+          </AlertDialogFooter>
+        </AlertDialogContent>
+      </AlertDialog>
+
+      <AlertDialog open={Boolean(cascadeDeleteError)} onOpenChange={(o) => !o && setCascadeDeleteError(null)}>
+        <AlertDialogContent>
+          <AlertDialogHeader>
+            <AlertDialogTitle>Cascade delete nested children?</AlertDialogTitle>
+            <AlertDialogDescription>{cascadeDeleteError}</AlertDialogDescription>
+          </AlertDialogHeader>
           <p className="text-xs text-muted-foreground">
             Using <code className="font-mono">force=true</code> soft-deletes{" "}
             <code className="font-mono">{recordPath}</code> along with all live descendant records.
           </p>
-          <DialogFooter>
-            <Button type="button" variant="outline" onClick={() => setCascadeDeleteError(null)}>
-              Cancel
-            </Button>
-            <Button
-              type="button"
+          <AlertDialogFooter>
+            <AlertDialogCancel>Cancel</AlertDialogCancel>
+            <AlertDialogAction
               variant="destructive"
               disabled={cascadeDeleting}
-              onClick={handleCascadeDelete}
+              onClick={(e) => {
+                e.preventDefault();
+                handleCascadeDelete();
+              }}
             >
               {cascadeDeleting ? "Deleting…" : "Cascade delete"}
-            </Button>
-          </DialogFooter>
-        </DialogContent>
-      </Dialog>
+            </AlertDialogAction>
+          </AlertDialogFooter>
+        </AlertDialogContent>
+      </AlertDialog>
     </div>
   );
 }

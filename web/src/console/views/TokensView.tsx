@@ -9,6 +9,7 @@ import { EmptyState } from "@/components/shared/empty-state";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
+import { Checkbox } from "@/components/ui/checkbox";
 import {
   Dialog,
   DialogContent,
@@ -19,6 +20,14 @@ import {
 } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
+import {
+  Select,
+  SelectContent,
+  SelectGroup,
+  SelectItem,
+  SelectTrigger,
+  SelectValue,
+} from "@/components/ui/select";
 import { Skeleton } from "@/components/ui/skeleton";
 
 type ScopeLevel = "none" | "read" | "propose" | "extend" | "write";
@@ -400,63 +409,76 @@ export function TokensView() {
               </div>
             </div>
 
-            <div className="space-y-1.5">
+            <div className="flex flex-col gap-1.5">
               <Label htmlFor="tok-kind">Client kind</Label>
-              <select
-                id="tok-kind"
+              <Select
                 value={clientKind}
-                onChange={(e) => setClientKind(e.target.value as ClientKind)}
-                className="h-9 w-full rounded-md border border-input bg-background px-2.5 text-xs"
+                onValueChange={(v) => setClientKind(v as ClientKind)}
               >
-                <option value="app">App (frontend, script, CLI — actor.is_agent = false)</option>
-                <option value="agent">Agent (AI assistant / automation — actor.is_agent = true)</option>
-              </select>
+                <SelectTrigger id="tok-kind" className="w-full text-xs">
+                  <SelectValue />
+                </SelectTrigger>
+                <SelectContent>
+                  <SelectGroup>
+                    <SelectItem value="app">App (frontend, script, CLI — actor.is_agent = false)</SelectItem>
+                    <SelectItem value="agent">Agent (AI assistant / automation — actor.is_agent = true)</SelectItem>
+                  </SelectGroup>
+                </SelectContent>
+              </Select>
               <p className="text-[11px] text-muted-foreground">
                 Controls <code className="font-mono">actor.is_agent</code> in collection CEL policies. MCP requests always evaluate as an agent.
               </p>
             </div>
 
-            <div className="space-y-2">
+            <div className="flex flex-col gap-2">
               <Label>Collection permissions</Label>
-              <div className="max-h-48 space-y-1.5 overflow-y-auto rounded-lg border border-border p-2.5">
+              <div className="max-h-48 flex flex-col gap-1.5 overflow-y-auto rounded-lg border border-border p-2.5">
                 {types.map((t) => (
                   <div key={t.name} className="flex items-center justify-between gap-2 text-xs">
                     <span className="font-mono">{t.name}</span>
-                    <select
+                    <Select
                       value={collScopes[t.name] || "none"}
-                      onChange={(e) =>
+                      onValueChange={(v) =>
                         setCollScopes((prev) => ({
                           ...prev,
-                          [t.name]: e.target.value as ScopeLevel,
+                          [t.name]: v as ScopeLevel,
                         }))
                       }
-                      className="h-7 rounded-md border border-input bg-background px-2 text-xs"
                     >
-                      <option value="none">No access</option>
-                      <option value="read">Read</option>
-                      <option value="propose">Read &amp; Propose</option>
-                      <option value="extend">Extend (ext only)</option>
-                      <option value="write">Read &amp; Write</option>
-                    </select>
+                      <SelectTrigger size="sm" className="w-36 text-xs">
+                        <SelectValue />
+                      </SelectTrigger>
+                      <SelectContent>
+                        <SelectGroup>
+                          <SelectItem value="none">No access</SelectItem>
+                          <SelectItem value="read">Read</SelectItem>
+                          <SelectItem value="propose">Read &amp; Propose</SelectItem>
+                          <SelectItem value="extend">Extend (ext only)</SelectItem>
+                          <SelectItem value="write">Read &amp; Write</SelectItem>
+                        </SelectGroup>
+                      </SelectContent>
+                    </Select>
                   </div>
                 ))}
               </div>
             </div>
 
-            <div className="space-y-2">
+            <div className="flex flex-col gap-2">
               <Label>Platform services</Label>
               <div className="grid grid-cols-2 gap-2 rounded-lg border border-border p-2.5 text-xs">
                 {Object.entries(serviceScopes).map(([scope, checked]) => (
-                  <label key={scope} className="flex items-center gap-2">
-                    <input
-                      type="checkbox"
+                  <div key={scope} className="flex items-center gap-2">
+                    <Checkbox
+                      id={`svc-scope-${scope}`}
                       checked={checked}
-                      onChange={(e) =>
-                        setServiceScopes((prev) => ({ ...prev, [scope]: e.target.checked }))
+                      onCheckedChange={(v) =>
+                        setServiceScopes((prev) => ({ ...prev, [scope]: Boolean(v) }))
                       }
                     />
-                    <span className="font-mono">{scope}</span>
-                  </label>
+                    <Label htmlFor={`svc-scope-${scope}`} className="cursor-pointer font-mono text-xs font-normal">
+                      {scope}
+                    </Label>
+                  </div>
                 ))}
               </div>
             </div>

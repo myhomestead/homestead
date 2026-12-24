@@ -1,3 +1,4 @@
+import { useEffect, useState } from "react"
 import {
   CircleCheckIcon,
   InfoIcon,
@@ -5,11 +6,15 @@ import {
   OctagonXIcon,
   TriangleAlertIcon,
 } from "lucide-react"
-import { getColorScheme } from "@/lib/theme"
+import { getColorScheme, subscribeColorScheme, type ColorSchemeMode } from "@/lib/theme"
 import { Toaster as Sonner, type ToasterProps } from "sonner"
 
 const Toaster = ({ ...props }: ToasterProps) => {
-  const theme = getColorScheme()
+  const [theme, setTheme] = useState<ColorSchemeMode>(getColorScheme)
+
+  useEffect(() => {
+    return subscribeColorScheme(setTheme)
+  }, [])
 
   return (
     <Sonner
@@ -22,14 +27,15 @@ const Toaster = ({ ...props }: ToasterProps) => {
         error: <OctagonXIcon className="size-4" />,
         loading: <Loader2Icon className="size-4 animate-spin" />,
       }}
-      style={
-        {
-          "--normal-bg": "var(--popover)",
-          "--normal-text": "var(--popover-foreground)",
-          "--normal-border": "var(--border)",
-          "--border-radius": "var(--radius)",
-        } as React.CSSProperties
-      }
+      toastOptions={{
+        classNames: {
+          toast:
+            "group toast bg-popover text-popover-foreground border border-border shadow-md",
+          description: "text-muted-foreground",
+          actionButton: "bg-primary text-primary-foreground",
+          cancelButton: "bg-muted text-muted-foreground",
+        },
+      }}
       {...props}
     />
   )
