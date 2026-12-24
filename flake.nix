@@ -29,6 +29,8 @@
               lockFile = ./Cargo.lock;
             };
 
+            nativeBuildInputs = [ pkgs.perl ];
+
             cargoBuildFlags = [ "-p" "homestead-cli" "--bin" "homestead" ];
             doCheck = false;
 

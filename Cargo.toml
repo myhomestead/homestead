@@ -35,5 +35,6 @@ http-body-util = "0.1"
 webauthn-rs = { version = "0.5", features = ["conditional-ui"] }
 webauthn-authenticator-rs = { version = "0.5", features = ["softpasskey"] }
 flate2 = "1"
+openssl = { version = "0.10", features = ["vendored"] }
 ring = "0.17"
 url = "2"
