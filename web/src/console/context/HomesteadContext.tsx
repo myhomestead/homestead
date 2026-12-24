@@ -98,7 +98,7 @@ export function HomesteadProvider({ children }: { children: ReactNode }) {
     setHomesteadState(hs);
     if (hs) {
       applyTheme(hs);
-      document.title = (hs.display_name as string) || "Your Homestead";
+      document.title = "Homestead Console";
     }
   }, []);
 

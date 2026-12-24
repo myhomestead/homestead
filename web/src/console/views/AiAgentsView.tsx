@@ -114,52 +114,60 @@ function ConnectionCard({
     .filter((x) => x.lvl !== "none");
 
   return (
-    <div className="rounded-xl border border-border bg-card p-4 space-y-3">
-      <div className="flex flex-wrap items-start justify-between gap-2">
-        <div className="space-y-1">
-          <div className="flex flex-wrap items-center gap-2">
-            <span className="font-semibold text-sm text-foreground">{conn.client_name}</span>
-            <Badge variant={conn.kind === "agent" ? "secondary" : "outline"} className="text-[11px]">
-              {conn.kind === "agent" ? "MCP Assistant" : "Connected App"}
-            </Badge>
-            {conn.include_builder !== false && conn.kind === "agent" && (
-              <Badge variant="outline" className="text-[11px]">
-                Builder
+    <Card>
+      <CardContent className="flex flex-col gap-3 py-4">
+        <div className="flex flex-wrap items-start justify-between gap-2">
+          <div className="flex flex-col gap-1">
+            <div className="flex flex-wrap items-center gap-2">
+              <span className="text-sm font-semibold text-foreground">{conn.client_name}</span>
+              <Badge variant={conn.kind === "agent" ? "secondary" : "outline"} className="text-[11px]">
+                {conn.kind === "agent" ? "MCP Assistant" : "Connected App"}
               </Badge>
-            )}
-            {conn.blobs_read && (
-              <Badge variant="outline" className="text-[11px]">
-                Files
-              </Badge>
-            )}
+              {conn.include_builder !== false && conn.kind === "agent" && (
+                <Badge variant="outline" className="text-[11px]">
+                  Builder
+                </Badge>
+              )}
+              {conn.blobs_read && (
+                <Badge variant="outline" className="text-[11px]">
+                  Files
+                </Badge>
+              )}
+            </div>
+            <p className="text-xs text-muted-foreground">
+              Connected {when(conn.create_time)}
+              {conn.last_used_time ? ` · Last used ${when(conn.last_used_time)}` : ""}
+              {conn.read_until ? ` · Data grant expires ${when(conn.read_until)}` : " · Persistent grant"}
+            </p>
           </div>
-          <p className="text-xs text-muted-foreground">
-            Connected {when(conn.create_time)}
-            {conn.last_used_time ? ` · Last used ${when(conn.last_used_time)}` : ""}
-            {conn.read_until ? ` · Data grant expires ${when(conn.read_until)}` : " · Persistent grant"}
-          </p>
-        </div>
-        <div className="flex items-center gap-2">
-          {conn.kind === "agent" && (
+          <div className="flex items-center gap-2">
+            {conn.kind === "agent" && (
+              <Button
+                type="button"
+                size="sm"
+                variant="outline"
+                onClick={() => {
+                  setLevels(connectionLevels(conn, collections));
+                  setBlobsRead(Boolean(conn.blobs_read));
+                  setIncludeBuilder(conn.include_builder !== false);
+                  setEditing((v) => !v);
+                }}
+              >
+                {editing ? "Cancel" : "Permissions"}
+              </Button>
+            )}
             <Button
               type="button"
-              size="sm"
-              variant="outline"
-              onClick={() => {
-                setLevels(connectionLevels(conn, collections));
-                setBlobsRead(Boolean(conn.blobs_read));
-                setIncludeBuilder(conn.include_builder !== false);
-                setEditing((v) => !v);
-              }}
+              size="icon"
+              variant="ghost"
+              className="size-8 text-muted-foreground hover:text-destructive"
+              aria-label={`Disconnect ${conn.client_name}`}
+              onClick={disconnect}
             >
-              {editing ? "Cancel" : "Permissions"}
+              <Trash2 className="size-3.5" />
             </Button>
-          )}
-          <Button type="button" size="sm" variant="ghost" onClick={disconnect}>
-            <Trash2 className="size-3.5 text-destructive" />
-          </Button>
+          </div>
         </div>
-      </div>
 
       {!editing && conn.kind === "agent" && (
         <div className="flex flex-wrap gap-1.5">
@@ -218,13 +226,14 @@ function ConnectionCard({
           </div>
           <div className="flex justify-end">
             <Button type="button" size="sm" disabled={saving} onClick={save}>
-              <Save className="mr-1.5 size-3.5" />
+              <Save data-icon="inline-start" />
               {saving ? "Saving…" : "Save permissions"}
             </Button>
           </div>
         </div>
       )}
-    </div>
+      </CardContent>
+    </Card>
   );
 }
 
@@ -355,17 +364,17 @@ export function AiAgentsView({ query }: { query?: string }) {
   ].join("\n");
 
   return (
-    <div className="space-y-6">
+    <div className="flex flex-col gap-6">
       <PageHeader
-        title="AI & MCP"
-        description="Connect assistants and configure AI."
+        title="Integrations"
+        description="Connect MCP assistants, use the SDK & CLI, and configure runtime AI providers."
       />
 
-      <Tabs value={activeTab} onValueChange={setActiveTab} className="space-y-4">
-        <TabsList>
+      <Tabs value={activeTab} onValueChange={setActiveTab} className="flex flex-col gap-4">
+        <TabsList className="w-fit">
           <TabsTrigger value="assistants" className="gap-1.5">
             <Bot className="size-3.5" />
-            Assistants (MCP)
+            MCP Assistants
           </TabsTrigger>
           <TabsTrigger value="backend" className="gap-1.5">
             <Code2 className="size-3.5" />
@@ -373,7 +382,7 @@ export function AiAgentsView({ query }: { query?: string }) {
           </TabsTrigger>
           <TabsTrigger value="in-app" className="gap-1.5">
             <Cpu className="size-3.5" />
-            In-App AI
+            AI Runtime
           </TabsTrigger>
         </TabsList>
 

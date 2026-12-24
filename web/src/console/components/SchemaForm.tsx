@@ -6,6 +6,14 @@ import { Label } from "@/components/ui/label";
 import { Checkbox } from "@/components/ui/checkbox";
 import { Button } from "@/components/ui/button";
 import { Alert, AlertDescription } from "@/components/ui/alert";
+import {
+  Select,
+  SelectContent,
+  SelectGroup,
+  SelectItem,
+  SelectTrigger,
+  SelectValue,
+} from "@/components/ui/select";
 
 interface SchemaFormProps {
   type: any;
@@ -128,26 +136,34 @@ export function SchemaForm({
         }
 
         if (spec.kind === "enum" && Array.isArray(spec.values)) {
+          const sentinel = "__none__";
+          const currentVal = values[key] ? String(values[key]) : sentinel;
           return (
-            <div key={key} className="space-y-1.5">
+            <div key={key} className="flex flex-col gap-1.5">
               <Label htmlFor={id} className="capitalize">
                 {words(key)}
                 {req && <span className="ml-0.5 text-destructive">*</span>}
               </Label>
-              <select
-                id={id}
-                value={values[key] || ""}
-                required={req}
-                onChange={(e) => setValues((v) => ({ ...v, [key]: e.target.value }))}
-                className="flex h-9 w-full rounded-md border border-input bg-card px-3 py-1 text-sm text-foreground shadow-xs focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+              <Select
+                value={currentVal}
+                onValueChange={(next) =>
+                  setValues((v) => ({ ...v, [key]: next === sentinel ? "" : next }))
+                }
               >
-                {!req && <option value="">—</option>}
-                {spec.values.map((opt: string) => (
-                  <option key={opt} value={opt}>
-                    {opt}
-                  </option>
-                ))}
-              </select>
+                <SelectTrigger id={id} className="w-full">
+                  <SelectValue placeholder="Select value…" />
+                </SelectTrigger>
+                <SelectContent>
+                  <SelectGroup>
+                    {!req && <SelectItem value={sentinel}>—</SelectItem>}
+                    {spec.values.map((opt: string) => (
+                      <SelectItem key={opt} value={opt}>
+                        {opt}
+                      </SelectItem>
+                    ))}
+                  </SelectGroup>
+                </SelectContent>
+              </Select>
             </div>
           );
         }

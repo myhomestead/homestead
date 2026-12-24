@@ -18,6 +18,7 @@ import { toast } from "sonner";
 import { api } from "@/lib/api";
 import { registerPasskey } from "@/lib/webauthn";
 import { useHomestead } from "../context/HomesteadContext";
+import { PageHeader } from "@/components/shared/page-header";
 import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
@@ -405,27 +406,25 @@ export function UsersAuthView() {
   };
 
   return (
-    <div className="space-y-6">
-      <div className="flex flex-wrap items-center justify-between gap-3">
-        <div>
-          <h1 className="text-2xl font-semibold tracking-tight">Users & Auth</h1>
-          <p className="text-sm text-muted-foreground">
-            Manage users, sign-in, and registration.
-          </p>
-        </div>
-        <div className="flex items-center gap-2">
-          <Button variant="outline" size="sm" onClick={loadAll} disabled={loading}>
-            <RefreshCw className="mr-1.5 size-3.5" />
-            Refresh
-          </Button>
-          {isSuperuser && (
-            <Button size="sm" onClick={() => setCreateUserOpen(true)}>
-              <UserPlus className="mr-1.5 size-3.5" />
-              New user
+    <div className="flex flex-col gap-6">
+      <PageHeader
+        title="Users & Auth"
+        description="Manage users, sign-in, and registration."
+        actions={
+          <>
+            <Button variant="outline" size="sm" onClick={loadAll} disabled={loading}>
+              <RefreshCw data-icon="inline-start" />
+              Refresh
             </Button>
-          )}
-        </div>
-      </div>
+            {isSuperuser && (
+              <Button size="sm" onClick={() => setCreateUserOpen(true)}>
+                <UserPlus data-icon="inline-start" />
+                New user
+              </Button>
+            )}
+          </>
+        }
+      />
 
       {error && (
         <Alert variant="destructive">

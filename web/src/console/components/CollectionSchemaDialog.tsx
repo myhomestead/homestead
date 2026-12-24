@@ -5,6 +5,8 @@ import { api } from "@/lib/api";
 import { collectionDepth, collectionLeafSegment, encodePathSegments } from "@/lib/format";
 import { useHomestead, type CollectionType } from "../context/HomesteadContext";
 import { Button } from "@/components/ui/button";
+import { Checkbox } from "@/components/ui/checkbox";
+import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "@/components/ui/collapsible";
 import {
   Dialog,
   DialogContent,
@@ -15,6 +17,14 @@ import {
 } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
+import {
+  Select,
+  SelectContent,
+  SelectGroup,
+  SelectItem,
+  SelectTrigger,
+  SelectValue,
+} from "@/components/ui/select";
 
 type SimpleKind = "string" | "number" | "bool" | "timestamp" | "money" | "enum" | "reference";
 
@@ -329,21 +339,28 @@ export function CollectionSchemaDialog({
               </div>
             ) : null
           ) : (
-            <div className="space-y-1.5">
+            <div className="flex flex-col gap-1.5">
               <Label htmlFor="coll-parent">Parent collection (optional)</Label>
-              <select
-                id="coll-parent"
-                value={parent}
-                onChange={(e) => setParent(e.target.value)}
-                className="h-9 w-full rounded-md border border-input bg-background px-2.5 text-sm"
+              <Select
+                value={parent || "__root__"}
+                onValueChange={(val) => setParent(val === "__root__" ? "" : val)}
               >
-                <option value="">None (top-level collection)</option>
-                {parentCandidates.map((p) => (
-                  <option key={p} value={p}>
-                    {p}
-                  </option>
-                ))}
-              </select>
+                <SelectTrigger id="coll-parent" className="w-full font-mono text-xs">
+                  <SelectValue placeholder="None (top-level collection)" />
+                </SelectTrigger>
+                <SelectContent>
+                  <SelectGroup>
+                    <SelectItem value="__root__" className="font-sans text-xs">
+                      None (top-level collection)
+                    </SelectItem>
+                    {parentCandidates.map((p) => (
+                      <SelectItem key={p} value={p} className="font-mono text-xs">
+                        {p}
+                      </SelectItem>
+                    ))}
+                  </SelectGroup>
+                </SelectContent>
+              </Select>
               {parent && (
                 <p className="text-[11px] text-muted-foreground">
                   Canonical key will be{" "}
@@ -436,37 +453,47 @@ export function CollectionSchemaDialog({
                         }
                         className="h-8 text-xs"
                       />
-                      <select
+                      <Select
                         value={f.kind}
-                        onChange={(e) =>
+                        onValueChange={(val) =>
                           setFields((prev) =>
                             prev.map((row, i) =>
-                              i === idx ? { ...row, kind: e.target.value as SimpleKind } : row,
+                              i === idx ? { ...row, kind: val as SimpleKind } : row,
                             ),
                           )
                         }
-                        className="h-8 rounded-md border border-input bg-background px-2 text-xs"
                       >
-                        <option value="string">string</option>
-                        <option value="number">number</option>
-                        <option value="bool">bool</option>
-                        <option value="timestamp">timestamp</option>
-                        <option value="money">money</option>
-                        <option value="enum">enum</option>
-                        <option value="reference">reference</option>
-                      </select>
-                      <label className="flex shrink-0 items-center gap-1 text-xs text-muted-foreground">
-                        <input
-                          type="checkbox"
+                        <SelectTrigger size="sm" className="w-28 font-mono text-xs">
+                          <SelectValue />
+                        </SelectTrigger>
+                        <SelectContent>
+                          <SelectGroup>
+                            <SelectItem value="string">string</SelectItem>
+                            <SelectItem value="number">number</SelectItem>
+                            <SelectItem value="bool">bool</SelectItem>
+                            <SelectItem value="timestamp">timestamp</SelectItem>
+                            <SelectItem value="money">money</SelectItem>
+                            <SelectItem value="enum">enum</SelectItem>
+                            <SelectItem value="reference">reference</SelectItem>
+                          </SelectGroup>
+                        </SelectContent>
+                      </Select>
+                      <div className="flex shrink-0 items-center gap-1.5">
+                        <Checkbox
+                          id={`field-req-${idx}`}
                           checked={f.required}
-                          onChange={(e) =>
+                          onCheckedChange={(checked) =>
                             setFields((prev) =>
-                              prev.map((row, i) => (i === idx ? { ...row, required: e.target.checked } : row)),
+                              prev.map((row, i) =>
+                                i === idx ? { ...row, required: Boolean(checked) } : row,
+                              ),
                             )
                           }
                         />
-                        Req
-                      </label>
+                        <Label htmlFor={`field-req-${idx}`} className="cursor-pointer text-xs font-normal text-muted-foreground">
+                          Req
+                        </Label>
+                      </div>
                       {fields.length > 1 && (
                         <Button
                           type="button"
@@ -501,22 +528,24 @@ export function CollectionSchemaDialog({
             </div>
           </div>
 
-          <div className="rounded-lg border border-border">
-            <button
-              type="button"
-              onClick={() => setPolicyOpen((prev) => !prev)}
-              className="flex w-full items-center justify-between px-3 py-2 text-left text-xs font-medium text-foreground hover:bg-muted/40"
-            >
-              <span className="flex items-center gap-1.5">
-                {policyOpen ? <ChevronDown className="size-3.5" /> : <ChevronRight className="size-3.5" />}
-                <ShieldCheck className="size-3.5 text-primary" />
-                Access &amp; Proposal Policy (CEL)
-              </span>
-              <span className="text-[11px] font-normal text-muted-foreground">
-                {hasAnyPolicy(policy) ? "Custom rules active" : "Default"}
-              </span>
-            </button>
-            {policyOpen && (
+          <Collapsible open={policyOpen} onOpenChange={setPolicyOpen} className="rounded-lg border border-border">
+            <CollapsibleTrigger asChild>
+              <Button
+                type="button"
+                variant="ghost"
+                className="h-auto w-full justify-between rounded-lg px-3 py-2 text-left text-xs font-medium text-foreground hover:bg-muted/40"
+              >
+                <span className="flex items-center gap-1.5">
+                  {policyOpen ? <ChevronDown className="size-3.5" /> : <ChevronRight className="size-3.5" />}
+                  <ShieldCheck className="size-3.5 text-primary" />
+                  Access &amp; Proposal Policy (CEL)
+                </span>
+                <span className="text-[11px] font-normal text-muted-foreground">
+                  {hasAnyPolicy(policy) ? "Custom rules active" : "Default"}
+                </span>
+              </Button>
+            </CollapsibleTrigger>
+            <CollapsibleContent>
               <div className="space-y-3 border-t border-border p-3 text-xs">
                 <div className="flex flex-wrap gap-1.5">
                   <Button
@@ -568,27 +597,32 @@ export function CollectionSchemaDialog({
                   <code className="font-mono">changed_fields</code>.
                 </p>
 
-                <div className="space-y-1">
+                <div className="flex flex-col gap-1">
                   <Label htmlFor="pol-posture" className="text-[11px]">
                     Default posture
                   </Label>
-                  <select
-                    id="pol-posture"
-                    value={policy.defaultPosture}
-                    onChange={(e) =>
+                  <Select
+                    value={policy.defaultPosture || "__default__"}
+                    onValueChange={(val) =>
                       setPolicy((p) => ({
                         ...p,
-                        defaultPosture: e.target.value as PolicyDraft["defaultPosture"],
+                        defaultPosture: (val === "__default__" ? "" : val) as PolicyDraft["defaultPosture"],
                       }))
                     }
-                    className="h-8 w-full rounded-md border border-input bg-background px-2 text-xs"
                   >
-                    <option value="">Default (baseline policy)</option>
-                    <option value="owner_and_grants">owner_and_grants (owner + grants only)</option>
-                    <option value="admin_only">admin_only (admins + grants only)</option>
-                    <option value="authenticated_read">authenticated_read (anyone reads, owner writes)</option>
-                    <option value="custom">custom (explicit allow + grants only)</option>
-                  </select>
+                    <SelectTrigger id="pol-posture" size="sm" className="w-full text-xs">
+                      <SelectValue />
+                    </SelectTrigger>
+                    <SelectContent>
+                      <SelectGroup>
+                        <SelectItem value="__default__">Default (baseline policy)</SelectItem>
+                        <SelectItem value="owner_and_grants">owner_and_grants (owner + grants only)</SelectItem>
+                        <SelectItem value="admin_only">admin_only (admins + grants only)</SelectItem>
+                        <SelectItem value="authenticated_read">authenticated_read (anyone reads, owner writes)</SelectItem>
+                        <SelectItem value="custom">custom (explicit allow + grants only)</SelectItem>
+                      </SelectGroup>
+                    </SelectContent>
+                  </Select>
                 </div>
 
                 <div className="grid gap-2 sm:grid-cols-2">
@@ -821,8 +855,8 @@ export function CollectionSchemaDialog({
                   ))}
                 </div>
               </div>
-            )}
-          </div>
+            </CollapsibleContent>
+          </Collapsible>
         </div>
         <DialogFooter>
           <Button type="button" variant="outline" onClick={() => onOpenChange(false)}>
