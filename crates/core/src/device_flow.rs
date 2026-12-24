@@ -141,7 +141,6 @@ fn approver_scope_ceiling(who: &Principal) -> Result<Vec<String>> {
             "schema:write".into(),
             "grants:manage".into(),
             "groups:write".into(),
-            "invites:create_guest".into(),
             "ai:use".into(),
             "ai:vision".into(),
         ]),

@@ -29,43 +29,30 @@ CREATE TABLE IF NOT EXISTS collections (
 pub const MAX_IDENT_LEN: usize = 48;
 const MAX_KIND_DEPTH: usize = 16;
 
-/// System/API route prefixes that cannot be registered as top-level custom collections.
+/// System/API route prefixes and active service scope prefixes that cannot be
+/// registered as top-level custom collections.
 pub const RESERVED_COLLECTION_NAMES: &[&str] = &[
-    "people",
     "users",
     "superusers",
     "auth",
     "blobs",
     "apps",
-    "invites",
     "sessions",
-    "shares",
     "proposals",
     "operations",
     "links",
-    "sandboxes",
     "schema",
     "backups",
     "changes",
     "types",
-    "examples",
-    "bindings",
     "homestead",
-    "oauth",
-    "registry",
     "auth-events",
     "access-log",
-    "app-approvals",
     "agent-connections",
     "oauth-requests",
-    "agent-tasks",
     "ai",
     "groups",
     "grants",
-    "permissions",
-    "sources",
-    "pipelines",
-    "ingest",
     "workers",
     "hooks",
     "actions",
@@ -1166,13 +1153,38 @@ mod tests {
         assert!(!is_valid_collection_ref("projects/grants"));
         assert!(!is_valid_collection_ref("blobs"));
         assert!(!is_valid_collection_ref("apps"));
-        assert!(!is_valid_collection_ref("bindings"));
+        assert!(!is_valid_collection_ref("workers"));
         assert!(!is_valid_collection_ref("schema"));
+        for unreserved in [
+            "people",
+            "invites",
+            "shares",
+            "sandboxes",
+            "examples",
+            "bindings",
+            "oauth",
+            "registry",
+            "app-approvals",
+            "agent-tasks",
+            "permissions",
+            "sources",
+            "pipelines",
+            "ingest",
+        ] {
+            assert!(
+                validate_collection_name(unreserved).is_ok(),
+                "{unreserved} should no longer be reserved"
+            );
+            assert!(
+                is_valid_collection_ref(unreserved),
+                "{unreserved} should be a valid collection ref"
+            );
+        }
     }
 
     #[test]
     fn validate_collection_spec_rejects_reserved_reference_targets_and_unknown_json_fields() {
-        for bad_target in ["apps", "invites", "schema", "bindings", "sandboxes", "Bad"] {
+        for bad_target in ["apps", "auth", "schema", "hooks", "workers", "Bad"] {
             let spec = Collection {
                 name: "notes".into(),
                 parent: None,
@@ -1196,7 +1208,7 @@ mod tests {
             );
         }
 
-        for good_target in ["users", "blobs", "recipes", "projects/tasks", "users/work-items"] {
+        for good_target in ["users", "blobs", "people", "recipes", "projects/tasks", "users/work-items"] {
             let spec = Collection {
                 name: "notes".into(),
                 parent: None,

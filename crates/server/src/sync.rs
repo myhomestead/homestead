@@ -123,7 +123,7 @@ pub async fn stream(
                     set.clear();
                     break;
                 }
-                if part != "operations" && part != "people" {
+                if part != "operations" {
                     hub.store.collection(part)?;
                 }
                 set.insert(part.to_string());
