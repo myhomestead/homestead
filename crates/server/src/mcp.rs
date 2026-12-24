@@ -374,7 +374,7 @@ impl McpResourceUri {
             if coll.is_empty() || coll.starts_with('/') || coll.ends_with('/') {
                 return None;
             }
-            if homestead_core::schema::validate_collection_key(coll).is_err() && coll != "people" {
+            if !homestead_core::schema::is_valid_collection_ref(coll) {
                 return None;
             }
             return Some(Self::Collection(coll.to_string()));
@@ -1979,9 +1979,7 @@ fn validate_subscribe_uri(hub: &Hub, who: &Principal, uri: &str) -> Result<Strin
     })?;
     match &parsed {
         McpResourceUri::Collection(coll) | McpResourceUri::Record { collection: coll, .. } => {
-            if coll != "people" {
-                hub.store.collection(coll)?;
-            }
+            hub.store.collection(coll)?;
             if let Principal::App { scopes, .. } = who {
                 if !app_allows_record_verb(scopes, coll, RecordVerb::Read) {
                     return Err(Error::PermissionDenied(format!(

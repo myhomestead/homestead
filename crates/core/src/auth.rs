@@ -374,10 +374,9 @@ fn scope_allows(scope: &str, access: Access, collection: &str) -> bool {
     coll_ok && level_ok
 }
 
-/// Scopes that aren't record collections. `blobs` covers files; the rest
-/// are for builder agents: `sandboxes` (make throwaway Homesteads) and
-/// `schema` (read the types and installed apps).
-pub const SERVICE_SCOPES: &[&str] = &["blobs", "sandboxes", "schema"];
+/// Scopes that aren't record collections: `blobs` covers files and `schema`
+/// covers reading or modifying collection types.
+pub const SERVICE_SCOPES: &[&str] = &["blobs", "schema"];
 
 pub(crate) fn validate_scopes(scopes: &[String]) -> Result<()> {
     if scopes.is_empty() {
@@ -395,9 +394,6 @@ pub(crate) fn validate_scopes(scopes: &[String]) -> Result<()> {
             }
             if coll == "groups" {
                 return matches!(level, "read" | "write");
-            }
-            if coll == "invites" {
-                return level == "create_guest";
             }
             if coll == "blobs" {
                 return matches!(
@@ -419,7 +415,7 @@ pub(crate) fn validate_scopes(scopes: &[String]) -> Result<()> {
         });
         if !ok {
             return Err(Error::invalid(format!(
-                "scope \"{scope}\" must look like receipts:read, projects/tasks:write, projects/*:read, receipts:propose, receipts:extend, schema:propose, albums:share, grants:manage, groups:read, invites:create_guest, blobs:read_referenced, ai:use, ai:vision, or *:read"
+                "scope \"{scope}\" must look like receipts:read, projects/tasks:write, projects/*:read, receipts:propose, receipts:extend, schema:propose, albums:share, grants:manage, groups:read, blobs:read_referenced, ai:use, ai:vision, or *:read"
             )));
         }
     }
@@ -524,12 +520,12 @@ pub fn scope_is_covered_by(candidate: &str, parent_scopes: &[String]) -> bool {
         let Some((p_coll, p_level)) = p.split_once(':') else {
             return false;
         };
-        // Explicit capability scopes (ai:*, grants:*, groups:*, invites:*) never match wildcards.
-        if matches!(c_coll, "ai" | "grants" | "groups" | "invites") {
+        // Explicit capability scopes (ai:*, grants:*, groups:*) never match wildcards.
+        if matches!(c_coll, "ai" | "grants" | "groups") {
             return p_coll == c_coll
                 && (p_level == c_level || (c_coll == "groups" && p_level == "write" && c_level == "read"));
         }
-        if c_coll == "blobs" || c_coll == "schema" || c_coll == "sandboxes" {
+        if c_coll == "blobs" || c_coll == "schema" {
             if p_coll != c_coll {
                 return false;
             }

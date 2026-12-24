@@ -495,7 +495,7 @@ impl Store {
         let mut out = vec![builtin];
         let mut stmt = conn.prepare(
             "SELECT name, parent, type_name, id_prefix, description, fields, policy
-             FROM collections WHERE name NOT IN ('people', 'users') ORDER BY name ASC",
+             FROM collections WHERE name != 'users' ORDER BY name ASC",
         )?;
         let rows = stmt.query_map([], row_to_collection)?;
         for row in rows {
@@ -2905,14 +2905,11 @@ pub fn encode_vector_blob(vector: &[f32]) -> Vec<u8> {
 
 /// Decodes a compact little-endian `f32` byte slice back into an embedding vector.
 pub fn decode_vector_blob(bytes: &[u8]) -> Option<Vec<f32>> {
-    if bytes.is_empty() || !bytes.len().is_multiple_of(4) {
+    let (chunks, remainder) = bytes.as_chunks::<4>();
+    if bytes.is_empty() || !remainder.is_empty() {
         return None;
     }
-    let mut out = Vec::with_capacity(bytes.len() / 4);
-    for chunk in bytes.chunks_exact(4) {
-        out.push(f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]));
-    }
-    Some(out)
+    Some(chunks.iter().copied().map(f32::from_le_bytes).collect())
 }
 
 /// Cosine similarity between two embedding vectors.
@@ -4880,4 +4877,39 @@ mod tests {
             .unwrap();
         assert_eq!(remaining_emb, 0);
     }
+
+    #[test]
+    fn custom_people_collection_full_lifecycle() {
+        let store = Store::open_in_memory().unwrap();
+        let spec: Collection = serde_json::from_value(json!({
+            "name": "people",
+            "type_name": "person",
+            "fields": [
+                {"name": "name", "kind": "string", "required": true}
+            ]
+        }))
+        .unwrap();
+        let created_coll = store.register_collection(&spec, "users/alex").unwrap();
+        assert_eq!(created_coll.name, "people");
+
+        let names: Vec<String> = store
+            .collections()
+            .unwrap()
+            .into_iter()
+            .map(|c| c.name)
+            .collect();
+        assert!(names.contains(&"users".to_string()));
+        assert!(names.contains(&"people".to_string()));
+
+        let rec = store
+            .create("people", Some("ada"), json!({"name": "Ada"}), "users/alex")
+            .unwrap();
+        assert_eq!(rec.path(), "people/ada");
+        assert_eq!(store.get("people", "ada").unwrap().data["name"], "Ada");
+
+        store.delete("people", "ada", None, "users/alex").unwrap();
+        store.delete_collection("people").unwrap();
+        assert!(matches!(store.collection("people"), Err(Error::NotFound(_))));
+    }
 }
+

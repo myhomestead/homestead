@@ -72,8 +72,8 @@ const CODE_SECONDS: i64 = 120;
 /// The longest a person can let an agent read real data in one timed approval.
 pub const MAX_READ_SECONDS: i64 = 24 * 3600;
 
-/// What an approved builder agent may do: read schemas and build in sandboxes.
-pub const BUILD_SCOPES: &[&str] = &["schema:read", "sandboxes:write"];
+/// What an approved builder agent may do by default: read collection schemas.
+pub const BUILD_SCOPES: &[&str] = &["schema:read"];
 /// The one OAuth scope clients ask for.
 pub const SCOPE: &str = "build";
 
@@ -146,7 +146,7 @@ pub struct AgentGrantSpec {
     /// Whether `read_blob` (`blobs:read`) is enabled for this assistant.
     #[serde(default)]
     pub blobs_read: bool,
-    /// Whether app-builder tools (`schema:read`, `sandboxes:write`) are enabled.
+    /// Whether builder schema tools (`schema:read`) are enabled.
     #[serde(default = "default_true")]
     pub include_builder: bool,
     /// Optional time limit in seconds. `None` means persistent until disconnected.

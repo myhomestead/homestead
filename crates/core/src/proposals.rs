@@ -918,9 +918,9 @@ impl Store {
                     normalized_changes.push(ProposalChange::SchemaUpdate { name, patch });
                 }
                 ProposalChange::SchemaDelete { name, force } => {
-                    if name == "people" {
+                    if name == "users" {
                         return Err(Error::FailedPrecondition(
-                            "the built-in \"people\" collection cannot be deleted".into(),
+                            "the built-in \"users\" collection cannot be deleted".into(),
                         ));
                     }
                     let _ = self.collection(&name)?;
