@@ -4,19 +4,21 @@ on:
   push:
     tags:
       - "v*"
-      - "desktop-v*"
   workflow_dispatch:
 
 permissions:
   contents: write
+  packages: write
 
 env:
   CARGO_TERM_COLOR: always
 
 jobs:
-  build-cli:
+  build-linux:
     name: Build CLI (${{ matrix.target }})
     runs-on: ${{ matrix.os }}
+    container:
+      image: rust:1-bookworm
     timeout-minutes: 30
     strategy:
       fail-fast: false
@@ -26,18 +28,12 @@ jobs:
             target: x86_64-unknown-linux-gnu
           - os: ubuntu-24.04-arm
             target: aarch64-unknown-linux-gnu
-          - os: macos-latest
-            target: aarch64-apple-darwin
-          - os: macos-latest
-            target: x86_64-apple-darwin
     steps:
+      - name: Configure git safe directory
+        run: git config --global --add safe.directory "${GITHUB_WORKSPACE}"
+
       - name: Checkout repository
         uses: actions/checkout@v4
-
-      - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: ${{ matrix.target }}
 
       - name: Cache Rust build artifacts
         uses: swatinem/rust-cache@v2
@@ -45,7 +41,7 @@ jobs:
           key: release-${{ matrix.target }}
 
       - name: Build homestead binary
-        run: cargo build --release --locked --target ${{ matrix.target }} -p homestead --bin homestead
+        run: cargo build --release --locked --target ${{ matrix.target }} -p homestead-cli --bin homestead
 
       - name: Package release archive
         shell: bash
@@ -64,83 +60,170 @@ jobs:
           name: cli-${{ matrix.target }}
           path: dist/*.tar.gz
 
-  build-macos-app:
-    name: Build macOS Desktop (.dmg)
-    runs-on: macos-latest
+  build-macos-windows:
+    name: Build CLI (${{ matrix.target }})
+    runs-on: ${{ matrix.os }}
     timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-latest
+            target: aarch64-apple-darwin
+            archive: tar.gz
+          - os: macos-latest
+            target: x86_64-apple-darwin
+            archive: tar.gz
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+            archive: zip
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
 
       - name: Cache Rust build artifacts
         uses: swatinem/rust-cache@v2
         with:
-          key: release-macos-app
+          key: release-${{ matrix.target }}
 
-      - name: Import Developer ID certificate (optional)
-        env:
-          MACOS_CERT_P12_BASE64: ${{ secrets.MACOS_CERT_P12_BASE64 }}
-          MACOS_CERT_PASSWORD: ${{ secrets.MACOS_CERT_PASSWORD }}
-          MACOS_SIGNING_IDENTITY: ${{ secrets.MACOS_SIGNING_IDENTITY }}
+      - name: Build homestead binary
+        run: cargo build --release --locked --target ${{ matrix.target }} -p homestead-cli --bin homestead
+
+      - name: Package release archive (macOS)
+        if: matrix.archive == 'tar.gz'
+        shell: bash
         run: |
-          if [[ -z "${MACOS_CERT_P12_BASE64:-}" || -z "${MACOS_CERT_PASSWORD:-}" || -z "${MACOS_SIGNING_IDENTITY:-}" ]]; then
-            echo "Developer ID signing secrets not configured; using ad-hoc signing."
-            exit 0
-          fi
-          KEYCHAIN_PATH="$RUNNER_TEMP/build.keychain-db"
-          KEYCHAIN_PASSWORD="$(openssl rand -hex 24)"
-          echo "$MACOS_CERT_P12_BASE64" | base64 --decode > "$RUNNER_TEMP/cert.p12"
-          security create-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN_PATH"
-          security set-keychain-settings -lut 21600 "$KEYCHAIN_PATH"
-          security unlock-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN_PATH"
-          security import "$RUNNER_TEMP/cert.p12" -P "$MACOS_CERT_PASSWORD" -A -t cert -f pkcs12 -k "$KEYCHAIN_PATH"
-          security list-keychain -d user -s "$KEYCHAIN_PATH"
-          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$KEYCHAIN_PASSWORD" "$KEYCHAIN_PATH"
-          rm -f "$RUNNER_TEMP/cert.p12"
-          echo "HOMESTEAD_CODESIGN_IDENTITY=$MACOS_SIGNING_IDENTITY" >> "$GITHUB_ENV"
+          VERSION="${GITHUB_REF_NAME}"
+          PKG="homestead-${VERSION}-${{ matrix.target }}"
+          mkdir -p "dist/${PKG}"
+          cp "target/${{ matrix.target }}/release/homestead" "dist/${PKG}/homestead"
+          cp README.md LICENSE "dist/${PKG}/"
+          chmod +x "dist/${PKG}/homestead"
+          tar -czf "dist/${PKG}.tar.gz" -C dist "${PKG}"
 
-      - name: Build Homestead.app
-        run: ./desktop-macos/build-app.sh
-
-      - name: Package macOS .dmg
+      - name: Package release archive (Windows)
+        if: matrix.archive == 'zip'
+        shell: pwsh
         run: |
-          hdiutil create \
-            -volname "Homestead" \
-            -srcfolder desktop-macos/build/Homestead.app \
-            -ov -format UDZO \
-            desktop-macos/build/Homestead-macOS.dmg
+          $Version = $env:GITHUB_REF_NAME
+          $Pkg = "homestead-$Version-${{ matrix.target }}"
+          New-Item -ItemType Directory -Path "dist/$Pkg" -Force | Out-Null
+          Copy-Item "target/${{ matrix.target }}/release/homestead.exe" "dist/$Pkg/homestead.exe"
+          Copy-Item "README.md", "LICENSE" "dist/$Pkg/"
+          Compress-Archive -Path "dist/$Pkg" -DestinationPath "dist/$Pkg.zip" -Force
 
-      - name: Notarize and staple .dmg (optional)
-        env:
-          APPLE_ID: ${{ secrets.APPLE_ID }}
-          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
-          APPLE_APP_SPECIFIC_PASSWORD: ${{ secrets.APPLE_APP_SPECIFIC_PASSWORD }}
-        run: |
-          if [[ -z "${HOMESTEAD_CODESIGN_IDENTITY:-}" || -z "${APPLE_ID:-}" || -z "${APPLE_TEAM_ID:-}" || -z "${APPLE_APP_SPECIFIC_PASSWORD:-}" ]]; then
-            echo "Notarization secrets not configured; skipping notarization."
-            exit 0
-          fi
-          xcrun notarytool submit desktop-macos/build/Homestead-macOS.dmg \
-            --apple-id "$APPLE_ID" \
-            --team-id "$APPLE_TEAM_ID" \
-            --password "$APPLE_APP_SPECIFIC_PASSWORD" \
-            --wait
-          xcrun stapler staple desktop-macos/build/Homestead-macOS.dmg
-
-      - name: Upload macOS .dmg
+      - name: Upload CLI archive
         uses: actions/upload-artifact@v4
         with:
-          name: macos-dmg
-          path: desktop-macos/build/Homestead-macOS.dmg
+          name: cli-${{ matrix.target }}
+          path: dist/homestead-*.*
+
+  publish-docker:
+    name: Publish Docker image (GHCR)
+    needs: [build-linux]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - name: Download Linux CLI archives
+        uses: actions/download-artifact@v4
+        with:
+          pattern: cli-*-unknown-linux-gnu
+          path: linux-archives
+          merge-multiple: true
+
+      - name: Prepare multi-arch Docker context
+        shell: bash
+        run: |
+          set -euo pipefail
+          VERSION="${GITHUB_REF_NAME}"
+          mkdir -p docker-ctx/linux/amd64 docker-ctx/linux/arm64
+
+          tar -xzf "linux-archives/homestead-${VERSION}-x86_64-unknown-linux-gnu.tar.gz" -C /tmp
+          cp "/tmp/homestead-${VERSION}-x86_64-unknown-linux-gnu/homestead" docker-ctx/linux/amd64/homestead
+
+          tar -xzf "linux-archives/homestead-${VERSION}-aarch64-unknown-linux-gnu.tar.gz" -C /tmp
+          cp "/tmp/homestead-${VERSION}-aarch64-unknown-linux-gnu/homestead" docker-ctx/linux/arm64/homestead
+
+          chmod +x docker-ctx/linux/amd64/homestead docker-ctx/linux/arm64/homestead
+
+          cat <<'EOF' > docker-ctx/Dockerfile
+          FROM debian:bookworm-slim
+          ARG TARGETOS
+          ARG TARGETARCH
+
+          RUN apt-get update \
+              && apt-get install -y --no-install-recommends ca-certificates curl \
+              && rm -rf /var/lib/apt/lists/* \
+              && useradd --system --uid 10001 --home-dir /data --create-home homestead
+
+          COPY ${TARGETOS}/${TARGETARCH}/homestead /usr/local/bin/homestead
+
+          USER homestead
+          WORKDIR /data
+          ENV HOMESTEAD_DIR=/data
+
+          EXPOSE 8787
+          VOLUME ["/data"]
+
+          HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
+              CMD curl -fsS http://127.0.0.1:8787/v1/homestead >/dev/null || exit 1
+
+          ENTRYPOINT ["homestead"]
+          CMD ["serve", "--dir", "/data", "--listen", "0.0.0.0:8787"]
+          EOF
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Extract Docker metadata
+        id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ghcr.io/${{ github.repository }}
+          tags: |
+            type=semver,pattern={{version}}
+            type=semver,pattern={{major}}.{{minor}}
+            type=raw,value=latest,enable=${{ !contains(github.ref_name, '-') }}
+          labels: |
+            org.opencontainers.image.title=Homestead
+            org.opencontainers.image.description=Single-binary SQLite Backend-as-a-Service built for apps and AI agents
+            org.opencontainers.image.url=https://myhomestead.dev
+            org.opencontainers.image.source=https://github.com/${{ github.repository }}
+            org.opencontainers.image.licenses=MIT
+
+      - name: Build and push multi-arch image
+        uses: docker/build-push-action@v6
+        with:
+          context: docker-ctx
+          file: docker-ctx/Dockerfile
+          platforms: linux/amd64,linux/arm64
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
 
   publish-release:
-    name: Publish GitHub Release
-    needs: [build-cli, build-macos-app]
-    if: startsWith(github.ref, 'refs/tags/')
+    name: Create Draft GitHub Release
+    needs: [build-linux, build-macos-windows]
+    if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
     steps:
       - name: Download all release artifacts
         uses: actions/download-artifact@v4
@@ -148,9 +231,94 @@ jobs:
           path: release-assets
           merge-multiple: true
 
-      - name: Generate SHA-256 checksums
+      - name: Generate checksums and package manifests
         working-directory: release-assets
-        run: sha256sum * > SHA256SUMS.txt
+        shell: bash
+        run: |
+          set -euo pipefail
+          TAG="${GITHUB_REF_NAME}"
+          VERSION="${TAG#v}"
+          REPO="${GITHUB_REPOSITORY}"
+
+          sha256sum homestead-* > SHA256SUMS.txt
+
+          sha_for() {
+            awk -v f="$1" '$2 == f { print $1 }' SHA256SUMS.txt
+          }
+
+          SHA_DARWIN_ARM64="$(sha_for "homestead-${TAG}-aarch64-apple-darwin.tar.gz")"
+          SHA_DARWIN_X64="$(sha_for "homestead-${TAG}-x86_64-apple-darwin.tar.gz")"
+          SHA_LINUX_ARM64="$(sha_for "homestead-${TAG}-aarch64-unknown-linux-gnu.tar.gz")"
+          SHA_LINUX_X64="$(sha_for "homestead-${TAG}-x86_64-unknown-linux-gnu.tar.gz")"
+          SHA_WIN_X64="$(sha_for "homestead-${TAG}-x86_64-pc-windows-msvc.zip")"
+
+          cat <<EOF > homestead.rb
+          class Homestead < Formula
+            desc "Single-binary SQLite Backend-as-a-Service built for apps and AI agents"
+            homepage "https://myhomestead.dev"
+            version "${VERSION}"
+            license "MIT"
+
+            on_macos do
+              if Hardware::CPU.arm?
+                url "https://github.com/${REPO}/releases/download/${TAG}/homestead-${TAG}-aarch64-apple-darwin.tar.gz"
+                sha256 "${SHA_DARWIN_ARM64}"
+              else
+                url "https://github.com/${REPO}/releases/download/${TAG}/homestead-${TAG}-x86_64-apple-darwin.tar.gz"
+                sha256 "${SHA_DARWIN_X64}"
+              end
+            end
+
+            on_linux do
+              if Hardware::CPU.arm? && Hardware::CPU.is_64_bit?
+                url "https://github.com/${REPO}/releases/download/${TAG}/homestead-${TAG}-aarch64-unknown-linux-gnu.tar.gz"
+                sha256 "${SHA_LINUX_ARM64}"
+              else
+                url "https://github.com/${REPO}/releases/download/${TAG}/homestead-${TAG}-x86_64-unknown-linux-gnu.tar.gz"
+                sha256 "${SHA_LINUX_X64}"
+              end
+            end
+
+            def install
+              bin.install "homestead"
+            end
+
+            test do
+              assert_match version.to_s, shell_output("#{bin}/homestead --version")
+            end
+          end
+          EOF
+
+          cat <<EOF > homestead.json
+          {
+            "version": "${VERSION}",
+            "description": "Single-binary SQLite Backend-as-a-Service built for apps and AI agents",
+            "homepage": "https://myhomestead.dev",
+            "license": "MIT",
+            "architecture": {
+              "64bit": {
+                "url": "https://github.com/${REPO}/releases/download/${TAG}/homestead-${TAG}-x86_64-pc-windows-msvc.zip",
+                "hash": "${SHA_WIN_X64}",
+                "extract_dir": "homestead-${TAG}-x86_64-pc-windows-msvc"
+              }
+            },
+            "bin": "homestead.exe",
+            "checkver": {
+              "github": "https://github.com/${REPO}"
+            },
+            "autoupdate": {
+              "architecture": {
+                "64bit": {
+                  "url": "https://github.com/${REPO}/releases/download/v\$version/homestead-v\$version-x86_64-pc-windows-msvc.zip",
+                  "extract_dir": "homestead-v\$version-x86_64-pc-windows-msvc"
+                }
+              },
+              "hash": {
+                "url": "\$baseurl/SHA256SUMS.txt"
+              }
+            }
+          }
+          EOF
 
       - name: Create draft GitHub Release
         env:

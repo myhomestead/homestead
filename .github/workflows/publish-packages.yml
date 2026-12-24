@@ -1,0 +1,283 @@
+name: Publish Packages
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to publish (e.g. v0.1.0)"
+        required: true
+        type: string
+
+permissions:
+  contents: read
+  id-token: write
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  resolve:
+    name: Resolve release tag
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.resolve.outputs.tag }}
+      version: ${{ steps.resolve.outputs.version }}
+    steps:
+      - id: resolve
+        shell: bash
+        run: |
+          TAG="${{ inputs.tag || github.event.release.tag_name }}"
+          if [[ -z "${TAG}" || "${TAG}" != v* ]]; then
+            echo "Expected a release tag starting with 'v', got: '${TAG}'" >&2
+            exit 1
+          fi
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "version=${TAG#v}" >> "$GITHUB_OUTPUT"
+
+  publish-crates:
+    name: Publish Rust crates (crates.io)
+    needs: [resolve]
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Check crates.io token
+        id: check
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
+        run: |
+          if [[ -z "${CARGO_REGISTRY_TOKEN:-}" ]]; then
+            echo "::notice::CARGO_REGISTRY_TOKEN is not configured; skipping crates.io publish."
+            echo "enabled=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "enabled=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Checkout release tag
+        if: steps.check.outputs.enabled == 'true'
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.resolve.outputs.tag }}
+
+      - name: Install Rust toolchain
+        if: steps.check.outputs.enabled == 'true'
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Rust build artifacts
+        if: steps.check.outputs.enabled == 'true'
+        uses: swatinem/rust-cache@v2
+        with:
+          key: publish-crates
+
+      - name: Verify workspace version matches tag
+        if: steps.check.outputs.enabled == 'true'
+        shell: bash
+        run: |
+          EXPECTED="${{ needs.resolve.outputs.version }}"
+          ACTUAL="$(awk -F'"' '/^version = / { print $2; exit }' Cargo.toml)"
+          if [[ "$ACTUAL" != "$EXPECTED" ]]; then
+            echo "Cargo.toml workspace version ($ACTUAL) does not match tag version ($EXPECTED)" >&2
+            exit 1
+          fi
+
+      - name: Publish crates in dependency order
+        if: steps.check.outputs.enabled == 'true'
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          VERSION="${{ needs.resolve.outputs.version }}"
+
+          is_published() {
+            local crate="$1"
+            curl -fsSL -H "User-Agent: homestead-release (https://github.com/${GITHUB_REPOSITORY})" \
+              "https://crates.io/api/v1/crates/${crate}/${VERSION}" >/dev/null 2>&1
+          }
+
+          wait_for_index() {
+            local crate="$1"
+            for i in $(seq 1 30); do
+              if is_published "$crate"; then
+                return 0
+              fi
+              echo "Waiting for ${crate} ${VERSION} to appear on crates.io (${i}/30)..."
+              sleep 10
+            done
+            echo "Timed out waiting for ${crate} ${VERSION} on crates.io" >&2
+            exit 1
+          }
+
+          for crate in homestead-core homestead-server homestead-cli; do
+            if is_published "$crate"; then
+              echo "${crate} ${VERSION} is already published; skipping."
+              continue
+            fi
+            echo "Publishing ${crate} ${VERSION}..."
+            cargo publish -p "$crate"
+            if [[ "$crate" != "homestead-cli" ]]; then
+              wait_for_index "$crate"
+              sleep 15
+            fi
+          done
+
+  publish-npm:
+    name: Publish JS/TS SDK (npm)
+    needs: [resolve]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - name: Check npm token
+        id: check
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+        run: |
+          if [[ -z "${NODE_AUTH_TOKEN:-}" ]]; then
+            echo "::notice::NPM_TOKEN is not configured; skipping npm publish."
+            echo "enabled=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "enabled=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Checkout release tag
+        if: steps.check.outputs.enabled == 'true'
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.resolve.outputs.tag }}
+
+      - name: Set up Node.js
+        if: steps.check.outputs.enabled == 'true'
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          registry-url: "https://registry.npmjs.org"
+
+      - name: Verify SDK version and tests
+        if: steps.check.outputs.enabled == 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          EXPECTED="${{ needs.resolve.outputs.version }}"
+          ACTUAL="$(node -p "require('./sdk/js/package.json').version")"
+          if [[ "$ACTUAL" != "$EXPECTED" ]]; then
+            echo "sdk/js/package.json version ($ACTUAL) does not match tag version ($EXPECTED)" >&2
+            exit 1
+          fi
+          npm --prefix sdk/js test
+
+      - name: Publish @myhomestead/sdk to npm
+        if: steps.check.outputs.enabled == 'true'
+        working-directory: sdk/js
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          VERSION="${{ needs.resolve.outputs.version }}"
+          if npm view "@myhomestead/sdk@${VERSION}" version >/dev/null 2>&1; then
+            echo "@myhomestead/sdk@${VERSION} is already published; skipping."
+            exit 0
+          fi
+          npm publish --provenance --access public
+
+  publish-homebrew-tap:
+    name: Update Homebrew Tap (myhomestead/homebrew-tap)
+    needs: [resolve]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Check Homebrew tap token
+        id: check
+        env:
+          TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN || secrets.TAP_GITHUB_TOKEN }}
+        run: |
+          if [[ -z "${TAP_TOKEN:-}" ]]; then
+            echo "::notice::HOMEBREW_TAP_TOKEN (or TAP_GITHUB_TOKEN) is not configured; skipping Homebrew tap update."
+            echo "enabled=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "enabled=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Download homestead.rb from GitHub Release
+        if: steps.check.outputs.enabled == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh release download "${{ needs.resolve.outputs.tag }}" \
+            --repo "${GITHUB_REPOSITORY}" \
+            --pattern "homestead.rb" \
+            --dir release-manifests
+
+      - name: Push Formula/homestead.rb to myhomestead/homebrew-tap
+        if: steps.check.outputs.enabled == 'true'
+        env:
+          TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN || secrets.TAP_GITHUB_TOKEN }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          git clone "https://x-access-token:${TAP_TOKEN}@github.com/myhomestead/homebrew-tap.git" tap
+          mkdir -p tap/Formula
+          cp release-manifests/homestead.rb tap/Formula/homestead.rb
+          cd tap
+          git config user.name "homestead-release-bot"
+          git config user.email "release-bot@myhomestead.dev"
+          git add Formula/homestead.rb
+          if git diff --cached --quiet; then
+            echo "Formula/homestead.rb is already up to date."
+          else
+            git commit -m "homestead ${{ needs.resolve.outputs.version }}"
+            git push
+          fi
+
+  publish-scoop-bucket:
+    name: Update Scoop Bucket (myhomestead/scoop-bucket)
+    needs: [resolve]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Check Scoop bucket token
+        id: check
+        env:
+          TAP_TOKEN: ${{ secrets.SCOOP_BUCKET_TOKEN || secrets.TAP_GITHUB_TOKEN }}
+        run: |
+          if [[ -z "${TAP_TOKEN:-}" ]]; then
+            echo "::notice::SCOOP_BUCKET_TOKEN (or TAP_GITHUB_TOKEN) is not configured; skipping Scoop bucket update."
+            echo "enabled=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "enabled=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Download homestead.json from GitHub Release
+        if: steps.check.outputs.enabled == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh release download "${{ needs.resolve.outputs.tag }}" \
+            --repo "${GITHUB_REPOSITORY}" \
+            --pattern "homestead.json" \
+            --dir release-manifests
+
+      - name: Push bucket/homestead.json to myhomestead/scoop-bucket
+        if: steps.check.outputs.enabled == 'true'
+        env:
+          TAP_TOKEN: ${{ secrets.SCOOP_BUCKET_TOKEN || secrets.TAP_GITHUB_TOKEN }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          git clone "https://x-access-token:${TAP_TOKEN}@github.com/myhomestead/scoop-bucket.git" scoop
+          mkdir -p scoop/bucket
+          cp release-manifests/homestead.json scoop/bucket/homestead.json
+          cd scoop
+          git config user.name "homestead-release-bot"
+          git config user.email "release-bot@myhomestead.dev"
+          git add bucket/homestead.json
+          if git diff --cached --quiet; then
+            echo "bucket/homestead.json is already up to date."
+          else
+            git commit -m "homestead ${{ needs.resolve.outputs.version }}"
+            git push
+          fi

@@ -22,7 +22,7 @@ endif
 	mac-dev mac-isolated mac-fresh mac-mock mac-build mac-release mac-dmg \
 	mac-test mac-test-live mac-snapshots mac-xcode \
 	hub hub-release hub-run cli \
-	web-install web-build web-console web-dev \
+	web-install web-build web-console web-dev sync-sdk-types \
 	test test-rust test-js check lint-js \
 	clean clean-mac clean-all
 
@@ -79,16 +79,16 @@ mac-xcode: ## Open the macOS Swift package in Xcode
 ### Rust Server & CLI
 
 hub: ## Build homestead (debug)
-	cargo build -p homestead --bin homestead
+	cargo build -p homestead-cli --bin homestead
 
 hub-release: ## Build homestead (release)
-	cargo build --release -p homestead --bin homestead
+	cargo build --release -p homestead-cli --bin homestead
 
 hub-run: ## Run homestead server locally (DB=homestead.db PORT=8787)
-	cargo run -p homestead --bin homestead -- serve --db "$(DB)" --listen "127.0.0.1:$(PORT)"
+	cargo run -p homestead-cli --bin homestead -- serve --db "$(DB)" --listen "127.0.0.1:$(PORT)"
 
 cli: ## Build homestead CLI (debug)
-	cargo build -p homestead
+	cargo build -p homestead-cli
 
 ### Web UI (React + Tailwind v4 + shadcn/ui)
 
@@ -104,6 +104,9 @@ web-build: ## Build console + typecheck
 
 web-dev: ## Run Vite dev server for console (proxies /v1 to 127.0.0.1:8787)
 	npm --prefix web run dev:console
+
+sync-sdk-types: ## Sync sdk/js/homestead.d.ts into crates/server/console/
+	cp sdk/js/homestead.d.ts crates/server/console/homestead.d.ts
 
 ### Testing & Verification
 

@@ -11,4 +11,4 @@
   - `npm --prefix web run typecheck && npm --prefix web run build:console`
   - `npm --prefix sdk/js test && make lint-js`
   - `node --test e2e/harness.test.mjs`
-  - On macOS when changing `desktop-macos/` or server API shapes: `cargo build -p homestead --bin homestead`, `swift build --package-path desktop-macos`, and `HOMESTEAD_LIVE_HUB_TEST=1 swift test --package-path desktop-macos`.
+  - On macOS when changing `desktop-macos/` or server API shapes: `cargo build -p homestead-cli --bin homestead`, `swift build --package-path desktop-macos`, and `HOMESTEAD_LIVE_HUB_TEST=1 swift test --package-path desktop-macos`.

@@ -84,7 +84,7 @@ fn default_dir() -> PathBuf {
             return PathBuf::from(trimmed);
         }
     }
-    if let Ok(home) = std::env::var("HOME") {
+    if let Ok(home) = std::env::var("HOME").or_else(|_| std::env::var("USERPROFILE")) {
         return PathBuf::from(home).join("homestead");
     }
     PathBuf::from("./homestead")

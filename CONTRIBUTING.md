@@ -27,7 +27,7 @@ Before making changes, read [`docs/architecture.md`](docs/architecture.md) and [
 ```sh
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
-cargo build -p homestead --bin homestead && node --test examples/expense-approval-agent/demo.test.mjs
+cargo build -p homestead-cli --bin homestead && node --test examples/expense-approval-agent/demo.test.mjs
 npm --prefix web run typecheck && npm --prefix web run build:console
 npm --prefix sdk/js test && make lint-js
 node --test e2e/harness.test.mjs
@@ -37,7 +37,7 @@ npm --prefix website run build
 On macOS (when changing `desktop-macos/` or server API shapes):
 
 ```sh
-cargo build -p homestead --bin homestead
+cargo build -p homestead-cli --bin homestead
 swift build --package-path desktop-macos
 HOMESTEAD_LIVE_HUB_TEST=1 swift test --package-path desktop-macos
 ```

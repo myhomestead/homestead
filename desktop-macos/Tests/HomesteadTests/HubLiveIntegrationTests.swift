@@ -28,7 +28,7 @@ final class HubLiveIntegrationTests: XCTestCase {
             if required {
                 XCTFail("HOMESTEAD_LIVE_HUB_TEST=1 but homestead binary was not found.")
             }
-            throw XCTSkip("Build homestead first (`cargo build -p homestead --bin homestead`) to run live Rust↔Swift contract tests.")
+            throw XCTSkip("Build homestead first (`cargo build -p homestead-cli --bin homestead`) to run live Rust↔Swift contract tests.")
         }
 
         let port = try allocateFreeLoopbackPort()

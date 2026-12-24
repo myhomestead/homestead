@@ -1,8 +1,14 @@
-# Homestead SDK (JavaScript / TypeScript)
+# Homestead SDK (`@myhomestead/sdk`)
 
 An AEP-native, zero-dependency Client SDK for Node 22+, Bun, Deno, Vite, Next.js,
-CLIs, and Pull Workers. See [`docs/aep-client-sdk.md`](../../docs/aep-client-sdk.md)
-and the runnable [`examples/expense-approval-agent/`](../../examples/expense-approval-agent/README.md) walkthrough.
+CLIs, and Pull Workers. See the [AEP Client SDK Guide](https://myhomestead.dev/docs/aep-client-sdk/)
+and the runnable [Expense Approval Agent example](https://github.com/myhomestead/homestead/tree/main/examples/expense-approval-agent).
+
+## Install
+
+```sh
+npm install @myhomestead/sdk
+```
 
 ## 1. Client (`createClient`)
 
@@ -81,7 +87,7 @@ worker.afterUpdate("expenses", async (ctx) => {
 await worker.start();
 ```
 
-See [`docs/hooks-and-actions.md`](../../docs/hooks-and-actions.md) for delivery semantics,
+See the [Hooks & Custom Actions Guide](https://myhomestead.dev/docs/hooks-and-actions/) for delivery semantics,
 `recheck_on_approval`, lease heartbeats, and dead-letter replay.
 
 Test: `npm --prefix sdk/js test` (Node 22+).

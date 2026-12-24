@@ -31,7 +31,7 @@ Your Homestead data lives in `~/homestead/data/` by default (shared with
 
 ```sh
 # Build homestead (debug) once so live Rust↔Swift contract tests run
-cargo build -p homestead --bin homestead
+cargo build -p homestead-cli --bin homestead
 
 # Run unit, snapshot render, and live Rust↔Swift integration tests
 swift test --package-path desktop-macos

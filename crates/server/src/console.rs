@@ -7,7 +7,7 @@ use homestead_core::Error;
 
 use crate::{ApiError, AppState};
 
-pub const SDK_TYPES: &str = include_str!("../../../sdk/js/homestead.d.ts");
+pub const SDK_TYPES: &str = include_str!("../console/homestead.d.ts");
 
 const CONSOLE_HTML: &str = include_str!("../console/index.html");
 const CONSOLE_JS: &str = include_str!("../console/app.js");
@@ -453,4 +453,21 @@ pub fn serve_console(hub: &crate::Hub, path: &str) -> Option<Response> {
     set(h, header::REFERRER_POLICY, "no-referrer");
     set(h, header::CACHE_CONTROL, "no-cache");
     Some(res)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn embedded_sdk_types_match_workspace_sdk() {
+        let workspace_dts = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../sdk/js/homestead.d.ts");
+        if let Ok(expected) = std::fs::read_to_string(&workspace_dts) {
+            assert_eq!(
+                SDK_TYPES, expected,
+                "crates/server/console/homestead.d.ts is out of sync with sdk/js/homestead.d.ts; run `make sync-sdk-types`"
+            );
+        }
+    }
 }

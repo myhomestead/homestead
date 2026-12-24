@@ -22,6 +22,11 @@ pub fn config_path() -> PathBuf {
         .or_else(|| {
             std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config").join("homestead"))
         })
+        .or_else(|| std::env::var_os("APPDATA").map(|h| PathBuf::from(h).join("homestead")))
+        .or_else(|| {
+            std::env::var_os("USERPROFILE")
+                .map(|h| PathBuf::from(h).join(".config").join("homestead"))
+        })
         .unwrap_or_else(|| PathBuf::from(".homestead"));
     base.join("config.json")
 }

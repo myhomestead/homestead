@@ -92,7 +92,7 @@ mkdir -p "$BUILD_DIR"
 # 1. Build homestead (debug) if needed (skipped in --mock mode unless --with-hub)
 if [[ "$BUILD_HUB" == true ]] || { [[ "$MOCK_MODE" == false ]] && [[ ! -x "$HUB_DEBUG_BIN" ]]; }; then
   echo "▸ Building homestead (debug)…"
-  cargo build -p homestead --bin homestead --manifest-path "$REPO_ROOT/Cargo.toml"
+  cargo build -p homestead-cli --bin homestead --manifest-path "$REPO_ROOT/Cargo.toml"
 fi
 
 # 2. Incremental Swift debug build

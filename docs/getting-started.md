@@ -4,10 +4,35 @@ Homestead is a single-binary SQLite Backend-as-a-Service built for **both** web/
 
 ## 1. Install and Run
 
-### Single-binary CLI (macOS & Linux)
+### Single-binary CLI (macOS, Linux, Windows)
+
+Choose your preferred package manager or installer:
 
 ```sh
-cargo install --path crates/homestead
+# Homebrew (macOS & Linux)
+brew install myhomestead/tap/homestead
+
+# Shell installer (macOS & Linux)
+curl -fsSL https://myhomestead.dev/install.sh | sh
+
+# Scoop (Windows)
+scoop bucket add myhomestead https://github.com/myhomestead/scoop-bucket
+scoop install homestead
+
+# PowerShell installer (Windows)
+irm https://myhomestead.dev/install.ps1 | iex
+
+# Cargo (prebuilt via cargo-binstall, or build from crates.io)
+cargo binstall homestead-cli
+cargo install homestead-cli
+
+# Nix
+nix run github:myhomestead/homestead -- serve --open
+```
+
+Or download a prebuilt archive with SHA-256 checksums from [GitHub Releases](https://github.com/myhomestead/homestead/releases), then start the server:
+
+```sh
 homestead serve --open
 ```
 
@@ -19,6 +44,16 @@ By default, Homestead stores its SQLite database and blobs under `~/homestead/da
 - **MCP Server:** `http://localhost:8787/mcp`
 
 Override paths and ports with `--dir`, `--db`, `--listen`, `--origin`, `--port`, or `HOMESTEAD_DIR`.
+
+### Docker (multi-arch `linux/amd64` & `linux/arm64`)
+
+```sh
+docker run -p 8787:8787 \
+  -v homestead-data:/data \
+  -e HOMESTEAD_SUPERUSER_EMAIL=admin@example.com \
+  -e HOMESTEAD_SUPERUSER_PASSWORD='change-me-now' \
+  ghcr.io/myhomestead/homestead:latest
+```
 
 ### Headless / CI Bootstrap
 
@@ -37,9 +72,13 @@ homestead superuser create --email admin@example.com --password 'change-me-now' 
 homestead superuser list
 ```
 
-### macOS Menu-Bar Runner
+### Building from Source (including experimental macOS menu-bar runner)
 
-Download **Homestead** (`.dmg`) from GitHub Releases or build from [`desktop-macos/`](../desktop-macos/README.md). On first launch it opens a native Quick Start window to create your superuser (or restore a `.hsbackup`), then stays in your menu bar with 1-click **Open Data UI**, **Copy API URL**, **Copy MCP URL**, **Back Up Now**, **Start at login**, and **Keep Mac awake**.
+```sh
+cargo install --path crates/homestead
+```
+
+An experimental SwiftUI macOS menu-bar runner can also be built from source in [`desktop-macos/`](../desktop-macos/README.md).
 
 ## 2. Log In & Create Your First Collection
 
@@ -61,6 +100,10 @@ Creating `tasks` immediately exposes standard AEP REST endpoints (`/v1/tasks`), 
 Homestead serves both surfaces from the same SQLite database and policy kernel. Start with whichever fits your workflow—or wire up both.
 
 ### Path A: Connect a Web or Mobile App (`@myhomestead/sdk`)
+
+```sh
+npm install @myhomestead/sdk
+```
 
 ```ts
 import { createClient } from "@myhomestead/sdk";
@@ -106,7 +149,7 @@ See [AI Agents & MCP](agents.md) for the full MCP tool catalog, tri-state CEL gu
 See both sides working together—dynamic collections, scoped MCP reads with field redaction, routine (`200 OK`) vs. proposal-gated (`202 Accepted`) agent writes, human approval with `recheck_on_approval`, a retry-safe Pull Worker, and a unified activity trail:
 
 ```sh
-cargo build -p homestead --bin homestead
+cargo build -p homestead-cli --bin homestead
 node examples/expense-approval-agent/demo.mjs
 ```
 

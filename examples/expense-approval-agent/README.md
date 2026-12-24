@@ -18,7 +18,7 @@ This runnable example proves Homestead's core agentic BaaS loop in under two min
 
 ```sh
 # 1. Build the single-binary Homestead server
-cargo build -p homestead --bin homestead
+cargo build -p homestead-cli --bin homestead
 
 # 2. Run the self-contained end-to-end demo (spawns a temporary Homestead server automatically)
 node examples/expense-approval-agent/demo.mjs
@@ -36,7 +36,7 @@ If you want to inspect the live data, proposals, and invocations in the embedded
 
 ```sh
 # Terminal 1: Start Homestead (note the printed one-time Setup code)
-cargo run -p homestead --bin homestead -- serve
+cargo run -p homestead-cli --bin homestead -- serve
 
 # Terminal 2: Run repeatable setup (prints tokens)
 HOMESTEAD_URL=http://localhost:8787 HOMESTEAD_SETUP_CODE=<printed-code> \

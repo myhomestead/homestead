@@ -6,7 +6,7 @@
 // automatically on an ephemeral port (cleaning up on exit).
 //
 // Usage:
-//   cargo build -p homestead --bin homestead
+//   cargo build -p homestead-cli --bin homestead
 //   node examples/expense-approval-agent/demo.mjs
 import { spawn } from "node:child_process";
 import fs from "node:fs";

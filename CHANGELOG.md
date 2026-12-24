@@ -6,9 +6,14 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.1.0] - 2026-12-23
+
+Initial public release of Homestead.
+
 ### Added
 
-- Single-binary Rust BaaS (`homestead`) backed by SQLite with dynamic collections, AEP REST API, live OpenAPI 3.1 (`/v1/openapi.json`), real-time SSE streams, revisions, links, blobs, and hybrid FTS5 + semantic search.
+- Single-binary Rust BaaS (`homestead`) backed by SQLite with dynamic collections, AEP-compliant top-level and nested sub-collections, live OpenAPI 3.1 (`/v1/openapi.json`), real-time SSE streams, revisions, links, and blobs.
+- Unified search engine combining FTS5 full-text search, hybrid CEL-filtered retrieval, async binary chunked vector embeddings, and ergonomic MCP search tools.
 - Auth v2 with isolated `superusers`, built-in `users` collection, Argon2id email/password login, WebAuthn passkeys, external OAuth2/OIDC providers, and RFC 8628 device authorization flow.
 - Permissions v2 with nested `groups`, `grants`, tri-state collection CEL policies (`allow`, `require_proposal`, `deny`), per-field read redaction, token attenuation, and `POST /v1/policies:explain`.
 - Human-in-the-loop Proposals & AEP-151 Long-Running Operations (`202 Accepted`), approval review UI, and `recheck_on_approval` hooks.
@@ -18,6 +23,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - JavaScript/TypeScript Client SDK (`@myhomestead/sdk`) with offline sync, SSE `watch()`, Auth v2 helpers, Pull Worker runner, and live `homestead typegen`.
 - Brokered local-first AI service (Ollama / LM Studio and optional cloud providers) with privacy locks and daily quotas.
 - Encrypted deduplicated backups (`.hsbackup`) with emergency recovery keys, verification, and restore.
-- Embedded React + Tailwind v4 Console UI and thin SwiftUI macOS menu-bar runner (`desktop-macos/`).
-- Runnable flagship example (`examples/expense-approval-agent`) and public documentation site (`myhomestead.dev`).
-- CLI `--version` / `-V` flag, multi-stage `Dockerfile`, cross-platform release workflow, and MIT `LICENSE` + `SECURITY.md` + `CONTRIBUTING.md`.
+- Embedded React + Tailwind v4 Console UI, runnable flagship example (`examples/expense-approval-agent`), and public documentation site (`myhomestead.dev`) with `llms.txt` / `llms-full.txt`.
+- Multi-platform CLI & package distribution: GitHub Releases (macOS, Linux, Windows), Homebrew tap, Scoop bucket, crates.io + `cargo-binstall`, npm (`@myhomestead/sdk`), multi-arch Docker/GHCR images (`linux/amd64`, `linux/arm64`), Nix flake, and shell/PowerShell installers.
+
+[Unreleased]: https://github.com/myhomestead/homestead/compare/v0.1.0...HEAD
+[0.1.0]: https://github.com/myhomestead/homestead/releases/tag/v0.1.0

@@ -5,9 +5,8 @@ WORKDIR /src
 
 COPY Cargo.toml Cargo.lock ./
 COPY crates ./crates
-COPY sdk/js/homestead.d.ts ./sdk/js/homestead.d.ts
 
-RUN cargo build --release --locked -p homestead --bin homestead
+RUN cargo build --release --locked -p homestead-cli --bin homestead
 
 FROM debian:bookworm-slim AS runtime
 RUN apt-get update \

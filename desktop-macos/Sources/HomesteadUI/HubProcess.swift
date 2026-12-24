@@ -167,7 +167,7 @@ public final class HubProcess {
         guard let binary = Self.locateHubBinary() else {
             throw HubAPIError.server(
                 status: 0,
-                message: "Could not find the homestead binary. Run `cargo build -p homestead --bin homestead` or `./desktop-macos/dev.sh` first."
+                message: "Could not find the homestead binary. Run `cargo build -p homestead-cli --bin homestead` or `./desktop-macos/dev.sh` first."
             )
         }
 

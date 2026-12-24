@@ -1,5 +1,5 @@
 [package]
-name = "homestead"
+name = "homestead-cli"
 description = "Homestead: single-binary AI-native AEP backend with Data UI, OpenAPI 3.1, Client SDK, MCP server, hooks, actions, and local-first AI"
 version.workspace = true
 edition.workspace = true
@@ -26,3 +26,11 @@ tokio = { workspace = true, features = ["rt-multi-thread", "macros", "net", "sig
 axum.workspace = true
 tower.workspace = true
 http-body-util.workspace = true
+
+[package.metadata.binstall]
+pkg-url = "{ repo }/releases/download/v{ version }/homestead-v{ version }-{ target }.{ archive-format }"
+bin-dir = "homestead-v{ version }-{ target }/{ bin }{ binary-ext }"
+pkg-fmt = "tgz"
+
+[package.metadata.binstall.overrides.x86_64-pc-windows-msvc]
+pkg-fmt = "zip"

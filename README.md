@@ -11,26 +11,53 @@ Homestead gives you a complete, single-binary Backend-as-a-Service (BaaS) backed
 - **Auth v2 & Granular Permissions v2:** Isolated `superusers` table, built-in `users` auth collection, email+password, WebAuthn passkeys, external OAuth2/OIDC providers, RFC 8628 device authorization for CLI/agents, nested `groups`, `grants`, per-field redaction, token attenuation, and `POST /v1/policies:explain`.
 - **Language-agnostic Hooks & Custom Actions:** Run `before_*` / `after_*` lifecycle hooks and sync/async typed Custom Actions in any language via outbound Pull Workers (zero public ports needed) or signed HTTP webhooks, backed by a transactional outbox and dead-letter replay.
 - **Embeddable Rust Library + TypeScript/JS SDK:** Embed Homestead directly inside a Rust server via `homestead-server`'s `Homestead::builder` / `HomesteadHandle` API, or use `@myhomestead/sdk` (`createClient`, offline sync, SSE `watch()`, Pull Worker runner, and live `homestead typegen`).
-- **Thin macOS runner & standard HTTP deployment:** Run `homestead serve` from the CLI or via the lightweight SwiftUI macOS menu-bar app ([`desktop-macos/`](desktop-macos/README.md)), and put it behind any reverse proxy or tunnel (Caddy, nginx, Tailscale, Cloudflare Tunnel) with `--origin https://your-domain`.
+- **Standard HTTP & container deployment:** Run `homestead serve` from the single binary or official multi-arch Docker image (`ghcr.io/myhomestead/homestead`), and put it behind any reverse proxy or tunnel (Caddy, nginx, Tailscale, Cloudflare Tunnel) with `--origin https://your-domain`.
 
 ---
 
 ## Quick Start
 
-### 1. Run via CLI (macOS & Linux)
+### 1. Install Homestead
 
 ```sh
-cargo install --path crates/homestead
+# macOS & Linux (Homebrew)
+brew install myhomestead/tap/homestead
+
+# macOS & Linux (shell installer)
+curl -fsSL https://myhomestead.dev/install.sh | sh
+
+# Windows (Scoop or PowerShell installer)
+scoop bucket add myhomestead https://github.com/myhomestead/scoop-bucket && scoop install homestead
+# or: irm https://myhomestead.dev/install.ps1 | iex
+
+# Cargo (prebuilt via cargo-binstall, or compile from crates.io)
+cargo binstall homestead-cli
+cargo install homestead-cli
+
+# Nix
+nix run github:myhomestead/homestead -- serve --open
+
+# Docker (linux/amd64 & linux/arm64)
+docker run -p 8787:8787 -v homestead-data:/data ghcr.io/myhomestead/homestead:latest
+```
+
+Prebuilt archives and SHA-256 checksums are also published on [GitHub Releases](https://github.com/myhomestead/homestead/releases).
+
+### 2. Start the server
+
+```sh
 homestead serve --open
 ```
 
 On first run, Homestead prints a one-time setup code and opens the Data UI where you create your initial superuser (or set `HOMESTEAD_SUPERUSER_EMAIL` and `HOMESTEAD_SUPERUSER_PASSWORD` for headless bootstrap). Your SQLite database and blobs live in `~/homestead/data/` by default (override with `--dir`, `--db`, or `HOMESTEAD_DIR`).
 
-### 2. Or use the macOS menu-bar runner
+*(An experimental SwiftUI macOS menu-bar runner is also available to build from source in [`desktop-macos/`](desktop-macos/README.md).)*
 
-Download **Homestead** (`.dmg`) from **GitHub Releases** or build from [`desktop-macos/`](desktop-macos/README.md). It supervises `homestead serve` in your menu bar with **Start at login**, **Keep Mac awake**, 1-click Copy API/MCP URLs, encrypted backups, and a native Quick Start setup window.
+### 3. Install the SDK & connect AI agents
 
-### 3. Use the CLI & connect AI agents
+```sh
+npm install @myhomestead/sdk
+```
 
 ```sh
 homestead login --hub http://localhost:8787 --email admin@example.com --password '...'
@@ -48,7 +75,7 @@ homestead backup                               # create an encrypted deduplicate
 See the full permission → proposal → human approval (`recheck_on_approval`) → Pull Worker transient failure & retry → activity trail loop running live against a real `homestead` binary:
 
 ```sh
-cargo build -p homestead --bin homestead
+cargo build -p homestead-cli --bin homestead
 node examples/expense-approval-agent/demo.mjs
 ```
 
@@ -96,7 +123,7 @@ See [`examples/expense-approval-agent/`](examples/expense-approval-agent/README.
 ```sh
 cargo test --workspace
 cargo clippy --workspace --all-targets -- -D warnings
-cargo build -p homestead --bin homestead && node --test examples/expense-approval-agent/demo.test.mjs
+cargo build -p homestead-cli --bin homestead && node --test examples/expense-approval-agent/demo.test.mjs
 npm --prefix web run typecheck && npm --prefix web run build:console
 npm --prefix sdk/js test && make lint-js
 node --test e2e/harness.test.mjs

@@ -44,7 +44,7 @@ jobs:
 
       - name: Build homestead binary & run flagship example regression test
         run: |
-          cargo build -p homestead --bin homestead
+          cargo build -p homestead-cli --bin homestead
           node --test examples/expense-approval-agent/demo.test.mjs
 
   web-and-js:
@@ -122,7 +122,7 @@ jobs:
         uses: swatinem/rust-cache@v2
 
       - name: Build homestead (debug)
-        run: cargo build -p homestead --bin homestead
+        run: cargo build -p homestead-cli --bin homestead
 
       - name: Build macOS desktop package
         run: swift build --package-path desktop-macos
