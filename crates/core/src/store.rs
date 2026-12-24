@@ -2905,14 +2905,11 @@ pub fn encode_vector_blob(vector: &[f32]) -> Vec<u8> {
 
 /// Decodes a compact little-endian `f32` byte slice back into an embedding vector.
 pub fn decode_vector_blob(bytes: &[u8]) -> Option<Vec<f32>> {
-    if bytes.is_empty() || !bytes.len().is_multiple_of(4) {
+    let (chunks, remainder) = bytes.as_chunks::<4>();
+    if bytes.is_empty() || !remainder.is_empty() {
         return None;
     }
-    let mut out = Vec::with_capacity(bytes.len() / 4);
-    for chunk in bytes.chunks_exact(4) {
-        out.push(f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]));
-    }
-    Some(out)
+    Some(chunks.iter().copied().map(f32::from_le_bytes).collect())
 }
 
 /// Cosine similarity between two embedding vectors.
