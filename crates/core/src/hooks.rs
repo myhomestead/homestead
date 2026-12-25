@@ -893,6 +893,14 @@ fn validate_http_url(url: &str) -> Result<String> {
     Ok(trimmed.to_string())
 }
 
+fn validate_automation_collection(collection: &str) -> Result<()> {
+    if collection == "users" {
+        Ok(())
+    } else {
+        crate::schema::validate_collection_key(collection)
+    }
+}
+
 fn validate_transport_fields(
     conn: &Connection,
     transport: TransportKind,
@@ -1676,7 +1684,7 @@ impl Store {
                 ));
             }
         } else {
-            ids::validate(&collection)?;
+            validate_automation_collection(&collection)?;
         }
         if let Some(ref cel) = input.filter_cel {
             let trimmed = cel.trim();
@@ -2010,7 +2018,7 @@ impl Store {
                             input.scope.as_str()
                         ))
                     })?;
-                ids::validate(c)?;
+                validate_automation_collection(c)?;
                 Some(c.to_string())
             }
         };
@@ -2022,7 +2030,8 @@ impl Store {
             }
             _ => match &collection {
                 Some(c) => {
-                    let candidate = format!("{c}-{name}");
+                    let slug = c.replace(['/', '_'], "-");
+                    let candidate = format!("{slug}-{name}");
                     if ids::validate(&candidate).is_ok() {
                         candidate
                     } else {
@@ -3472,5 +3481,122 @@ mod tests {
             exp >= min_expected.as_str() && exp <= max_expected.as_str(),
             "expected lease_expire_time ({exp}) in [{min_expected}, {max_expected}]"
         );
+    }
+
+    #[test]
+    fn nested_collection_paths_in_hooks_and_actions() {
+        let store = test_store();
+        store
+            .create_worker(CreateWorkerInput {
+                id: Some("w-nested".into()),
+                ..Default::default()
+            })
+            .unwrap();
+
+        for coll in ["users", "users/notes", "gift-cards/transactions", "projects/milestones/tasks"] {
+            let h = store
+                .create_hook(CreateHookInput {
+                    id: None,
+                    display_name: format!("Hook for {coll}"),
+                    description: String::new(),
+                    collection: coll.into(),
+                    event: HookEvent::BeforeCreate,
+                    priority: 50,
+                    enabled: true,
+                    filter_cel: None,
+                    transport: TransportKind::Pull,
+                    worker_id: Some("w-nested".into()),
+                    http_url: None,
+                    http_secret: None,
+                    http_headers: BTreeMap::new(),
+                    timeout_ms: None,
+                    failure_policy: FailurePolicy::FailClosed,
+                    max_attempts: 3,
+                    recheck_on_approval: false,
+                    token_mode: TokenMode::None,
+                    token_scopes: vec![],
+                    allow_self_trigger: false,
+                    mutates_fields: vec![],
+                    can_require_proposal: false,
+                })
+                .unwrap_or_else(|e| panic!("expected hook on \"{coll}\" to succeed: {e}"));
+            assert_eq!(h.collection, coll);
+            assert_eq!(
+                store.matching_before_hooks(coll, HookEvent::BeforeCreate, None).unwrap().len(),
+                1
+            );
+        }
+
+        // Actions also accept nested collection keys and derive a valid slug ID.
+        let act = store
+            .create_action(CreateActionInput {
+                id: None,
+                name: "reverse".into(),
+                scope: ActionScope::Record,
+                collection: Some("gift-cards/transactions".into()),
+                display_name: "Reverse".into(),
+                description: String::new(),
+                enabled: true,
+                execution_mode: ExecutionMode::Sync,
+                input_schema: None,
+                output_schema: None,
+                transport: TransportKind::Pull,
+                worker_id: Some("w-nested".into()),
+                http_url: None,
+                http_secret: None,
+                http_headers: BTreeMap::new(),
+                timeout_ms: None,
+                max_attempts: 2,
+                allow_cel: "actor.is_authenticated == true".into(),
+                require_proposal_cel: None,
+                expose_mcp: true,
+                token_mode: TokenMode::None,
+                token_scopes: vec![],
+            })
+            .unwrap();
+        assert_eq!(act.collection.as_deref(), Some("gift-cards/transactions"));
+        assert_eq!(act.id, "gift-cards-transactions-reverse");
+
+        // Rejects reserved, malformed, and over-nested paths.
+        for bad in [
+            "",
+            "/users/notes",
+            "users/notes/",
+            "users//notes",
+            "users/devices",
+            "users/passkeys",
+            "gift-cards/revisions",
+            "gift-cards/grants",
+            "hooks",
+            "apps/items",
+            "a/b/c/d/e/f",
+            "Users/notes",
+        ] {
+            let res = store.create_hook(CreateHookInput {
+                id: None,
+                display_name: String::new(),
+                description: String::new(),
+                collection: bad.into(),
+                event: HookEvent::AfterCreate,
+                priority: 100,
+                enabled: true,
+                filter_cel: None,
+                transport: TransportKind::Pull,
+                worker_id: Some("w-nested".into()),
+                http_url: None,
+                http_secret: None,
+                http_headers: BTreeMap::new(),
+                timeout_ms: None,
+                failure_policy: FailurePolicy::FailClosed,
+                max_attempts: 3,
+                recheck_on_approval: false,
+                token_mode: TokenMode::None,
+                token_scopes: vec![],
+                allow_self_trigger: false,
+                mutates_fields: vec![],
+                can_require_proposal: false,
+            });
+            assert!(res.is_err(), "hook collection \"{bad}\" should be rejected");
+        }
     }
 }

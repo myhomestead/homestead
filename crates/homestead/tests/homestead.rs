@@ -6867,3 +6867,504 @@ async fn unified_hybrid_filtered_search_mcp_and_reindex_work_end_to_end() {
     );
 }
 
+#[tokio::test]
+async fn nested_collection_hooks_and_richer_sql_filters_end_to_end() {
+    use std::sync::Arc;
+
+    let store = Store::open_in_memory().unwrap();
+    let hub = Arc::new(
+        Hub::new(
+            store,
+            Config {
+                origin: "http://localhost:8080".into(),
+                setup_code: None,
+                sandbox: None,
+                local_key: None,
+            },
+        )
+        .unwrap(),
+    );
+    let router = homestead_server::router_shared(hub.clone());
+    let (st, boot) = call(
+        &router,
+        "POST",
+        "/v1/superusers:bootstrap",
+        None,
+        Some(json!({
+            "email": "nested-hooks@example.com",
+            "password": "operator-password-123",
+            "display_name": "Operator"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{boot}");
+    let admin = boot["token"].as_str().unwrap().to_string();
+
+    // 1. Register nested collections: `gift-cards` -> `gift-cards/transactions`, and `users/notes`.
+    let (st, _) = call(
+        &router,
+        "POST",
+        "/v1/types",
+        Some(&admin),
+        Some(json!({
+            "name": "gift-cards",
+            "type_name": "gift-card",
+            "fields": [
+                { "name": "code", "kind": "string", "required": true },
+                { "name": "balance_cents", "kind": "number", "required": true }
+            ]
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    let (st, _) = call(
+        &router,
+        "POST",
+        "/v1/types",
+        Some(&admin),
+        Some(json!({
+            "name": "transactions",
+            "parent": "gift-cards",
+            "type_name": "gift-card-transaction",
+            "fields": [
+                { "name": "kind", "kind": "string", "required": true },
+                { "name": "amount_cents", "kind": "number", "required": true },
+                { "name": "memo", "kind": "string" },
+                { "name": "tags", "kind": "array", "of": { "kind": "string" } },
+                { "name": "normalized_by", "kind": "string" },
+                { "name": "meta", "kind": "object", "fields": [
+                    { "name": "merchant", "kind": "string" },
+                    { "name": "receipt_no", "kind": "string" }
+                ]},
+                { "name": "internal_pin", "kind": "string" }
+            ],
+            "policy": {
+                "default_posture": "authenticated_read",
+                "fields": {
+                    "internal_pin": {
+                        "read": "actor.is_superuser",
+                        "write": "actor.is_superuser"
+                    }
+                }
+            }
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    let (st, _) = call(
+        &router,
+        "POST",
+        "/v1/types",
+        Some(&admin),
+        Some(json!({
+            "name": "notes",
+            "parent": "users",
+            "type_name": "user-note",
+            "fields": [
+                { "name": "body", "kind": "string", "required": true }
+            ]
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    // 2. Register Pull Worker + nested hooks on `gift-cards/transactions` and `users/notes`.
+    let (st, worker_res) = call(
+        &router,
+        "POST",
+        "/v1/workers",
+        Some(&admin),
+        Some(json!({ "id": "ledger-worker", "display_name": "Ledger Worker" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{worker_res}");
+    let worker_tok = worker_res["token"].as_str().unwrap().to_string();
+
+    let (st, h_before_create) = call(
+        &router,
+        "POST",
+        "/v1/hooks",
+        Some(&admin),
+        Some(json!({
+            "id": "gc-tx-before-create",
+            "collection": "gift-cards/transactions",
+            "event": "before_create",
+            "transport": "pull",
+            "worker_id": "ledger-worker",
+            "timeout_ms": 5000
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{h_before_create}");
+    assert_eq!(h_before_create["collection"], "gift-cards/transactions");
+
+    let (st, h_before_update) = call(
+        &router,
+        "POST",
+        "/v1/hooks",
+        Some(&admin),
+        Some(json!({
+            "id": "gc-tx-before-update",
+            "collection": "gift-cards/transactions",
+            "event": "before_update",
+            "transport": "pull",
+            "worker_id": "ledger-worker",
+            "timeout_ms": 5000
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{h_before_update}");
+
+    let (st, h_after_create) = call(
+        &router,
+        "POST",
+        "/v1/hooks",
+        Some(&admin),
+        Some(json!({
+            "id": "gc-tx-after-create",
+            "collection": "gift-cards/transactions",
+            "event": "after_create",
+            "transport": "pull",
+            "worker_id": "ledger-worker"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{h_after_create}");
+
+    let (st, h_user_note) = call(
+        &router,
+        "POST",
+        "/v1/hooks",
+        Some(&admin),
+        Some(json!({
+            "id": "user-notes-after",
+            "collection": "users/notes",
+            "event": "after_create",
+            "transport": "pull",
+            "worker_id": "ledger-worker"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{h_user_note}");
+    assert_eq!(h_user_note["collection"], "users/notes");
+
+    // Reserved nested hook paths are rejected with 400.
+    let (st, _) = call(
+        &router,
+        "POST",
+        "/v1/hooks",
+        Some(&admin),
+        Some(json!({
+            "collection": "users/devices",
+            "event": "after_create",
+            "transport": "pull",
+            "worker_id": "ledger-worker"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+
+    // GET /v1/hooks?collection=... and GET /v1/types/gift-cards/transactions expose nested hooks.
+    let (st, listed_hooks) = call(
+        &router,
+        "GET",
+        "/v1/hooks?collection=gift-cards%2Ftransactions",
+        Some(&admin),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{listed_hooks}");
+    assert_eq!(listed_hooks["results"].as_array().unwrap().len(), 3);
+
+    let (st, type_info) = call(
+        &router,
+        "GET",
+        "/v1/types/gift-cards/transactions",
+        Some(&admin),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{type_info}");
+    assert_eq!(type_info["hooks"].as_array().unwrap().len(), 3);
+
+    // 3. Start Pull Worker capturing envelopes and mutating `before_create`.
+    let seen_envelopes = Arc::new(std::sync::Mutex::new(Vec::<Value>::new()));
+    let stop_worker = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let seen_clone = Arc::clone(&seen_envelopes);
+    let stop_clone = Arc::clone(&stop_worker);
+    let worker_router = router.clone();
+    let worker_tok_clone = worker_tok.clone();
+    let worker_task = tokio::spawn(async move {
+        while !stop_clone.load(std::sync::atomic::Ordering::SeqCst) {
+            let (st, polled) = call(
+                &worker_router,
+                "POST",
+                "/v1/workers/ledger-worker:poll",
+                Some(&worker_tok_clone),
+                Some(json!({ "wait_ms": 200, "max_items": 4 })),
+            )
+            .await;
+            if st != StatusCode::OK {
+                break;
+            }
+            for inv in polled["invocations"].as_array().cloned().unwrap_or_default() {
+                seen_clone.lock().unwrap().push(inv.clone());
+                let inv_id = inv["invocation_id"].as_str().unwrap();
+                let lease_token = inv["lease_token"].as_str().unwrap();
+                let kind = inv["kind"].as_str().unwrap();
+                let complete_body = if kind == "before_create" {
+                    let parent = inv["parent"].as_str().unwrap_or("none");
+                    json!({
+                        "lease_token": lease_token,
+                        "decision": "mutate",
+                        "patch": { "normalized_by": format!("hook:{parent}") }
+                    })
+                } else if kind == "before_update" {
+                    json!({ "lease_token": lease_token, "decision": "allow" })
+                } else {
+                    json!({ "lease_token": lease_token, "status": "ok" })
+                };
+                let (cst, _) = call(
+                    &worker_router,
+                    "POST",
+                    &format!("/v1/invocations/{inv_id}:complete"),
+                    Some(&worker_tok_clone),
+                    Some(complete_body),
+                )
+                .await;
+                assert_eq!(cst, StatusCode::OK);
+            }
+        }
+    });
+
+    // Wait briefly so worker registers its active poller.
+    tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+
+    // 4. Create parent gift card and nested transactions (verifying before_create & after_create fire!).
+    let (st, gc) = call(
+        &router,
+        "POST",
+        "/v1/gift-cards?id=gc1",
+        Some(&admin),
+        Some(json!({ "code": "GC-001", "balance_cents": 5000 })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{gc}");
+
+    let (st, tx1) = call(
+        &router,
+        "POST",
+        "/v1/gift-cards/gc1/transactions?id=tx1",
+        Some(&admin),
+        Some(json!({
+            "kind": "debit",
+            "amount_cents": 450,
+            "memo": "Blue Bottle Coffee",
+            "tags": ["coffee", "morning"],
+            "meta": { "merchant": "Blue Bottle", "receipt_no": "R-100" },
+            "internal_pin": "9942-SECRET"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{tx1}");
+    assert_eq!(tx1["normalized_by"], "hook:gift-cards/gc1");
+
+    let (st, tx2) = call(
+        &router,
+        "POST",
+        "/v1/gift-cards/gc1/transactions?id=tx2",
+        Some(&admin),
+        Some(json!({
+            "kind": "refund",
+            "amount_cents": 200,
+            "memo": "Refunded latte",
+            "tags": ["coffee", "refund"],
+            "meta": { "merchant": "Blue Bottle" }
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{tx2}");
+
+    let (st, tx3) = call(
+        &router,
+        "POST",
+        "/v1/gift-cards/gc1/transactions?id=tx3",
+        Some(&admin),
+        Some(json!({
+            "kind": "credit",
+            "amount_cents": 2500,
+            "memo": "Birthday reload",
+            "tags": ["gift"]
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{tx3}");
+
+    // Update tx1 so `before_update` runs on the nested collection and receives `path` + `parent`.
+    let (st, tx1_upd) = call(
+        &router,
+        "PATCH",
+        "/v1/gift-cards/gc1/transactions/tx1",
+        Some(&admin),
+        Some(json!({ "memo": "Blue Bottle Coffee - SF" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{tx1_upd}");
+
+    // Create a user + nested `users/notes` record to verify `users/notes` hook fires too.
+    let (st, user_res) = call(
+        &router,
+        "POST",
+        "/v1/users?id=u1",
+        Some(&admin),
+        Some(json!({ "display_name": "Alice" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{user_res}");
+    let (st, note_res) = call(
+        &router,
+        "POST",
+        "/v1/users/u1/notes?id=n1",
+        Some(&admin),
+        Some(json!({ "body": "Remember gift card" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{note_res}");
+
+    // Wait for async after_create deliveries (3 tx + 1 user note) + 3 before_create + 1 before_update = 8 total.
+    let mut got_all = false;
+    for _ in 0..40 {
+        if seen_envelopes.lock().unwrap().len() >= 8 {
+            got_all = true;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    stop_worker.store(true, std::sync::atomic::Ordering::SeqCst);
+    let _ = worker_task.await;
+    assert!(got_all, "expected 8 hook envelopes, got {:?}", seen_envelopes.lock().unwrap());
+
+    {
+        let envs = seen_envelopes.lock().unwrap();
+        let before_upd = envs
+            .iter()
+            .find(|e| e["kind"] == "before_update")
+            .expect("before_update envelope");
+        assert_eq!(before_upd["collection"], "gift-cards/transactions");
+        assert_eq!(before_upd["parent"], "gift-cards/gc1");
+        assert_eq!(before_upd["path"], "gift-cards/gc1/transactions/tx1");
+
+        let after_note = envs
+            .iter()
+            .find(|e| e["collection"] == "users/notes" && e["kind"] == "after_create")
+            .expect("users/notes after_create envelope");
+        assert_eq!(after_note["parent"], "users/u1");
+        assert_eq!(after_note["path"], "users/u1/notes/n1");
+    }
+
+    // 5. Richer SQL filter operators on GET /v1/gift-cards/-/transactions?filter=...
+    let list_ids = |filter_q: &str| {
+        let router = router.clone();
+        let admin = admin.clone();
+        let filter_q = filter_q.to_string();
+        let encoded: String = filter_q
+            .bytes()
+            .map(|b| match b {
+                b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                    (b as char).to_string()
+                }
+                _ => format!("%{b:02X}"),
+            })
+            .collect();
+        async move {
+            let (st, body) = call(
+                &router,
+                "GET",
+                &format!("/v1/gift-cards/-/transactions?filter={encoded}&order_by=id"),
+                Some(&admin),
+                None,
+            )
+            .await;
+            assert_eq!(st, StatusCode::OK, "filter={filter_q} failed: {body}");
+            body["results"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|r| r["id"].as_str().unwrap().to_string())
+                .collect::<Vec<_>>()
+        }
+    };
+
+    assert_eq!(list_ids(r#"memo.startsWith("Blue Bottle")"#).await, vec!["tx1"]);
+    assert_eq!(list_ids(r#"memo.endsWith("- SF")"#).await, vec!["tx1"]);
+    assert_eq!(list_ids(r#"memo.contains("latte")"#).await, vec!["tx2"]);
+    assert_eq!(list_ids(r#"tags.contains("coffee")"#).await, vec!["tx1", "tx2"]);
+    assert_eq!(list_ids(r#"tags.contains("cof")"#).await, Vec::<String>::new());
+    assert_eq!(list_ids(r#""gift" in tags"#).await, vec!["tx3"]);
+    assert_eq!(list_ids(r#"kind in ["debit", "refund"]"#).await, vec!["tx1", "tx2"]);
+    assert_eq!(list_ids(r#"has(meta.receipt_no)"#).await, vec!["tx1"]);
+    assert_eq!(list_ids(r#"has(meta.merchant) && !has(meta.receipt_no)"#).await, vec!["tx2"]);
+    assert_eq!(list_ids(r#"!has(meta)"#).await, vec!["tx3"]);
+    assert_eq!(
+        list_ids(r#"has(parent) && parent.startsWith("gift-cards/") && "coffee" in tags && kind in ["debit", "credit"]"#).await,
+        vec!["tx1"]
+    );
+
+    // 6. Side-channel protection: non-superuser cannot probe redacted `internal_pin` via new operators!
+    let (st, _) = call(
+        &router,
+        "POST",
+        "/v1/apps?id=reader-app",
+        Some(&admin),
+        Some(json!({
+            "display_name": "Reader App",
+            "scopes": ["gift-cards/transactions:read"]
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let (st, app_tok_res) = call(
+        &router,
+        "POST",
+        "/v1/apps/reader-app:issueToken",
+        Some(&admin),
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{app_tok_res}");
+    let app_tok = app_tok_res["token"].as_str().unwrap();
+
+    for blocked_filter in [
+        r#"has(internal_pin)"#,
+        r#"internal_pin.startsWith("99")"#,
+        r#"internal_pin.contains("SECRET")"#,
+        r#"internal_pin in ["9942-SECRET"]"#,
+    ] {
+        let encoded: String = blocked_filter
+            .bytes()
+            .map(|b| match b {
+                b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                    (b as char).to_string()
+                }
+                _ => format!("%{b:02X}"),
+            })
+            .collect();
+        let (st, body) = call(
+            &router,
+            "GET",
+            &format!("/v1/gift-cards/-/transactions?filter={encoded}"),
+            Some(app_tok),
+            None,
+        )
+        .await;
+        assert_eq!(
+            st,
+            StatusCode::FORBIDDEN,
+            "expected 403 for redacted field filter `{blocked_filter}`, got {st}: {body}"
+        );
+    }
+}
+
+

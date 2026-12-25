@@ -220,6 +220,36 @@ test("CEL builder compiles valid AEP-160 filters and evaluateCel runs offline", 
     offlineFiltered.results.map((r) => r.path),
     ["receipts/rc1"],
   );
+
+  // Richer CEL operators: contains, startsWith, endsWith, in, has()
+  const richExpr = cel.and(
+    cel.field("merchant").startsWith("Cost"),
+    cel.field("merchant").endsWith("co"),
+    cel.field("merchant").contains("stc"),
+    cel.field("status").in(["open", "pending"]),
+    cel.in("bulk", cel.field("tags")),
+    cel.field("tags").contains("groceries"),
+    cel.has("total.amount"),
+    cel.not(cel.has("archived_time")),
+  );
+  assert.equal(
+    richExpr.toString(),
+    '(merchant.startsWith("Cost")) && (merchant.endsWith("co")) && (merchant.contains("stc")) && (status in ["open", "pending"]) && ("bulk" in tags) && (tags.contains("groceries")) && (has(total.amount)) && (!(has(archived_time)))',
+  );
+  const richDoc = {
+    merchant: "Costco",
+    status: "open",
+    tags: ["groceries", "bulk"],
+    total: { amount: 240 },
+    meta: { store_id: "42" },
+  };
+  assert.equal(evaluateCel(richExpr, richDoc), true);
+  assert.equal(evaluateCel(cel.in("store_id", "meta"), richDoc), true);
+  assert.equal(evaluateCel(cel.in("missing", "meta"), richDoc), false);
+  assert.equal(evaluateCel('tags.contains("groc")', richDoc), false);
+  assert.equal(evaluateCel('!(status in ["open", "pending"])', { merchant: "NoStatus" }), false);
+  assert.equal(evaluateCel('!(status in ["open", "pending"])', { status: "closed" }), true);
+  assert.equal(evaluateCel('merchant.startsWith(\'Cost\')', richDoc), true);
 });
 
 test("OAuth 2.1 PKCE registers client, exchanges code, and single-flight refreshes on 401", async () => {

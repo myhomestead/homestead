@@ -1149,6 +1149,15 @@ pub fn filter_references_any_field(filter_str: &str, blocked_fields: &HashSet<St
     if blocked_fields.is_empty() || filter_str.trim().is_empty() {
         return None;
     }
+    if let Ok(Some(expr)) = crate::filter::parse(filter_str) {
+        for field in crate::filter::referenced_fields(&expr) {
+            let root = field.split('.').next().unwrap_or("");
+            if blocked_fields.contains(root) {
+                return Some(root.to_string());
+            }
+        }
+        return None;
+    }
     let Ok(tokens) = tokenize(filter_str) else {
         return None;
     };
