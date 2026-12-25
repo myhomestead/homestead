@@ -811,7 +811,8 @@ impl Store {
             }
             p.owner
         };
-        let (owner, mut data) = split_body(&coll, body, &default_owner)?;
+        let now = timefmt::now();
+        let (owner, mut data) = split_body_for_create(&coll, body, &default_owner, &now)?;
         data.insert("owner".into(), owner.into());
         Ok(Value::Object(data))
     }
@@ -839,7 +840,8 @@ impl Store {
             .expect("object")
             .insert("owner".into(), existing.owner.clone().into());
         merge::apply(&mut merged, &clean_patch);
-        let (owner, mut data) = split_body(&coll, merged, &existing.owner)?;
+        let (owner, mut data) =
+            split_body_for_update(&coll, &existing.data, merged, &existing.owner)?;
         data.insert("owner".into(), owner.into());
         Ok(Value::Object(data))
     }
@@ -920,8 +922,8 @@ impl Store {
             }
             parent_rec.owner
         };
-        let (owner, data) = split_body(&coll, body, &default_owner)?;
         let now = timefmt::now();
+        let (owner, data) = split_body_for_create(&coll, body, &default_owner, &now)?;
         let created_by = Some(person.unwrap_or(actor).to_string());
         let res = Resource {
             collection: coll.name.clone(),
@@ -1363,7 +1365,7 @@ impl Store {
             .expect("object")
             .insert("owner".into(), current.owner.clone().into());
         merge::apply(&mut merged, &patch);
-        let (owner, data) = split_body(&coll, merged, &current.owner)?;
+        let (owner, data) = split_body_for_update(&coll, &current.data, merged, &current.owner)?;
 
         let updated = Resource {
             owner,
@@ -2047,12 +2049,8 @@ fn diff_merge_patch(
     patch
 }
 
-/// Separates `owner` from the type's fields and validates both.
-fn split_body(
-    coll: &Collection,
-    body: Value,
-    default_owner: &str,
-) -> Result<(String, Map<String, Value>)> {
+/// Separates `owner` from the type's fields and validates `owner`.
+fn extract_owner_and_data(body: Value, default_owner: &str) -> Result<(String, Map<String, Value>)> {
     let mut data = match body {
         Value::Object(m) => m,
         _ => return Err(Error::invalid("a resource must be a JSON object")),
@@ -2066,7 +2064,32 @@ fn split_body(
         Some(_) => return Err(Error::invalid("owner must be a string")),
     };
     schema::validate_owner(&owner)?;
+    Ok((owner, data))
+}
+
+/// Separates `owner` from the type's fields, applies create-time defaults, and validates.
+fn split_body_for_create(
+    coll: &Collection,
+    body: Value,
+    default_owner: &str,
+    now: &str,
+) -> Result<(String, Map<String, Value>)> {
+    let (owner, mut data) = extract_owner_and_data(body, default_owner)?;
+    coll.apply_defaults_at(&mut data, now);
     coll.validate(&mut data)?;
+    Ok((owner, data))
+}
+
+/// Separates `owner` from the type's fields and validates an update candidate against
+/// `existing` (enforcing `immutable` fields without applying create-time defaults).
+fn split_body_for_update(
+    coll: &Collection,
+    existing: &Map<String, Value>,
+    body: Value,
+    default_owner: &str,
+) -> Result<(String, Map<String, Value>)> {
+    let (owner, mut data) = extract_owner_and_data(body, default_owner)?;
+    coll.validate_update(existing, &mut data)?;
     Ok((owner, data))
 }
 
@@ -2334,8 +2357,8 @@ pub(crate) fn create_in_parent_on_tx(
         }
         parent_rec.owner
     };
-    let (owner, data) = split_body(&coll, body, &default_owner)?;
     let now = timefmt::now();
+    let (owner, data) = split_body_for_create(&coll, body, &default_owner, &now)?;
     let created_by = Some(person.unwrap_or(actor).to_string());
     let res = Resource {
         collection: coll.name.clone(),
@@ -2418,7 +2441,7 @@ pub(crate) fn update_by_path_on_tx(
         .expect("object")
         .insert("owner".into(), current.owner.clone().into());
     merge::apply(&mut merged, &patch);
-    let (owner, data) = split_body(&coll, merged, &current.owner)?;
+    let (owner, data) = split_body_for_update(&coll, &current.data, merged, &current.owner)?;
 
     let updated = Resource {
         owner,
@@ -3570,11 +3593,8 @@ mod tests {
         let mut evolved = registered.clone();
         evolved.description = "Updated recipes".into();
         evolved.fields.push(schema::Field {
-            name: "servings".into(),
-            kind: schema::Kind::Number,
-            required: false,
             description: "Number of servings".into(),
-            searchable: None,
+            ..schema::Field::new("servings", schema::Kind::number())
         });
         let evolved = store.update_collection(&evolved, "users/alex").unwrap();
         assert_eq!(evolved.description, "Updated recipes");
@@ -4402,11 +4422,8 @@ mod tests {
                         id_prefix: "pr".into(),
                         description: "Projects".into(),
                         fields: vec![Field {
-                            name: "title".into(),
-                            kind: Kind::String,
                             required: true,
-                            description: String::new(),
-                            searchable: None,
+                            ..Field::new("title", Kind::string())
                         }],
                         policy: None,
                     },
@@ -4417,11 +4434,8 @@ mod tests {
                         id_prefix: String::new(),
                         description: "Work items".into(),
                         fields: vec![Field {
-                            name: "title".into(),
-                            kind: Kind::String,
                             required: true,
-                            description: String::new(),
-                            searchable: None,
+                            ..Field::new("title", Kind::string())
                         }],
                         policy: None,
                     },
@@ -4432,11 +4446,8 @@ mod tests {
                         id_prefix: "st".into(),
                         description: "Sub-tasks".into(),
                         fields: vec![Field {
-                            name: "title".into(),
-                            kind: Kind::String,
                             required: true,
-                            description: String::new(),
-                            searchable: None,
+                            ..Field::new("title", Kind::string())
                         }],
                         policy: None,
                     },
@@ -4447,11 +4458,8 @@ mod tests {
                         id_prefix: "po".into(),
                         description: "Posts".into(),
                         fields: vec![Field {
-                            name: "title".into(),
-                            kind: Kind::String,
                             required: true,
-                            description: String::new(),
-                            searchable: None,
+                            ..Field::new("title", Kind::string())
                         }],
                         policy: None,
                     },
@@ -4462,11 +4470,8 @@ mod tests {
                         id_prefix: "cm".into(),
                         description: "Project comments".into(),
                         fields: vec![Field {
-                            name: "body".into(),
-                            kind: Kind::String,
                             required: true,
-                            description: String::new(),
-                            searchable: None,
+                            ..Field::new("body", Kind::string())
                         }],
                         policy: None,
                     },
@@ -4477,11 +4482,8 @@ mod tests {
                         id_prefix: "pc".into(),
                         description: "Post comments".into(),
                         fields: vec![Field {
-                            name: "body".into(),
-                            kind: Kind::String,
                             required: true,
-                            description: String::new(),
-                            searchable: None,
+                            ..Field::new("body", Kind::string())
                         }],
                         policy: None,
                     },
@@ -4492,11 +4494,8 @@ mod tests {
                         id_prefix: "nt".into(),
                         description: "User notes".into(),
                         fields: vec![Field {
-                            name: "text".into(),
-                            kind: Kind::String,
                             required: true,
-                            description: String::new(),
-                            searchable: None,
+                            ..Field::new("text", Kind::string())
                         }],
                         policy: None,
                     },

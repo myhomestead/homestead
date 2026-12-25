@@ -1681,19 +1681,10 @@ mod tests {
                     description: "Tasks".into(),
                     fields: vec![
                         Field {
-                            name: "title".into(),
-                            kind: Kind::String,
                             required: true,
-                            description: String::new(),
-                            searchable: None,
+                            ..Field::new("title", Kind::string())
                         },
-                        Field {
-                            name: "done".into(),
-                            kind: Kind::Bool,
-                            required: false,
-                            description: String::new(),
-                            searchable: None,
-                        },
+                        Field::new("done", Kind::Bool),
                     ],
                     policy: Some(CollectionPolicy::agent_safe_default()),
                 },
@@ -2060,11 +2051,8 @@ mod tests {
                     id_prefix: "lk".into(),
                     description: "Locked".into(),
                     fields: vec![Field {
-                        name: "title".into(),
-                        kind: Kind::String,
                         required: true,
-                        description: String::new(),
-                        searchable: None,
+                        ..Field::new("title", Kind::string())
                     }],
                     policy: Some(CollectionPolicy {
                         create: Some(VerbPolicy {
@@ -2114,11 +2102,8 @@ mod tests {
                         id_prefix: "pr".into(),
                         description: "Projects".into(),
                         fields: vec![Field {
-                            name: "title".into(),
-                            kind: Kind::String,
                             required: true,
-                            description: String::new(),
-                            searchable: None,
+                            ..Field::new("title", Kind::string())
                         }],
                         policy: None,
                     },
@@ -2129,11 +2114,8 @@ mod tests {
                         id_prefix: "it".into(),
                         description: "Items".into(),
                         fields: vec![Field {
-                            name: "title".into(),
-                            kind: Kind::String,
                             required: true,
-                            description: String::new(),
-                            searchable: None,
+                            ..Field::new("title", Kind::string())
                         }],
                         policy: Some(CollectionPolicy {
                             update: Some(VerbPolicy {

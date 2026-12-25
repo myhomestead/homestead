@@ -10,7 +10,7 @@ Homestead is a **single-binary, AI-native Backend-as-a-Service (BaaS)** built in
 
 1. **`crates/core` (`homestead-core`)**: Storage & policy kernel.
    - Single SQLite database (`Store`) with WAL mode, content-addressed `blobs` stored beside the DB (`<db>.files/`), FTS5 full-text + vector semantic search, and an append-only `changes` audit/sync log.
-   - Dynamic collection schemas (`collections` table) with field kinds: `string`, `enum`, `number`, `bool`, `timestamp`, `money`, `reference`, `array`, and `object`.
+   - Dynamic collection schemas (`collections` table) with field kinds: `string`, `enum`, `number`, `integer`, `bool`, `timestamp`, `money`, `reference`, `array`, and `object` (with create-time defaults, constraints, and `immutable` fields).
    - Built-in primitives only: `users` (auth collection) and `blobs` (files), plus isolated `superusers`.
    - Auth v2 (`superusers`, `users`, Argon2id passwords, WebAuthn passkeys, external OAuth2/OIDC providers, RFC 8628 device flow, API tokens).
    - Permissions v2 (`groups`, `grants`, collection & field CEL policies, field redaction, token attenuation, `policies:explain`) and tri-state Proposals / AEP-151 Operations.

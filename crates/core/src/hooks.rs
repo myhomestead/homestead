@@ -3048,19 +3048,10 @@ mod tests {
                     description: "Invoices".into(),
                     fields: vec![
                         Field {
-                            name: "title".into(),
-                            kind: Kind::String,
                             required: true,
-                            description: String::new(),
-                            searchable: None,
+                            ..Field::new("title", Kind::string())
                         },
-                        Field {
-                            name: "total_cents".into(),
-                            kind: Kind::Number,
-                            required: false,
-                            description: String::new(),
-                            searchable: None,
-                        },
+                        Field::new("total_cents", Kind::number()),
                     ],
                     policy: None,
                 },

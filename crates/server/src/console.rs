@@ -96,7 +96,7 @@ fn ts_kind(
 ) -> String {
     use homestead_core::Kind;
     match kind {
-        Kind::String | Kind::Timestamp => "string".to_string(),
+        Kind::String { .. } | Kind::Timestamp => "string".to_string(),
         Kind::Reference { collection } => path_types.get(collection).cloned().unwrap_or_else(|| {
             format!(
                 "ResourcePath<{}>",
@@ -114,10 +114,10 @@ fn ts_kind(
                     .join(" | ")
             }
         }
-        Kind::Number => "number".to_string(),
+        Kind::Number { .. } | Kind::Integer { .. } => "number".to_string(),
         Kind::Bool => "boolean".to_string(),
         Kind::Money => "Money".to_string(),
-        Kind::Array { of } => {
+        Kind::Array { of, .. } => {
             let inner = ts_kind(of, path_types);
             if matches!(of.as_ref(), Kind::Enum { values } if values.len() > 1) {
                 format!("({inner})[]")

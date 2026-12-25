@@ -4880,18 +4880,12 @@ async fn homestead_public_rust_library_builder_extensions_and_handle() {
             description: "Orders".into(),
             fields: vec![
                 Field {
-                    name: "qty".into(),
-                    kind: Kind::Number,
                     required: true,
-                    description: String::new(),
-                    searchable: None,
+                    ..Field::new("qty", Kind::number())
                 },
                 Field {
-                    name: "total_cents".into(),
-                    kind: Kind::Number,
                     required: true,
-                    description: String::new(),
-                    searchable: None,
+                    ..Field::new("total_cents", Kind::number())
                 },
             ],
             policy: None,
@@ -7366,5 +7360,399 @@ async fn nested_collection_hooks_and_richer_sql_filters_end_to_end() {
         );
     }
 }
+
+#[tokio::test]
+async fn field_defaults_constraints_immutability_policies_openapi_and_mcp() {
+    let store = Store::open_in_memory().unwrap();
+    let hub = Hub::new(
+        store,
+        Config {
+            origin: "http://localhost:8787".into(),
+            setup_code: Some("setup-code-fields".into()),
+            sandbox: None,
+            local_key: None,
+        },
+    )
+    .unwrap();
+    let router = homestead_server::router(hub);
+    let (st, setup) = call(
+        &router,
+        "POST",
+        "/v1/superusers:bootstrap",
+        None,
+        Some(json!({
+            "setup_code": "setup-code-fields",
+            "homestead_name": "Fields Test",
+            "email": "alex@example.com",
+            "password": "strong-password-123",
+            "display_name": "Alex"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{setup}");
+    let admin = setup["token"].as_str().unwrap().to_string();
+
+    // 1. Schema registration rejects invalid regex, invalid default, and invalid default_now.
+    let (st, err) = call(
+        &router,
+        "POST",
+        "/v1/types",
+        Some(&admin),
+        Some(json!({
+            "name": "bad-regex",
+            "fields": [{"name": "code", "kind": "string", "pattern": "[broken"}]
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "{err}");
+
+    let (st, err) = call(
+        &router,
+        "POST",
+        "/v1/types",
+        Some(&admin),
+        Some(json!({
+            "name": "bad-enum-default",
+            "fields": [{"name": "status", "kind": "enum", "values": ["open", "closed"], "default": "invalid"}]
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "{err}");
+
+    let (st, err) = call(
+        &router,
+        "POST",
+        "/v1/types",
+        Some(&admin),
+        Some(json!({
+            "name": "bad-default-now",
+            "fields": [{"name": "count", "kind": "integer", "default_now": true}]
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "{err}");
+
+    // 2. Register a realistic family-apps style collection with defaults, default_now,
+    //    constraints, immutable fields, and a CEL create policy referencing `next.visibility`.
+    let (st, created_type) = call(
+        &router,
+        "POST",
+        "/v1/types",
+        Some(&admin),
+        Some(json!({
+            "name": "bookmarks",
+            "type_name": "bookmark",
+            "fields": [
+                {"name": "url", "kind": "string", "required": true, "pattern": "^https?://", "max_length": 200},
+                {"name": "visibility", "kind": "enum", "values": ["household", "private"], "default": "private", "required": true, "immutable": true},
+                {"name": "status", "kind": "enum", "values": ["pending", "ready", "failed"], "default": "pending"},
+                {"name": "saved_at", "kind": "string", "default_now": true},
+                {"name": "interval_count", "kind": "integer", "minimum": 1, "maximum": 90, "default": 1},
+                {"name": "amount", "kind": "number", "exclusive_minimum": 0},
+                {"name": "last_four", "kind": "string", "min_length": 4, "max_length": 4, "pattern": "^[0-9]{4}$"},
+                {"name": "day_key", "kind": "string", "pattern": "^\\d{4}-\\d{2}-\\d{2}$", "immutable": true},
+                {"name": "tags", "kind": "array", "of": {"kind": "string", "min_length": 1}, "min_items": 1, "max_items": 3, "unique_items": true},
+                {"name": "admin_flag", "kind": "bool", "default": false}
+            ],
+            "policy": {
+                "default_posture": "owner_and_grants",
+                "create": {
+                    "allow": "actor.is_superuser || next.visibility == \"private\""
+                },
+                "update": {
+                    "allow": "actor.is_superuser || record.owner == actor.principal"
+                },
+                "fields": {
+                    "admin_flag": {
+                        "write": "actor.is_superuser"
+                    }
+                }
+            }
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{created_type}");
+
+    // Create a normal user to verify CEL `next.<field>` sees defaulted values on CREATE.
+    let (st, sam_res) = call(
+        &router,
+        "POST",
+        "/v1/users",
+        Some(&admin),
+        Some(json!({
+            "display_name": "Sam",
+            "email": "sam@example.com",
+            "password": "Password123!"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{sam_res}");
+    let sam_path = sam_res["path"].as_str().unwrap().to_string();
+    let (st, sam_login) = call(
+        &router,
+        "POST",
+        "/v1/auth:signInWithPassword",
+        None,
+        Some(json!({"email": "sam@example.com", "password": "Password123!"})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{sam_login}");
+    let sam_tok = sam_login["token"].as_str().unwrap().to_string();
+
+    // 3. Sam creates a bookmark omitting `visibility`, `status`, `saved_at`, `interval_count`, `admin_flag`.
+    //    - `next.visibility` defaults to "private", so CEL create policy allows it!
+    //    - `admin_flag` was NOT passed by Sam, so `policy.fields.admin_flag.write` doesn't block default.
+    let (st, bm) = call(
+        &router,
+        "POST",
+        "/v1/bookmarks",
+        Some(&sam_tok),
+        Some(json!({
+            "owner": sam_path,
+            "url": "https://myhomestead.dev",
+            "amount": 12.5,
+            "last_four": "0421",
+            "tags": ["rust", "baas"]
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{bm}");
+    assert_eq!(bm["visibility"], "private");
+    assert_eq!(bm["status"], "pending");
+    assert_eq!(bm["interval_count"], 1);
+    assert_eq!(bm["admin_flag"], false);
+    assert!(
+        bm["saved_at"].as_str().is_some_and(|s| s.ends_with('Z')),
+        "expected RFC 3339 UTC timestamp in saved_at, got {}",
+        bm["saved_at"]
+    );
+    let bm_path = bm["path"].as_str().unwrap().to_string();
+
+    // Sam trying to create a "household" bookmark is denied by CEL `next.visibility == "private"`.
+    let (st, denied) = call(
+        &router,
+        "POST",
+        "/v1/bookmarks",
+        Some(&sam_tok),
+        Some(json!({
+            "owner": sam_path,
+            "url": "https://myhomestead.dev/pub",
+            "visibility": "household"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN, "{denied}");
+
+    // Sam explicitly passing `admin_flag: true` is denied by field write policy.
+    let (st, denied) = call(
+        &router,
+        "POST",
+        "/v1/bookmarks",
+        Some(&sam_tok),
+        Some(json!({
+            "owner": sam_path,
+            "url": "https://myhomestead.dev/flag",
+            "admin_flag": true
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN, "{denied}");
+
+    // 4. PATCH behavior:
+    //    a) Clearing optional defaulted field (`status: null`) must NOT reset it to "pending".
+    let (st, patched) = call(
+        &router,
+        "PATCH",
+        &format!("/v1/{bm_path}"),
+        Some(&sam_tok),
+        Some(json!({ "status": null })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{patched}");
+    assert!(patched.get("status").is_none(), "status should stay cleared: {patched}");
+
+    //    b) Echoing same value on immutable field + writing unset immutable `day_key` once -> allowed!
+    let (st, patched) = call(
+        &router,
+        "PATCH",
+        &format!("/v1/{bm_path}"),
+        Some(&sam_tok),
+        Some(json!({
+            "visibility": "private",
+            "day_key": "2026-12-25",
+            "interval_count": 7
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{patched}");
+    assert_eq!(patched["visibility"], "private");
+    assert_eq!(patched["day_key"], "2026-12-25");
+    assert_eq!(patched["interval_count"], 7);
+
+    //    c) Changing immutable `visibility` -> 400 Invalid argument.
+    let (st, err) = call(
+        &router,
+        "PATCH",
+        &format!("/v1/{bm_path}"),
+        Some(&sam_tok),
+        Some(json!({ "visibility": "household" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "{err}");
+    assert!(err["detail"].as_str().unwrap_or("").contains("is immutable"), "{err}");
+
+    //    d) Changing previously set immutable `day_key` -> 400 Invalid argument.
+    let (st, err) = call(
+        &router,
+        "PATCH",
+        &format!("/v1/{bm_path}"),
+        Some(&sam_tok),
+        Some(json!({ "day_key": "2026-12-26" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "{err}");
+    assert!(err["detail"].as_str().unwrap_or("").contains("is immutable"), "{err}");
+
+    //    e) Clearing immutable `day_key` with null -> 400 Invalid argument.
+    let (st, err) = call(
+        &router,
+        "PATCH",
+        &format!("/v1/{bm_path}"),
+        Some(&sam_tok),
+        Some(json!({ "day_key": null })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "{err}");
+    assert!(err["detail"].as_str().unwrap_or("").contains("is immutable"), "{err}");
+
+    //    f) Constraint rejections on PATCH (non-integer, exclusive_minimum, pattern, unique_items).
+    for bad_patch in [
+        json!({"interval_count": 2.5}),
+        json!({"interval_count": 0}),
+        json!({"amount": 0}),
+        json!({"last_four": "12ab"}),
+        json!({"tags": ["dup", "dup"]}),
+        json!({"tags": ["a", "b", "c", "d"]}),
+    ] {
+        let (st, err) = call(
+            &router,
+            "PATCH",
+            &format!("/v1/{bm_path}"),
+            Some(&sam_tok),
+            Some(bad_patch.clone()),
+        )
+        .await;
+        assert_eq!(st, StatusCode::BAD_REQUEST, "expected 400 for {bad_patch}, got {err}");
+    }
+
+    // 5. OpenAPI 3.1 emits constraints, defaults, integer, extensions, and omits defaulted required
+    //    fields from BookmarkInput.required while keeping them on Bookmark.required.
+    let (st, spec) = call(&router, "GET", "/v1/openapi.json", Some(&admin), None).await;
+    assert_eq!(st, StatusCode::OK);
+    let bm_schema = &spec["components"]["schemas"]["Bookmark"];
+    let bm_input = &spec["components"]["schemas"]["BookmarkInput"];
+    assert_eq!(bm_schema["properties"]["interval_count"]["type"], "integer");
+    assert_eq!(bm_schema["properties"]["interval_count"]["minimum"], 1);
+    assert_eq!(bm_schema["properties"]["interval_count"]["maximum"], 90);
+    assert_eq!(bm_schema["properties"]["interval_count"]["default"], 1);
+    assert_eq!(bm_schema["properties"]["amount"]["exclusiveMinimum"], 0);
+    assert_eq!(bm_schema["properties"]["last_four"]["minLength"], 4);
+    assert_eq!(bm_schema["properties"]["last_four"]["maxLength"], 4);
+    assert_eq!(bm_schema["properties"]["last_four"]["pattern"], "^[0-9]{4}$");
+    assert_eq!(bm_schema["properties"]["tags"]["minItems"], 1);
+    assert_eq!(bm_schema["properties"]["tags"]["maxItems"], 3);
+    assert_eq!(bm_schema["properties"]["tags"]["uniqueItems"], true);
+    assert_eq!(bm_schema["properties"]["tags"]["items"]["minLength"], 1);
+    assert_eq!(bm_schema["properties"]["saved_at"]["x-homestead-default-now"], true);
+    assert_eq!(bm_schema["properties"]["visibility"]["default"], "private");
+    assert_eq!(bm_schema["properties"]["visibility"]["x-homestead-immutable"], true);
+    let resp_req: Vec<&str> = bm_schema["required"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    let input_req: Vec<&str> = bm_input["required"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    assert!(resp_req.contains(&"visibility"));
+    assert!(input_req.contains(&"url"));
+    assert!(!input_req.contains(&"visibility"));
+
+    // 6. TypeScript codegen maps `integer` to `number`.
+    let ts_res = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri("/v1/types:typescript")
+                .header("authorization", format!("Bearer {admin}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(ts_res.status(), StatusCode::OK);
+    let ts_bytes = ts_res.into_body().collect().await.unwrap().to_bytes();
+    let ts = String::from_utf8(ts_bytes.to_vec()).unwrap();
+    assert!(ts.contains("interval_count?: number;"), "unexpected TS:\n{ts}");
+
+    // 7. Direct MCP create_record and update_record enforce defaults, constraints, and immutability.
+    let (st, mcp_create) = call(
+        &router,
+        "POST",
+        "/mcp",
+        Some(&admin),
+        Some(json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {
+                "name": "create_record",
+                "arguments": {
+                    "collection": "bookmarks",
+                    "body": { "url": "https://mcp.example.com" }
+                }
+            }
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{mcp_create}");
+    assert_eq!(mcp_create["result"]["isError"], false, "{mcp_create}");
+    let mcp_rec: Value = serde_json::from_str(
+        mcp_create["result"]["content"][0]["text"].as_str().unwrap(),
+    )
+    .unwrap();
+    assert_eq!(mcp_rec["visibility"], "private");
+    assert_eq!(mcp_rec["status"], "pending");
+    assert_eq!(mcp_rec["interval_count"], 1);
+    assert!(mcp_rec["saved_at"].as_str().is_some());
+
+    let (st, mcp_bad_update) = call(
+        &router,
+        "POST",
+        "/mcp",
+        Some(&admin),
+        Some(json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": {
+                "name": "update_record",
+                "arguments": {
+                    "path": mcp_rec["path"].as_str().unwrap(),
+                    "patch": { "visibility": "household" }
+                }
+            }
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{mcp_bad_update}");
+    assert_eq!(mcp_bad_update["result"]["isError"], true, "{mcp_bad_update}");
+}
+
 
 

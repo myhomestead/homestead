@@ -29,6 +29,9 @@ interface SchemaFieldDef {
   kind: string;
   required: boolean;
   description: string;
+  default?: unknown;
+  default_now?: boolean;
+  immutable?: boolean;
   values?: string[];
   collection?: string;
   of?: any;
@@ -47,6 +50,9 @@ function normalizeSchemaFields(raw: any): SchemaFieldDef[] {
       kind: String(f.kind || "string"),
       required: Boolean(f.required),
       description: String(f.description || ""),
+      default: f.default,
+      default_now: Boolean(f.default_now),
+      immutable: Boolean(f.immutable),
       values: Array.isArray(f.values) ? f.values.map(String) : undefined,
       collection: f.collection || f.target ? String(f.collection || f.target) : undefined,
       of: f.of || f.item,
@@ -107,7 +113,13 @@ function initValuesForFields(
       init[field.name] = toDatetimeLocal(v);
     } else if (field.kind === "array") {
       const innerKind = field.of?.kind;
-      if (innerKind === "string" || innerKind === "enum" || innerKind === "number" || innerKind === "reference") {
+      if (
+        innerKind === "string" ||
+        innerKind === "enum" ||
+        innerKind === "number" ||
+        innerKind === "integer" ||
+        innerKind === "reference"
+      ) {
         init[field.name] = Array.isArray(v) ? v.map((x) => String(x)) : [];
       } else {
         init[field.name] = v !== undefined && v !== null ? JSON.stringify(v, null, 2) : "";
@@ -139,6 +151,7 @@ function validateAndBuildPayload(
   for (const field of fields) {
     const errKey = prefix ? `${prefix}.${field.name}` : field.name;
     const raw = values[field.name];
+    const hasDefault = field.default !== undefined || Boolean(field.default_now);
 
     if (field.kind === "bool") {
       payload[field.name] = Boolean(raw);
@@ -148,7 +161,7 @@ function validateAndBuildPayload(
     if (field.kind === "string") {
       const str = typeof raw === "string" ? raw : "";
       if (!str.trim()) {
-        if (field.required) errors[errKey] = `${words(field.name)} is required.`;
+        if (field.required && !hasDefault) errors[errKey] = `${words(field.name)} is required.`;
         continue;
       }
       payload[field.name] = str;
@@ -158,7 +171,7 @@ function validateAndBuildPayload(
     if (field.kind === "enum") {
       const str = typeof raw === "string" ? raw : "";
       if (!str) {
-        if (field.required) errors[errKey] = `Select a value for ${words(field.name)}.`;
+        if (field.required && !hasDefault) errors[errKey] = `Select a value for ${words(field.name)}.`;
         continue;
       }
       if (field.values && field.values.length > 0 && !field.values.includes(str)) {
@@ -169,15 +182,19 @@ function validateAndBuildPayload(
       continue;
     }
 
-    if (field.kind === "number") {
+    if (field.kind === "number" || field.kind === "integer") {
       const str = raw === null || raw === undefined ? "" : String(raw).trim();
       if (!str) {
-        if (field.required) errors[errKey] = `${words(field.name)} is required.`;
+        if (field.required && !hasDefault) errors[errKey] = `${words(field.name)} is required.`;
         continue;
       }
       const n = Number(str);
       if (!Number.isFinite(n)) {
-        errors[errKey] = "Enter a valid number.";
+        errors[errKey] = field.kind === "integer" ? "Enter a valid integer." : "Enter a valid number.";
+        continue;
+      }
+      if (field.kind === "integer" && !Number.isInteger(n)) {
+        errors[errKey] = "Must be a whole number.";
         continue;
       }
       payload[field.name] = n;
@@ -187,7 +204,7 @@ function validateAndBuildPayload(
     if (field.kind === "timestamp") {
       const str = typeof raw === "string" ? raw.trim() : "";
       if (!str) {
-        if (field.required) errors[errKey] = `${words(field.name)} is required.`;
+        if (field.required && !hasDefault) errors[errKey] = `${words(field.name)} is required.`;
         continue;
       }
       const d = new Date(str);
@@ -203,7 +220,7 @@ function validateAndBuildPayload(
       const amountStr = String(raw?.amount ?? "").trim();
       const codeStr = String(raw?.currency_code ?? "USD").trim().toUpperCase();
       if (!amountStr) {
-        if (field.required) errors[errKey] = `${words(field.name)} amount is required.`;
+        if (field.required && !hasDefault) errors[errKey] = `${words(field.name)} amount is required.`;
         continue;
       }
       const n = Number(amountStr);
@@ -222,7 +239,7 @@ function validateAndBuildPayload(
     if (field.kind === "reference") {
       const str = typeof raw === "string" ? raw.trim() : "";
       if (!str) {
-        if (field.required) errors[errKey] = `${words(field.name)} is required.`;
+        if (field.required && !hasDefault) errors[errKey] = `${words(field.name)} is required.`;
         continue;
       }
       if (field.collection && !matchesReferencePattern(str, field.collection)) {
@@ -239,20 +256,24 @@ function validateAndBuildPayload(
         innerKind === "string" ||
         innerKind === "enum" ||
         innerKind === "number" ||
+        innerKind === "integer" ||
         innerKind === "reference"
       ) {
         const list: string[] = Array.isArray(raw) ? raw : [];
         if (list.length === 0) {
-          if (field.required) errors[errKey] = `Add at least one item to ${words(field.name)}.`;
+          if (field.required && !hasDefault) errors[errKey] = `Add at least one item to ${words(field.name)}.`;
           continue;
         }
-        if (innerKind === "number") {
+        if (innerKind === "number" || innerKind === "integer") {
           const parsedNums: number[] = [];
           let bad = false;
           for (const item of list) {
             const n = Number(item);
-            if (!Number.isFinite(n)) {
-              errors[errKey] = `"${item}" is not a valid number.`;
+            if (!Number.isFinite(n) || (innerKind === "integer" && !Number.isInteger(n))) {
+              errors[errKey] =
+                innerKind === "integer"
+                  ? `"${item}" is not a valid integer.`
+                  : `"${item}" is not a valid number.`;
               bad = true;
               break;
             }
@@ -272,7 +293,7 @@ function validateAndBuildPayload(
       } else {
         const str = typeof raw === "string" ? raw.trim() : "";
         if (!str) {
-          if (field.required) errors[errKey] = `${words(field.name)} is required.`;
+          if (field.required && !hasDefault) errors[errKey] = `${words(field.name)} is required.`;
           continue;
         }
         try {
@@ -673,6 +694,7 @@ export function SchemaForm({
         innerKind === "string" ||
         innerKind === "enum" ||
         innerKind === "number" ||
+        innerKind === "integer" ||
         innerKind === "reference"
       ) {
         const items: string[] = Array.isArray(currentVal) ? currentVal : [];
@@ -733,8 +755,8 @@ export function SchemaForm({
                 <div className="flex gap-1.5">
                   <Input
                     id={id}
-                    type={innerKind === "number" ? "number" : "text"}
-                    step={innerKind === "number" ? "any" : undefined}
+                    type={innerKind === "number" || innerKind === "integer" ? "number" : "text"}
+                    step={innerKind === "integer" ? "1" : innerKind === "number" ? "any" : undefined}
                     value={draft}
                     placeholder={
                       innerKind === "reference" && field.of?.collection
@@ -869,9 +891,11 @@ export function SchemaForm({
         ) : (
           <Input
             id={id}
-            type={field.kind === "number" ? "number" : "text"}
-            step={field.kind === "number" ? "any" : undefined}
-            inputMode={field.kind === "number" ? "decimal" : undefined}
+            type={field.kind === "number" || field.kind === "integer" ? "number" : "text"}
+            step={field.kind === "integer" ? "1" : field.kind === "number" ? "any" : undefined}
+            inputMode={
+              field.kind === "integer" ? "numeric" : field.kind === "number" ? "decimal" : undefined
+            }
             value={currentVal ?? ""}
             aria-invalid={hasError || undefined}
             aria-describedby={describedBy}
