@@ -54,6 +54,16 @@ export function prettyValue(v: unknown, depth = 0): string {
     return v.map((x) => prettyValue(x, depth + 1)).filter(Boolean).join(", ");
   }
   if (isPlainObject(v)) {
+    if (typeof v.amount === "number" && typeof v.currency_code === "string") {
+      try {
+        return new Intl.NumberFormat(undefined, {
+          style: "currency",
+          currency: v.currency_code,
+        }).format(v.amount);
+      } catch {
+        return `${v.amount.toFixed(2)} ${v.currency_code}`;
+      }
+    }
     if (typeof v.amount_minor === "number" && typeof v.currency === "string") {
       try {
         return new Intl.NumberFormat(undefined, {

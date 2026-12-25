@@ -1,8 +1,7 @@
 import { createContext, useCallback, useContext, useEffect, useRef, useState, type ReactNode } from "react";
-import { toast } from "sonner";
 import { api } from "@/lib/api";
 import { applyTheme, type HomesteadSummary } from "@/lib/theme";
-import { collectionKeyFromRecordPath, recordIdFromPath, words } from "@/lib/format";
+import { collectionKeyFromRecordPath, recordIdFromPath } from "@/lib/format";
 
 export interface CollectionType {
   name: string;
@@ -267,15 +266,6 @@ export function HomesteadProvider({ children }: { children: ReactNode }) {
             });
             setRecentActivity((prev) => [...parsed.reverse(), ...prev].slice(0, 12));
             refreshBadges();
-            const last = parsed[parsed.length - 1];
-            const collLabel = last?.collection ? words(last.collection) : "data";
-            toast(
-              parsed.length === 1
-                ? last?.label
-                  ? `${last.kind === "removed" ? "Removed" : "Updated"} "${last.label}" in ${collLabel}`
-                  : `${last?.kind === "removed" ? "Removed item in" : "Updated"} ${collLabel}`
-                : `${parsed.length} updates received`,
-            );
           }
         } catch {
           if (ctrl.signal.aborted) break;

@@ -3,16 +3,15 @@ import {
   ChevronRight,
   ChevronsDownUp,
   ChevronsUpDown,
-  Code2,
   Copy,
   Database,
-  Download,
-  FileJson,
   Folder,
   FolderPlus,
+  MoreHorizontal,
   Pencil,
   Plus,
   Search,
+  ShieldCheck,
   Table2,
   Trash2,
   Users,
@@ -65,6 +64,14 @@ import {
   DialogHeader,
   DialogTitle,
 } from "@/components/ui/dialog";
+import {
+  DropdownMenu,
+  DropdownMenuContent,
+  DropdownMenuGroup,
+  DropdownMenuItem,
+  DropdownMenuSeparator,
+  DropdownMenuTrigger,
+} from "@/components/ui/dropdown-menu";
 import { Field, FieldLabel } from "@/components/ui/field";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
@@ -76,6 +83,7 @@ import {
   SelectTrigger,
   SelectValue,
 } from "@/components/ui/select";
+import { Separator } from "@/components/ui/separator";
 import { Skeleton } from "@/components/ui/skeleton";
 import {
   Table,
@@ -85,13 +93,48 @@ import {
   TableHeader,
   TableRow,
 } from "@/components/ui/table";
+import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 
-function fieldNamesOf(fields: any): string[] {
-  if (!fields) return [];
-  if (Array.isArray(fields)) {
-    return fields.map((f: any) => String(f?.name || "")).filter(Boolean);
+interface NormalizedField {
+  name: string;
+  kind: string;
+  required: boolean;
+  description: string;
+  searchable?: boolean;
+  values?: string[];
+  collection?: string;
+  of?: any;
+  fields?: any[];
+}
+
+function normalizeFields(raw: any): NormalizedField[] {
+  if (!raw) return [];
+  const list: any[] = Array.isArray(raw)
+    ? raw
+    : Object.entries(raw).map(([name, def]) => ({ name, ...(def as any) }));
+  return list
+    .filter((f) => f && f.name)
+    .map((f) => ({
+      name: String(f.name),
+      kind: String(f.kind || "string"),
+      required: Boolean(f.required),
+      description: String(f.description || ""),
+      searchable: typeof f.searchable === "boolean" ? f.searchable : undefined,
+      values: Array.isArray(f.values) ? f.values.map(String) : undefined,
+      collection: f.collection || f.target ? String(f.collection || f.target) : undefined,
+      of: f.of || f.item,
+      fields: Array.isArray(f.fields) ? f.fields : undefined,
+    }));
+}
+
+function formatKindLabel(spec: any): string {
+  if (!spec) return "string";
+  const kind = String(spec.kind || "string");
+  if (kind === "array") {
+    const inner = spec.of || spec.item;
+    return inner ? `array<${formatKindLabel(inner)}>` : "array";
   }
-  return Object.keys(fields);
+  return kind;
 }
 
 function looksLikeCel(q: string): boolean {
@@ -116,11 +159,11 @@ export function DataExplorerView({ selectedName, parentFilter }: DataExplorerVie
   const { types, navigate, refreshTypes } = useHomestead();
   const [counts, setCounts] = useState<Record<string, number>>({});
   const [loadingTree, setLoadingTree] = useState(true);
-  const [exporting, setExporting] = useState(false);
   const [treeQuery, setTreeQuery] = useState("");
 
-  // Active collection selection (tracks URL param if provided)
+  // Active collection + tab ("records" | "schema")
   const [activeCollection, setActiveCollection] = useState<string>(selectedName || "");
+  const [activeTab, setActiveTab] = useState<"records" | "schema">("records");
   const [expanded, setExpanded] = useState<Set<string>>(() => new Set());
 
   // Schema create/edit/delete dialogs
@@ -189,7 +232,6 @@ export function DataExplorerView({ selectedName, parentFilter }: DataExplorerVie
   useEffect(() => {
     if (selectedName) {
       setActiveCollection(selectedName);
-      // Auto-expand all ancestors of selected collection
       const parts = selectedName.split("/").filter(Boolean);
       if (parts.length > 1) {
         setExpanded((prev) => {
@@ -208,7 +250,7 @@ export function DataExplorerView({ selectedName, parentFilter }: DataExplorerVie
     }
   }, [selectedName, types, roots, activeCollection, typeByName]);
 
-  // Expand root parents initially when types first load
+  // Expand parent nodes on initial load
   useEffect(() => {
     if (types.length === 0) return;
     setExpanded((prev) => {
@@ -233,6 +275,7 @@ export function DataExplorerView({ selectedName, parentFilter }: DataExplorerVie
     () => (effectiveName ? childrenByParent.get(effectiveName) || [] : []),
     [childrenByParent, effectiveName],
   );
+  const schemaFields = useMemo(() => normalizeFields(currentType?.fields), [currentType?.fields]);
 
   const listEndpoint = useMemo(() => {
     if (!effectiveName) return "";
@@ -331,13 +374,16 @@ export function DataExplorerView({ selectedName, parentFilter }: DataExplorerVie
     () => types.filter((t) => (childrenByParent.get(t.name) || []).length > 0).map((t) => t.name),
     [types, childrenByParent],
   );
-  const allExpanded = allExpandableNames.length > 0 && allExpandableNames.every((n) => expanded.has(n));
+  const allExpanded =
+    allExpandableNames.length > 0 && allExpandableNames.every((n) => expanded.has(n));
 
   const matchesTreeQuery = useCallback(
     (t: CollectionType): boolean => {
       const q = treeQuery.trim().toLowerCase();
       if (!q) return true;
-      const fields = fieldNamesOf(t.fields).join(" ");
+      const fields = normalizeFields(t.fields)
+        .map((f) => f.name)
+        .join(" ");
       return `${t.name} ${t.description || ""} ${fields}`.toLowerCase().includes(q);
     },
     [treeQuery],
@@ -356,71 +402,6 @@ export function DataExplorerView({ selectedName, parentFilter }: DataExplorerVie
     () => types.reduce((sum, t) => sum + (Number(counts[t.name]) || 0), 0),
     [types, counts],
   );
-
-  const exportJson = async () => {
-    setExporting(true);
-    try {
-      const out: Record<string, unknown> = { exported_at: new Date().toISOString(), collections: {} };
-      const colls: Record<string, unknown> = {};
-      for (const t of types) {
-        const res = await api<{ results?: unknown[] }>(
-          "GET",
-          `${wildcardListPath(t.name)}?max_page_size=200`,
-        ).catch(() => ({ results: [] }));
-        colls[t.name] = res.results || [];
-      }
-      out.collections = colls;
-      const blob = new Blob([JSON.stringify(out, null, 2)], { type: "application/json" });
-      const url = URL.createObjectURL(blob);
-      const a = document.createElement("a");
-      a.href = url;
-      a.download = `homestead-export-${new Date().toISOString().slice(0, 10)}.json`;
-      a.click();
-      setTimeout(() => URL.revokeObjectURL(url), 3000);
-      toast.success("Exported all collections as JSON");
-    } catch (err: any) {
-      toast.error(err?.message || "Export failed");
-    } finally {
-      setExporting(false);
-    }
-  };
-
-  const downloadOpenApi = async () => {
-    try {
-      const spec = await api<unknown>("GET", "openapi.json");
-      const blob = new Blob([JSON.stringify(spec, null, 2)], { type: "application/json" });
-      const url = URL.createObjectURL(blob);
-      const a = document.createElement("a");
-      a.href = url;
-      a.download = "homestead-openapi.json";
-      a.click();
-      setTimeout(() => URL.revokeObjectURL(url), 3000);
-      toast.success("Downloaded OpenAPI 3.1 specification");
-    } catch (err: any) {
-      toast.error(err?.message || "Could not download OpenAPI spec");
-    }
-  };
-
-  const downloadTypes = async () => {
-    try {
-      const res = await fetch("/v1/types:typescript", {
-        credentials: "same-origin",
-        headers: { "X-Homestead-Request": "1" },
-      });
-      if (!res.ok) throw new Error(`HTTP ${res.status}`);
-      const text = await res.text();
-      const blob = new Blob([text], { type: "text/plain;charset=utf-8" });
-      const url = URL.createObjectURL(blob);
-      const a = document.createElement("a");
-      a.href = url;
-      a.download = "homestead.d.ts";
-      a.click();
-      setTimeout(() => URL.revokeObjectURL(url), 3000);
-      toast.success("Downloaded TypeScript definitions");
-    } catch (err: any) {
-      toast.error(err?.message || "Could not download TypeScript definitions");
-    }
-  };
 
   const handleDeleteCollection = async () => {
     if (!effectiveName) return;
@@ -452,7 +433,11 @@ export function DataExplorerView({ selectedName, parentFilter }: DataExplorerVie
     if (items.length === 0) return null;
 
     return (
-      <ul role={parentKey === "" ? "tree" : "group"} aria-label={parentKey === "" ? "Collections" : undefined} className="flex flex-col gap-0.5">
+      <ul
+        role={parentKey === "" ? "tree" : "group"}
+        aria-label={parentKey === "" ? "Collections" : undefined}
+        className="flex flex-col gap-0.5"
+      >
         {items.map((t) => {
           const kids = childrenByParent.get(t.name) || [];
           const hasKids = kids.length > 0;
@@ -522,10 +507,26 @@ export function DataExplorerView({ selectedName, parentFilter }: DataExplorerVie
     );
   };
 
-  const allFieldNames = fieldNamesOf(currentType?.fields);
-  const columns = allFieldNames.slice(0, 4);
+  const columns = schemaFields.slice(0, 5).map((f) => f.name);
   const showParentColumn = Boolean(parentCollection && !parentFilter);
   const depth = effectiveName ? collectionDepth(effectiveName) : 0;
+  const recordCount = counts[effectiveName] ?? records.length;
+  const endpointPath = effectiveName ? `/v1/${wildcardListPath(effectiveName)}` : "";
+  const policy = currentType?.policy;
+  const verbRules = useMemo(() => {
+    if (!policy || typeof policy !== "object") return [];
+    const verbs = ["read", "create", "update", "delete"] as const;
+    return verbs
+      .map((verb) => ({ verb, rule: policy[verb] }))
+      .filter(({ rule }) => rule && (rule.allow || rule.deny || rule.require_proposal));
+  }, [policy]);
+  const fieldPolicyEntries = useMemo(() => {
+    if (!policy?.fields || typeof policy.fields !== "object") return [];
+    return Object.entries(policy.fields) as Array<
+      [string, { read?: string; write?: string; require_proposal?: string }]
+    >;
+  }, [policy]);
+
   const crumbs = useMemo(() => {
     if (!effectiveName) return [];
     const segs = effectiveName.split("/").filter(Boolean);
@@ -542,39 +543,25 @@ export function DataExplorerView({ selectedName, parentFilter }: DataExplorerVie
         description={
           loadingTree
             ? "Loading collections…"
-            : `${types.length} ${types.length === 1 ? "collection" : "collections"} · ${totalRecords.toLocaleString()} ${totalRecords === 1 ? "record" : "records"} · SQLite`
+            : `${types.length} ${types.length === 1 ? "collection" : "collections"} · ${totalRecords.toLocaleString()} ${totalRecords === 1 ? "record" : "records"}`
         }
         actions={
-          <div className="flex flex-wrap items-center gap-2">
-            <Button type="button" variant="outline" size="sm" onClick={downloadOpenApi}>
-              <FileJson data-icon="inline-start" />
-              OpenAPI
-            </Button>
-            <Button type="button" variant="outline" size="sm" onClick={downloadTypes}>
-              <Code2 data-icon="inline-start" />
-              TS Types
-            </Button>
-            <Button type="button" variant="outline" size="sm" disabled={exporting} onClick={exportJson}>
-              <Download data-icon="inline-start" />
-              {exporting ? "Exporting…" : "Export JSON"}
-            </Button>
-            <Button
-              type="button"
-              size="sm"
-              onClick={() => {
-                setCreateDefaultParent(undefined);
-                setCreateCollOpen(true);
-              }}
-            >
-              <Plus data-icon="inline-start" />
-              New Collection
-            </Button>
-          </div>
+          <Button
+            type="button"
+            size="sm"
+            onClick={() => {
+              setCreateDefaultParent(undefined);
+              setCreateCollOpen(true);
+            }}
+          >
+            <Plus data-icon="inline-start" />
+            New Collection
+          </Button>
         }
       />
 
       {loadingTree ? (
-        <div className="grid grid-cols-1 gap-4 lg:grid-cols-[276px_minmax(0,1fr)]">
+        <div className="grid grid-cols-1 gap-4 lg:grid-cols-[264px_minmax(0,1fr)]">
           <Skeleton className="h-80 w-full" />
           <Skeleton className="h-80 w-full" />
         </div>
@@ -582,7 +569,7 @@ export function DataExplorerView({ selectedName, parentFilter }: DataExplorerVie
         <EmptyState
           icon={<Database className="size-5 text-muted-foreground" />}
           title="No collections yet"
-          detail="Create your first collection to store typed AEP records with live OpenAPI, TypeScript SDK, and MCP support."
+          detail="Create your first collection to define a schema and store records."
           action={
             <Button
               onClick={() => {
@@ -596,7 +583,7 @@ export function DataExplorerView({ selectedName, parentFilter }: DataExplorerVie
           }
         />
       ) : (
-        <div className="grid grid-cols-1 items-start gap-4 lg:grid-cols-[276px_minmax(0,1fr)]">
+        <div className="grid grid-cols-1 items-start gap-4 lg:grid-cols-[264px_minmax(0,1fr)]">
           {/* Left Pane: Collapsible Collection Tree */}
           <Card className="gap-0 py-0 lg:sticky lg:top-6">
             <CardHeader className="flex flex-row items-center justify-between gap-2 border-b border-border px-3 py-2.5">
@@ -669,13 +656,18 @@ export function DataExplorerView({ selectedName, parentFilter }: DataExplorerVie
             </CardContent>
           </Card>
 
-          {/* Right Pane: Selected Collection Inspector + Live Records */}
+          {/* Right Pane: Focused Collection Inspector with Data / Schema tabs */}
           {effectiveName ? (
-            <div className="flex min-w-0 flex-col gap-4">
+            <Tabs
+              value={activeTab}
+              onValueChange={(v) => setActiveTab(v as "records" | "schema")}
+              className="min-w-0"
+            >
               <Card className="gap-0 py-0">
-                <CardHeader className="flex flex-col gap-3 border-b border-border px-5 py-4">
+                <CardHeader className="flex flex-col gap-3 border-b border-border px-5 pt-4 pb-3">
+                  {/* Top Row: Breadcrumb + Single Primary CTA + Overflow Menu */}
                   <div className="flex flex-wrap items-start justify-between gap-3">
-                    <div className="flex min-w-0 flex-col gap-1.5">
+                    <div className="flex min-w-0 flex-col gap-1">
                       <Breadcrumb>
                         <BreadcrumbList className="font-mono text-xs">
                           <BreadcrumbItem>
@@ -688,7 +680,7 @@ export function DataExplorerView({ selectedName, parentFilter }: DataExplorerVie
                                 <BreadcrumbSeparator />
                                 <BreadcrumbItem>
                                   {isLast ? (
-                                    <BreadcrumbPage className="font-semibold text-foreground">
+                                    <BreadcrumbPage className="text-sm font-semibold text-foreground">
                                       {cr.seg}
                                     </BreadcrumbPage>
                                   ) : (
@@ -708,288 +700,617 @@ export function DataExplorerView({ selectedName, parentFilter }: DataExplorerVie
                           })}
                         </BreadcrumbList>
                       </Breadcrumb>
-
-                      <div className="flex flex-wrap items-center gap-2 text-xs text-muted-foreground">
-                        <button
-                          type="button"
-                          onClick={() => copyText(`/v1/${wildcardListPath(effectiveName)}`, "Endpoint path copied")}
-                          className="inline-flex items-center gap-1.5 rounded bg-muted px-2 py-0.5 font-mono text-xs text-foreground transition-colors hover:bg-muted/80"
-                          title="Copy AEP endpoint"
-                        >
-                          <span className="break-all">/v1/{wildcardListPath(effectiveName)}</span>
-                          <Copy className="size-3 shrink-0 text-muted-foreground" />
-                        </button>
-                        {depth > 1 && (
-                          <Badge variant="outline" className="font-mono text-[11px] font-normal">
-                            L{depth}
-                          </Badge>
-                        )}
-                        <span className="font-mono tabular-nums">
-                          {(counts[effectiveName] ?? records.length).toLocaleString()}{" "}
-                          {(counts[effectiveName] ?? records.length) === 1 ? "record" : "records"}
-                        </span>
-                      </div>
-
                       {currentType?.description && (
                         <p className="text-xs text-muted-foreground">{currentType.description}</p>
                       )}
                     </div>
 
-                    <div className="flex flex-wrap items-center gap-1.5">
-                      {depth < 5 && (
+                    <div className="flex items-center gap-1.5 shrink-0">
+                      {activeTab === "records" ? (
+                        <Button type="button" size="sm" onClick={() => setCreateRecordOpen(true)}>
+                          <Plus data-icon="inline-start" />
+                          New {words(leaf).replace(/s$/, "")}
+                        </Button>
+                      ) : effectiveName !== "users" && currentType ? (
                         <Button
                           type="button"
-                          variant="outline"
                           size="sm"
-                          onClick={() => {
-                            setCreateDefaultParent(effectiveName);
-                            setCreateCollOpen(true);
-                          }}
+                          variant="outline"
+                          onClick={() => setEditSchemaOpen(true)}
                         >
-                          <FolderPlus data-icon="inline-start" />
-                          Subcollection
+                          <Pencil data-icon="inline-start" />
+                          Edit schema
                         </Button>
-                      )}
-                      {effectiveName !== "users" && currentType && (
-                        <>
-                          <Button
-                            type="button"
-                            variant="outline"
-                            size="sm"
-                            onClick={() => setEditSchemaOpen(true)}
-                          >
-                            <Pencil data-icon="inline-start" />
-                            Schema
-                          </Button>
+                      ) : null}
+
+                      <DropdownMenu>
+                        <DropdownMenuTrigger asChild>
                           <Button
                             type="button"
                             variant="outline"
                             size="icon"
-                            className="size-8 text-muted-foreground hover:text-destructive"
-                            aria-label={`Delete ${effectiveName} collection`}
-                            onClick={() => {
-                              setForceDelete(records.length > 0);
-                              setDeleteOpen(true);
-                            }}
+                            className="size-8"
+                            aria-label="Collection actions"
                           >
-                            <Trash2 className="size-3.5" />
+                            <MoreHorizontal className="size-4" />
                           </Button>
-                        </>
-                      )}
-                      <Button type="button" size="sm" onClick={() => setCreateRecordOpen(true)}>
-                        <Plus data-icon="inline-start" />
-                        New {words(leaf).replace(/s$/, "")}
-                      </Button>
+                        </DropdownMenuTrigger>
+                        <DropdownMenuContent align="end" className="w-48">
+                          <DropdownMenuGroup>
+                            <DropdownMenuItem
+                              onSelect={() => copyText(endpointPath, "Endpoint path copied")}
+                            >
+                              <Copy className="size-3.5" />
+                              Copy endpoint
+                            </DropdownMenuItem>
+                            {depth < 5 && (
+                              <DropdownMenuItem
+                                onSelect={() => {
+                                  setCreateDefaultParent(effectiveName);
+                                  setCreateCollOpen(true);
+                                }}
+                              >
+                                <FolderPlus className="size-3.5" />
+                                Add subcollection
+                              </DropdownMenuItem>
+                            )}
+                            {effectiveName !== "users" && currentType && (
+                              <DropdownMenuItem onSelect={() => setEditSchemaOpen(true)}>
+                                <Pencil className="size-3.5" />
+                                Edit schema &amp; policy
+                              </DropdownMenuItem>
+                            )}
+                          </DropdownMenuGroup>
+                          {effectiveName !== "users" && currentType && (
+                            <>
+                              <DropdownMenuSeparator />
+                              <DropdownMenuGroup>
+                                <DropdownMenuItem
+                                  variant="destructive"
+                                  onSelect={() => {
+                                    setForceDelete(records.length > 0);
+                                    setDeleteOpen(true);
+                                  }}
+                                >
+                                  <Trash2 className="size-3.5" />
+                                  Delete collection
+                                </DropdownMenuItem>
+                              </DropdownMenuGroup>
+                            </>
+                          )}
+                        </DropdownMenuContent>
+                      </DropdownMenu>
                     </div>
                   </div>
 
-                  {parentFilter && (
-                    <div className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-border bg-muted/40 px-3 py-2 text-xs">
-                      <span className="text-muted-foreground">
-                        Scoped to parent{" "}
-                        <a
-                          href={`#/r/${parentFilter}`}
-                          className="font-mono font-medium text-primary hover:underline"
-                        >
-                          {parentFilter}
-                        </a>
-                      </span>
-                      <Button
-                        type="button"
-                        variant="ghost"
-                        size="sm"
-                        className="h-6 gap-1 px-2 text-xs"
-                        onClick={() => navigate(`#/c/${effectiveName}`)}
-                      >
-                        <X className="size-3" />
-                        Show all
-                      </Button>
-                    </div>
-                  )}
+                  {/* Second Row: Data / Schema Switcher */}
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <TabsList>
+                      <TabsTrigger value="records" className="gap-1.5 text-xs">
+                        <span>Data</span>
+                        <span className="font-mono text-[11px] tabular-nums text-muted-foreground">
+                          {recordCount.toLocaleString()}
+                        </span>
+                      </TabsTrigger>
+                      <TabsTrigger value="schema" className="gap-1.5 text-xs">
+                        <span>Schema</span>
+                        <span className="font-mono text-[11px] tabular-nums text-muted-foreground">
+                          {schemaFields.length}
+                        </span>
+                      </TabsTrigger>
+                    </TabsList>
 
-                  {childCollections.length > 0 && (
-                    <div className="flex flex-wrap items-center gap-1.5 text-xs">
-                      <span className="text-muted-foreground">Subcollections:</span>
-                      {childCollections.map((child) => {
-                        const cLeaf = collectionLeafSegment(child.name);
-                        const cCount = counts[child.name] ?? 0;
-                        return (
-                          <Button
-                            key={child.name}
-                            type="button"
-                            variant="outline"
-                            size="sm"
-                            className="h-7 gap-1.5 px-2.5 font-mono text-xs"
-                            onClick={() => selectCollection(child.name)}
+                    {parentFilter && (
+                      <div className="flex items-center gap-2 rounded-md border border-border bg-muted/40 px-2.5 py-1 text-xs">
+                        <span className="text-muted-foreground">
+                          Parent:{" "}
+                          <a
+                            href={`#/r/${parentFilter}`}
+                            className="font-mono font-medium text-primary hover:underline"
                           >
-                            <Folder className="size-3 text-primary" />
-                            <span>{cLeaf}</span>
-                            <span className="tabular-nums text-muted-foreground">{cCount}</span>
-                          </Button>
-                        );
-                      })}
-                    </div>
-                  )}
-                </CardHeader>
-
-                <CardContent className="flex flex-col gap-4 p-5">
-                  <search>
-                    <form onSubmit={handleRecordSearch} className="flex gap-2">
-                      <div className="relative flex-1">
-                        <Search className="pointer-events-none absolute top-1/2 left-3 size-3.5 -translate-y-1/2 text-muted-foreground" />
-                        <Input
-                          type="search"
-                          value={recordSearch}
-                          onChange={(e) => setRecordSearch(e.target.value)}
-                          placeholder='Filter records or CEL expression (e.g. status == "open")…'
-                          aria-label="Filter records"
-                          className="h-9 pl-9 text-xs"
-                        />
-                      </div>
-                      <Button type="submit" variant="secondary" size="sm" className="h-9">
-                        Filter
-                      </Button>
-                      {appliedRecordQuery && (
+                            {parentFilter}
+                          </a>
+                        </span>
                         <Button
                           type="button"
                           variant="ghost"
                           size="sm"
-                          className="h-9"
-                          onClick={() => {
-                            setRecordSearch("");
-                            setAppliedRecordQuery("");
-                            loadRecords(undefined, "");
-                          }}
+                          className="h-5 gap-1 px-1.5 text-[11px]"
+                          onClick={() => navigate(`#/c/${effectiveName}`)}
                         >
+                          <X className="size-3" />
                           Clear
                         </Button>
-                      )}
-                    </form>
-                  </search>
+                      </div>
+                    )}
+                  </div>
+                </CardHeader>
 
-                  {recordsError && (
-                    <Alert variant="destructive">
-                      <AlertDescription>{recordsError}</AlertDescription>
-                    </Alert>
-                  )}
-
-                  {loadingRecords ? (
-                    <div className="flex flex-col gap-2">
-                      <Skeleton className="h-9 w-full" />
-                      <Skeleton className="h-9 w-full" />
-                      <Skeleton className="h-9 w-full" />
-                    </div>
-                  ) : records.length === 0 ? (
-                    <EmptyState
-                      icon={<Table2 className="size-5 text-muted-foreground" />}
-                      title={`No ${words(leaf)} yet`}
-                      detail={
-                        appliedRecordQuery
-                          ? "Try clearing or adjusting your filter."
-                          : "Create a record to start populating this collection."
-                      }
-                      action={
-                        !appliedRecordQuery && (
-                          <Button size="sm" onClick={() => setCreateRecordOpen(true)}>
-                            <Plus data-icon="inline-start" />
-                            New {words(leaf).replace(/s$/, "")}
+                {/* TAB 1: DATA (RECORDS) */}
+                <TabsContent value="records" className="m-0">
+                  <CardContent className="flex flex-col gap-4 p-5">
+                    <search>
+                      <form onSubmit={handleRecordSearch} className="flex gap-2">
+                        <div className="relative flex-1">
+                          <Search className="pointer-events-none absolute top-1/2 left-3 size-3.5 -translate-y-1/2 text-muted-foreground" />
+                          <Input
+                            type="search"
+                            value={recordSearch}
+                            onChange={(e) => setRecordSearch(e.target.value)}
+                            placeholder='Search records or CEL filter (e.g. status == "open")…'
+                            aria-label="Filter records"
+                            className="h-9 pl-9 text-xs"
+                          />
+                        </div>
+                        <Button type="submit" variant="secondary" size="sm" className="h-9">
+                          Filter
+                        </Button>
+                        {appliedRecordQuery && (
+                          <Button
+                            type="button"
+                            variant="ghost"
+                            size="sm"
+                            className="h-9"
+                            onClick={() => {
+                              setRecordSearch("");
+                              setAppliedRecordQuery("");
+                              loadRecords(undefined, "");
+                            }}
+                          >
+                            Clear
                           </Button>
-                        )
-                      }
-                    />
-                  ) : (
-                    <div className="overflow-x-auto rounded-md border border-border">
-                      <Table>
-                        <TableHeader>
-                          <TableRow>
-                            <TableHead>ID</TableHead>
-                            {showParentColumn && <TableHead>Parent</TableHead>}
-                            {columns.map((c) => (
-                              <TableHead key={c} className="capitalize">
-                                {words(c)}
-                              </TableHead>
-                            ))}
-                            <TableHead className="text-right">Updated</TableHead>
-                          </TableRow>
-                        </TableHeader>
-                        <TableBody>
-                          {records.map((r) => {
-                            const recData = r.data || r;
-                            const recPath = r.path || `${effectiveName}/${r.id}`;
-                            return (
-                              <TableRow
-                                key={recPath}
-                                className="cursor-pointer"
-                                onClick={() => navigate(`#/r/${recPath}`)}
-                              >
-                                <TableCell className="font-mono text-xs font-medium text-primary">
-                                  <a
-                                    href={`#/r/${recPath}`}
-                                    onClick={(e) => e.stopPropagation()}
-                                    className="hover:underline"
-                                  >
-                                    {r.id}
-                                  </a>
-                                </TableCell>
-                                {showParentColumn && (
-                                  <TableCell className="font-mono text-xs text-muted-foreground">
-                                    {r.parent ? (
-                                      <a
-                                        href={`#/r/${r.parent}`}
-                                        onClick={(e) => e.stopPropagation()}
-                                        className="text-primary hover:underline"
-                                      >
-                                        {r.parent}
-                                      </a>
-                                    ) : (
-                                      "—"
-                                    )}
+                        )}
+                      </form>
+                    </search>
+
+                    {recordsError && (
+                      <Alert variant="destructive">
+                        <AlertDescription>{recordsError}</AlertDescription>
+                      </Alert>
+                    )}
+
+                    {loadingRecords ? (
+                      <div className="flex flex-col gap-2">
+                        <Skeleton className="h-9 w-full" />
+                        <Skeleton className="h-9 w-full" />
+                        <Skeleton className="h-9 w-full" />
+                      </div>
+                    ) : records.length === 0 ? (
+                      <EmptyState
+                        icon={<Table2 className="size-5 text-muted-foreground" />}
+                        title={`No ${words(leaf)} yet`}
+                        detail={
+                          appliedRecordQuery
+                            ? "Try clearing or adjusting your filter."
+                            : "Create a record to start populating this collection."
+                        }
+                        action={
+                          !appliedRecordQuery && (
+                            <Button size="sm" onClick={() => setCreateRecordOpen(true)}>
+                              <Plus data-icon="inline-start" />
+                              New {words(leaf).replace(/s$/, "")}
+                            </Button>
+                          )
+                        }
+                      />
+                    ) : (
+                      <div className="overflow-x-auto rounded-md border border-border">
+                        <Table>
+                          <TableHeader>
+                            <TableRow>
+                              <TableHead>ID</TableHead>
+                              {showParentColumn && <TableHead>Parent</TableHead>}
+                              {columns.map((c) => (
+                                <TableHead key={c} className="capitalize">
+                                  {words(c)}
+                                </TableHead>
+                              ))}
+                              <TableHead className="text-right">Updated</TableHead>
+                            </TableRow>
+                          </TableHeader>
+                          <TableBody>
+                            {records.map((r) => {
+                              const recData = r.data || r;
+                              const recPath = r.path || `${effectiveName}/${r.id}`;
+                              return (
+                                <TableRow
+                                  key={recPath}
+                                  className="cursor-pointer"
+                                  onClick={() => navigate(`#/r/${recPath}`)}
+                                >
+                                  <TableCell className="font-mono text-xs font-medium text-primary">
+                                    <a
+                                      href={`#/r/${recPath}`}
+                                      onClick={(e) => e.stopPropagation()}
+                                      className="hover:underline"
+                                    >
+                                      {r.id}
+                                    </a>
                                   </TableCell>
-                                )}
-                                {columns.map((c) => (
-                                  <TableCell key={c} className="max-w-xs truncate text-xs">
-                                    {prettyValue(recData[c]) || (
+                                  {showParentColumn && (
+                                    <TableCell className="font-mono text-xs text-muted-foreground">
+                                      {r.parent ? (
+                                        <a
+                                          href={`#/r/${r.parent}`}
+                                          onClick={(e) => e.stopPropagation()}
+                                          className="text-primary hover:underline"
+                                        >
+                                          {r.parent}
+                                        </a>
+                                      ) : (
+                                        "—"
+                                      )}
+                                    </TableCell>
+                                  )}
+                                  {columns.map((c) => (
+                                    <TableCell key={c} className="max-w-xs truncate text-xs">
+                                      {prettyValue(recData[c]) || (
+                                        <span className="text-muted-foreground">—</span>
+                                      )}
+                                    </TableCell>
+                                  ))}
+                                  <TableCell className="text-right text-xs tabular-nums text-muted-foreground">
+                                    {when(r.update_time)}
+                                  </TableCell>
+                                </TableRow>
+                              );
+                            })}
+                          </TableBody>
+                        </Table>
+                      </div>
+                    )}
+
+                    {nextToken && (
+                      <div className="flex justify-center">
+                        <Button variant="outline" size="sm" onClick={() => loadRecords(nextToken)}>
+                          Load next page
+                        </Button>
+                      </div>
+                    )}
+                  </CardContent>
+                </TabsContent>
+
+                {/* TAB 2: SCHEMA */}
+                <TabsContent value="schema" className="m-0">
+                  <CardContent className="flex flex-col gap-6 p-5">
+                    {/* Collection Metadata Strip */}
+                    <div className="grid grid-cols-2 gap-3 rounded-lg border border-border bg-muted/25 p-3.5 text-xs sm:grid-cols-4">
+                      <div className="flex flex-col gap-0.5 min-w-0">
+                        <span className="text-[11px] text-muted-foreground">Canonical key</span>
+                        <code className="truncate font-mono font-medium text-foreground">
+                          {effectiveName}
+                        </code>
+                      </div>
+                      <div className="flex flex-col gap-0.5 min-w-0">
+                        <span className="text-[11px] text-muted-foreground">Singular / Prefix</span>
+                        <div className="flex items-center gap-1.5 font-mono text-foreground">
+                          <span className="truncate">{currentType?.type_name || leaf}</span>
+                          {currentType?.id_prefix && (
+                            <Badge variant="outline" className="h-4 px-1 font-mono text-[10px] font-normal">
+                              {currentType.id_prefix}
+                            </Badge>
+                          )}
+                        </div>
+                      </div>
+                      <div className="flex flex-col gap-0.5 min-w-0">
+                        <span className="text-[11px] text-muted-foreground">Parent</span>
+                        {parentCollection ? (
+                          <button
+                            type="button"
+                            onClick={() => selectCollection(parentCollection)}
+                            className="truncate text-left font-mono text-primary hover:underline"
+                          >
+                            {parentCollection}
+                          </button>
+                        ) : (
+                          <span className="text-muted-foreground">Top-level (L1)</span>
+                        )}
+                      </div>
+                      <div className="flex flex-col gap-0.5 min-w-0">
+                        <span className="text-[11px] text-muted-foreground">AEP endpoint</span>
+                        <button
+                          type="button"
+                          onClick={() => copyText(endpointPath, "Endpoint path copied")}
+                          className="inline-flex items-center gap-1 truncate text-left font-mono text-foreground hover:text-primary"
+                          title={`Copy ${endpointPath}`}
+                        >
+                          <span className="truncate">{endpointPath}</span>
+                          <Copy className="size-3 shrink-0 text-muted-foreground" />
+                        </button>
+                      </div>
+                    </div>
+
+                    {/* Declared Fields Table */}
+                    <div className="flex flex-col gap-2.5">
+                      <div className="flex items-center justify-between gap-2">
+                        <h2 className="text-sm font-semibold text-foreground">
+                          Fields ({schemaFields.length})
+                        </h2>
+                        {effectiveName === "users" && (
+                          <Badge variant="outline" className="text-[11px] font-normal">
+                            Built-in schema
+                          </Badge>
+                        )}
+                      </div>
+
+                      {schemaFields.length === 0 ? (
+                        <p className="rounded-md border border-dashed border-border p-4 text-center text-xs text-muted-foreground">
+                          No declared fields on this collection.
+                        </p>
+                      ) : (
+                        <div className="overflow-x-auto rounded-md border border-border">
+                          <Table>
+                            <TableHeader>
+                              <TableRow>
+                                <TableHead>Field</TableHead>
+                                <TableHead>Type</TableHead>
+                                <TableHead>Constraints</TableHead>
+                                <TableHead>Description</TableHead>
+                              </TableRow>
+                            </TableHeader>
+                            <TableBody>
+                              {schemaFields.map((f) => (
+                                <TableRow key={f.name}>
+                                  <TableCell className="font-mono text-xs font-medium text-foreground">
+                                    <div className="flex items-center gap-1.5">
+                                      <span>{f.name}</span>
+                                      {f.required && (
+                                        <Badge variant="secondary" className="h-4 px-1 font-sans text-[10px] font-medium">
+                                          required
+                                        </Badge>
+                                      )}
+                                      {f.searchable === false && (
+                                        <Badge variant="outline" className="h-4 px-1 font-sans text-[10px] font-normal text-muted-foreground">
+                                          unindexed
+                                        </Badge>
+                                      )}
+                                    </div>
+                                  </TableCell>
+                                  <TableCell>
+                                    <Badge variant="outline" className="font-mono text-[11px] font-normal">
+                                      {formatKindLabel(f)}
+                                    </Badge>
+                                  </TableCell>
+                                  <TableCell className="text-xs">
+                                    {f.kind === "enum" && f.values && f.values.length > 0 ? (
+                                      <div className="flex flex-wrap gap-1">
+                                        {f.values.map((v) => (
+                                          <code
+                                            key={v}
+                                            className="rounded bg-muted px-1.5 py-0.5 font-mono text-[11px] text-foreground"
+                                          >
+                                            {v}
+                                          </code>
+                                        ))}
+                                      </div>
+                                    ) : f.kind === "reference" && f.collection ? (
+                                      typeByName.has(f.collection) ? (
+                                        <button
+                                          type="button"
+                                          onClick={() => selectCollection(f.collection!)}
+                                          className="font-mono text-primary hover:underline"
+                                        >
+                                          → {f.collection}
+                                        </button>
+                                      ) : (
+                                        <code className="font-mono text-muted-foreground">
+                                          → {f.collection}
+                                        </code>
+                                      )
+                                    ) : f.kind === "object" && f.fields && f.fields.length > 0 ? (
+                                      <div className="flex flex-wrap gap-1">
+                                        {f.fields.map((sub: any) => (
+                                          <code
+                                            key={sub.name}
+                                            className="rounded bg-muted px-1.5 py-0.5 font-mono text-[11px] text-muted-foreground"
+                                          >
+                                            {sub.name}: {formatKindLabel(sub)}
+                                          </code>
+                                        ))}
+                                      </div>
+                                    ) : (
                                       <span className="text-muted-foreground">—</span>
                                     )}
                                   </TableCell>
-                                ))}
-                                <TableCell className="text-right text-xs tabular-nums text-muted-foreground">
-                                  {when(r.update_time)}
-                                </TableCell>
+                                  <TableCell className="max-w-xs text-xs text-muted-foreground">
+                                    {f.description || "—"}
+                                  </TableCell>
+                                </TableRow>
+                              ))}
+                            </TableBody>
+                          </Table>
+                        </div>
+                      )}
+                    </div>
+
+                    {/* Subcollections */}
+                    <div className="flex flex-col gap-2.5">
+                      <div className="flex items-center justify-between gap-2">
+                        <h2 className="text-sm font-semibold text-foreground">
+                          Subcollections ({childCollections.length})
+                        </h2>
+                        {depth < 5 && (
+                          <Button
+                            type="button"
+                            variant="outline"
+                            size="sm"
+                            onClick={() => {
+                              setCreateDefaultParent(effectiveName);
+                              setCreateCollOpen(true);
+                            }}
+                          >
+                            <FolderPlus data-icon="inline-start" />
+                            Add subcollection
+                          </Button>
+                        )}
+                      </div>
+
+                      {childCollections.length === 0 ? (
+                        <p className="text-xs text-muted-foreground">
+                          No nested subcollections under <code className="font-mono">{effectiveName}</code>.
+                        </p>
+                      ) : (
+                        <div className="overflow-x-auto rounded-md border border-border">
+                          <Table>
+                            <TableHeader>
+                              <TableRow>
+                                <TableHead>Subcollection</TableHead>
+                                <TableHead className="text-right">Fields</TableHead>
+                                <TableHead className="text-right">Records</TableHead>
                               </TableRow>
-                            );
-                          })}
-                        </TableBody>
-                      </Table>
+                            </TableHeader>
+                            <TableBody>
+                              {childCollections.map((child) => {
+                                const cFields = normalizeFields(child.fields);
+                                const cCount = counts[child.name] ?? 0;
+                                return (
+                                  <TableRow
+                                    key={child.name}
+                                    className="cursor-pointer"
+                                    onClick={() => selectCollection(child.name)}
+                                  >
+                                    <TableCell>
+                                      <div className="flex items-center gap-2">
+                                        <Folder className="size-3.5 text-primary" />
+                                        <span className="font-mono text-xs font-medium text-foreground">
+                                          {child.name}
+                                        </span>
+                                      </div>
+                                    </TableCell>
+                                    <TableCell className="text-right font-mono text-xs tabular-nums text-muted-foreground">
+                                      {cFields.length}
+                                    </TableCell>
+                                    <TableCell className="text-right font-mono text-xs tabular-nums text-muted-foreground">
+                                      {cCount.toLocaleString()}
+                                    </TableCell>
+                                  </TableRow>
+                                );
+                              })}
+                            </TableBody>
+                          </Table>
+                        </div>
+                      )}
                     </div>
-                  )}
 
-                  {nextToken && (
-                    <div className="flex justify-center">
-                      <Button variant="outline" size="sm" onClick={() => loadRecords(nextToken)}>
-                        Load next page
-                      </Button>
-                    </div>
-                  )}
+                    <Separator />
 
-                  {allFieldNames.length > 0 && (
-                    <div className="flex flex-wrap items-center gap-1.5 border-t border-border pt-3 text-xs text-muted-foreground">
-                      <span>Schema:</span>
-                      {allFieldNames.map((f) => (
-                        <Badge key={f} variant="secondary" className="font-mono text-[11px] font-normal">
-                          {f}
-                        </Badge>
-                      ))}
+                    {/* Access & Proposal Policy */}
+                    <div className="flex flex-col gap-3">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <div className="flex items-center gap-2">
+                          <ShieldCheck className="size-4 text-primary" />
+                          <h2 className="text-sm font-semibold text-foreground">
+                            Access &amp; Proposal Policy
+                          </h2>
+                          <Badge variant="outline" className="font-mono text-[11px] font-normal">
+                            {policy?.default_posture || "baseline"}
+                          </Badge>
+                        </div>
+                        {effectiveName !== "users" && currentType && (
+                          <Button
+                            type="button"
+                            variant="ghost"
+                            size="sm"
+                            className="h-7 text-xs"
+                            onClick={() => setEditSchemaOpen(true)}
+                          >
+                            Edit policy
+                          </Button>
+                        )}
+                      </div>
+
+                      {verbRules.length === 0 && fieldPolicyEntries.length === 0 ? (
+                        <p className="text-xs text-muted-foreground">
+                          No custom CEL rules configured. Access uses the{" "}
+                          <code className="font-mono">{policy?.default_posture || "default baseline"}</code>{" "}
+                          posture plus explicit grants.
+                        </p>
+                      ) : (
+                        <div className="flex flex-col gap-3">
+                          {verbRules.length > 0 && (
+                            <div className="overflow-x-auto rounded-md border border-border">
+                              <Table>
+                                <TableHeader>
+                                  <TableRow>
+                                    <TableHead className="w-24">Verb</TableHead>
+                                    <TableHead>allow</TableHead>
+                                    <TableHead>deny</TableHead>
+                                    <TableHead>require_proposal</TableHead>
+                                  </TableRow>
+                                </TableHeader>
+                                <TableBody>
+                                  {verbRules.map(({ verb, rule }) => (
+                                    <TableRow key={verb}>
+                                      <TableCell className="font-mono text-xs font-medium">
+                                        {verb}
+                                      </TableCell>
+                                      <TableCell className="font-mono text-xs text-muted-foreground">
+                                        {rule.allow || "—"}
+                                      </TableCell>
+                                      <TableCell className="font-mono text-xs text-muted-foreground">
+                                        {rule.deny || "—"}
+                                      </TableCell>
+                                      <TableCell className="font-mono text-xs text-muted-foreground">
+                                        {rule.require_proposal || "—"}
+                                      </TableCell>
+                                    </TableRow>
+                                  ))}
+                                </TableBody>
+                              </Table>
+                            </div>
+                          )}
+
+                          {fieldPolicyEntries.length > 0 && (
+                            <div className="overflow-x-auto rounded-md border border-border">
+                              <Table>
+                                <TableHeader>
+                                  <TableRow>
+                                    <TableHead className="w-32">Field rule</TableHead>
+                                    <TableHead>read</TableHead>
+                                    <TableHead>write</TableHead>
+                                    <TableHead>require_proposal</TableHead>
+                                  </TableRow>
+                                </TableHeader>
+                                <TableBody>
+                                  {fieldPolicyEntries.map(([fname, fp]) => (
+                                    <TableRow key={fname}>
+                                      <TableCell className="font-mono text-xs font-medium">
+                                        {fname}
+                                      </TableCell>
+                                      <TableCell className="font-mono text-xs text-muted-foreground">
+                                        {fp.read || "—"}
+                                      </TableCell>
+                                      <TableCell className="font-mono text-xs text-muted-foreground">
+                                        {fp.write || "—"}
+                                      </TableCell>
+                                      <TableCell className="font-mono text-xs text-muted-foreground">
+                                        {fp.require_proposal || "—"}
+                                      </TableCell>
+                                    </TableRow>
+                                  ))}
+                                </TableBody>
+                              </Table>
+                            </div>
+                          )}
+                        </div>
+                      )}
                     </div>
-                  )}
-                </CardContent>
+
+                    <p className="text-[11px] text-muted-foreground">
+                      System envelope fields on every record:{" "}
+                      <code className="font-mono">
+                        path, id, parent, owner, created_by, create_time, update_time, etag, ext
+                      </code>
+                    </p>
+                  </CardContent>
+                </TabsContent>
               </Card>
-            </div>
+            </Tabs>
           ) : (
             <EmptyState
               icon={<Database className="size-5 text-muted-foreground" />}
               title="Select a collection"
-              detail="Pick a collection from the tree on the left to inspect its schema and records."
+              detail="Pick a collection from the tree on the left to inspect its data and schema."
             />
           )}
         </div>
