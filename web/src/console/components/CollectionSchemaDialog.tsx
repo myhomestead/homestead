@@ -26,7 +26,22 @@ import {
   SelectValue,
 } from "@/components/ui/select";
 
-type SimpleKind = "string" | "number" | "bool" | "timestamp" | "money" | "enum" | "reference";
+type SimpleKind = "string" | "number" | "integer" | "bool" | "timestamp" | "money" | "enum" | "reference";
+
+const PRESERVED_FIELD_KEYS = [
+  "searchable",
+  "default",
+  "default_now",
+  "immutable",
+  "min_length",
+  "max_length",
+  "pattern",
+  "minimum",
+  "maximum",
+  "exclusive_minimum",
+  "exclusive_maximum",
+  "multiple_of",
+] as const;
 
 interface DraftField {
   name: string;
@@ -34,6 +49,9 @@ interface DraftField {
   required: boolean;
   extra: string;
   description: string;
+  /** Original kind + extra schema attributes (defaults, constraints, immutable) preserved across edits. */
+  originalKind?: SimpleKind;
+  preservedAttrs?: Record<string, unknown>;
   /** Preserves complex array/object raw field JSON untouched during edit. */
   rawComplex?: Record<string, unknown>;
 }
@@ -61,7 +79,9 @@ function parseInitialFields(coll?: CollectionType | null): DraftField[] {
       };
     }
     const kind = (
-      ["string", "number", "bool", "timestamp", "money", "enum", "reference"].includes(k) ? k : "string"
+      ["string", "number", "integer", "bool", "timestamp", "money", "enum", "reference"].includes(k)
+        ? k
+        : "string"
     ) as SimpleKind;
     let extra = "";
     if (kind === "enum" && Array.isArray(f.values)) {
@@ -69,12 +89,18 @@ function parseInitialFields(coll?: CollectionType | null): DraftField[] {
     } else if (kind === "reference") {
       extra = String(f.collection || "users");
     }
+    const preservedAttrs: Record<string, unknown> = {};
+    for (const key of PRESERVED_FIELD_KEYS) {
+      if (f[key] !== undefined) preservedAttrs[key] = f[key];
+    }
     return {
       name: String(f.name || ""),
       kind,
       required: Boolean(f.required),
       extra,
       description: String(f.description || ""),
+      originalKind: kind,
+      preservedAttrs: Object.keys(preservedAttrs).length > 0 ? preservedAttrs : undefined,
     };
   });
 }
@@ -264,6 +290,7 @@ export function CollectionSchemaDialog({
       .map((f) => {
         if (f.rawComplex) return f.rawComplex;
         const out: Record<string, unknown> = {
+          ...(f.preservedAttrs && f.originalKind === f.kind ? f.preservedAttrs : {}),
           name: f.name.trim().toLowerCase(),
           kind: f.kind,
           required: f.required,
@@ -470,6 +497,7 @@ export function CollectionSchemaDialog({
                           <SelectGroup>
                             <SelectItem value="string">string</SelectItem>
                             <SelectItem value="number">number</SelectItem>
+                            <SelectItem value="integer">integer</SelectItem>
                             <SelectItem value="bool">bool</SelectItem>
                             <SelectItem value="timestamp">timestamp</SelectItem>
                             <SelectItem value="money">money</SelectItem>

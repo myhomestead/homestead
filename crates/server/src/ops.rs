@@ -556,8 +556,9 @@ pub async fn create_in_parent_or_propose(
         .map(|o| o.keys().cloned().collect())
         .unwrap_or_default();
     let mut hook_next = body;
-    if !parent.is_empty() {
-        if let Some(obj) = hook_next.as_object_mut() {
+    if let Some(obj) = hook_next.as_object_mut() {
+        coll.apply_defaults(obj);
+        if !parent.is_empty() {
             obj.insert("parent".into(), Value::String(parent.to_string()));
         }
     }

@@ -879,11 +879,8 @@ mod tests {
                         id_prefix: "pr".into(),
                         description: String::new(),
                         fields: vec![Field {
-                            name: "title".into(),
-                            kind: Kind::String,
                             required: true,
-                            description: String::new(),
-                            searchable: None,
+                            ..Field::new("title", Kind::string())
                         }],
                         policy: None,
                     },
@@ -894,11 +891,8 @@ mod tests {
                         id_prefix: "tk".into(),
                         description: String::new(),
                         fields: vec![Field {
-                            name: "title".into(),
-                            kind: Kind::String,
                             required: true,
-                            description: String::new(),
-                            searchable: None,
+                            ..Field::new("title", Kind::string())
                         }],
                         policy: None,
                     },
@@ -909,11 +903,8 @@ mod tests {
                         id_prefix: "nt".into(),
                         description: String::new(),
                         fields: vec![Field {
-                            name: "body".into(),
-                            kind: Kind::String,
                             required: true,
-                            description: String::new(),
-                            searchable: None,
+                            ..Field::new("body", Kind::string())
                         }],
                         policy: None,
                     },

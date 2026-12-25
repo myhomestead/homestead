@@ -795,6 +795,9 @@ impl Store {
 
         let mut next_obj = input.clone();
         if let Some(map) = next_obj.as_object_mut() {
+            if let Ok(coll) = self.collection(target_collection) {
+                coll.apply_defaults(map);
+            }
             map.entry("owner".to_string())
                 .or_insert_with(|| Value::String(owner.to_string()));
             if !parent.is_empty() {

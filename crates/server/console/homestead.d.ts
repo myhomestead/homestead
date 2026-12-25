@@ -40,6 +40,7 @@ export interface FieldSchema {
     | "string"
     | "enum"
     | "number"
+    | "integer"
     | "bool"
     | "timestamp"
     | "money"
@@ -48,10 +49,31 @@ export interface FieldSchema {
     | "object";
   required?: boolean;
   description?: string;
+  searchable?: boolean;
+  /** Static default value applied on record creation when omitted or null. */
+  default?: unknown;
+  /** When true on a string or timestamp field, stamps the current RFC 3339 UTC timestamp on create. */
+  default_now?: boolean;
+  /** When true, once set to a non-null value on a record, the field cannot be changed or cleared on PATCH. */
+  immutable?: boolean;
   values?: string[];
   collection?: string;
-  of?: Omit<FieldSchema, "name" | "required" | "description">;
+  of?: Omit<FieldSchema, "name" | "required" | "description" | "searchable" | "default" | "default_now" | "immutable">;
   fields?: FieldSchema[];
+  /** String constraints (character counts are Unicode scalar values). */
+  min_length?: number;
+  max_length?: number;
+  pattern?: string;
+  /** Numeric constraints (for `number` and `integer` kinds). */
+  minimum?: number;
+  maximum?: number;
+  exclusive_minimum?: number;
+  exclusive_maximum?: number;
+  multiple_of?: number;
+  /** Array constraints (for `array` kind). */
+  min_items?: number;
+  max_items?: number;
+  unique_items?: boolean;
 }
 
 export type DefaultPosture = "owner_and_grants" | "admin_only" | "authenticated_read" | "custom";

@@ -226,19 +226,10 @@ mod tests {
             description: String::new(),
             fields: vec![
                 Field {
-                    name: "title".into(),
-                    kind: Kind::String,
                     required: true,
-                    description: String::new(),
-                    searchable: None,
+                    ..Field::new("title", Kind::string())
                 },
-                Field {
-                    name: "list".into(),
-                    kind: Kind::String,
-                    required: false,
-                    description: String::new(),
-                    searchable: None,
-                },
+                Field::new("list", Kind::string()),
             ],
             policy: None,
         };

@@ -38,3 +38,4 @@ flate2 = "1"
 openssl = { version = "0.10", features = ["vendored"] }
 ring = "0.17"
 url = "2"
+regex = "1"

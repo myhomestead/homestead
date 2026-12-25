@@ -9,8 +9,8 @@ use std::collections::HashSet;
 use axum::extract::State;
 use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
 use axum::response::IntoResponse;
-use homestead_core::{Action, ActionScope, Collection, ExecutionMode, Hook, Kind, Principal};
-use serde_json::{json, Map, Value};
+use homestead_core::{Action, ActionScope, Collection, ExecutionMode, Field, Hook, Kind, Principal};
+use serde_json::{json, Map, Number, Value};
 
 use crate::auth::Auth;
 use crate::{oauth, ApiResult, AppState};
@@ -42,14 +42,112 @@ fn collection_path_regex(collection: &str) -> String {
     format!("^{}$", segs.join("/"))
 }
 
-fn schema_for_kind(kind: &Kind) -> Value {
+fn attach_numeric_constraints(
+    obj: &mut Map<String, Value>,
+    minimum: Option<&Number>,
+    maximum: Option<&Number>,
+    exclusive_minimum: Option<&Number>,
+    exclusive_maximum: Option<&Number>,
+    multiple_of: Option<&Number>,
+) {
+    if let Some(v) = minimum {
+        obj.insert("minimum".into(), Value::Number(v.clone()));
+    }
+    if let Some(v) = maximum {
+        obj.insert("maximum".into(), Value::Number(v.clone()));
+    }
+    if let Some(v) = exclusive_minimum {
+        obj.insert("exclusiveMinimum".into(), Value::Number(v.clone()));
+    }
+    if let Some(v) = exclusive_maximum {
+        obj.insert("exclusiveMaximum".into(), Value::Number(v.clone()));
+    }
+    if let Some(v) = multiple_of {
+        obj.insert("multipleOf".into(), Value::Number(v.clone()));
+    }
+}
+
+fn schema_for_field(f: &Field, for_input: bool) -> Value {
+    let mut prop = schema_for_kind(&f.kind, for_input);
+    if let Some(obj) = prop.as_object_mut() {
+        if !f.description.trim().is_empty() {
+            obj.insert("description".into(), json!(f.description.trim()));
+        }
+        if let Some(def) = &f.default {
+            obj.insert("default".into(), def.clone());
+        }
+        if f.default_now {
+            obj.insert("x-homestead-default-now".into(), Value::Bool(true));
+        }
+        if f.immutable {
+            obj.insert("x-homestead-immutable".into(), Value::Bool(true));
+        }
+    }
+    prop
+}
+
+fn schema_for_kind(kind: &Kind, for_input: bool) -> Value {
     match kind {
-        Kind::String => json!({ "type": "string" }),
+        Kind::String {
+            min_length,
+            max_length,
+            pattern,
+        } => {
+            let mut obj = Map::new();
+            obj.insert("type".into(), json!("string"));
+            if let Some(min) = min_length {
+                obj.insert("minLength".into(), json!(min));
+            }
+            if let Some(max) = max_length {
+                obj.insert("maxLength".into(), json!(max));
+            }
+            if let Some(pat) = pattern {
+                obj.insert("pattern".into(), json!(pat));
+            }
+            Value::Object(obj)
+        }
         Kind::Enum { values } => json!({
             "type": "string",
             "enum": values,
         }),
-        Kind::Number => json!({ "type": "number" }),
+        Kind::Number {
+            minimum,
+            maximum,
+            exclusive_minimum,
+            exclusive_maximum,
+            multiple_of,
+        } => {
+            let mut obj = Map::new();
+            obj.insert("type".into(), json!("number"));
+            attach_numeric_constraints(
+                &mut obj,
+                minimum.as_ref(),
+                maximum.as_ref(),
+                exclusive_minimum.as_ref(),
+                exclusive_maximum.as_ref(),
+                multiple_of.as_ref(),
+            );
+            Value::Object(obj)
+        }
+        Kind::Integer {
+            minimum,
+            maximum,
+            exclusive_minimum,
+            exclusive_maximum,
+            multiple_of,
+        } => {
+            let mut obj = Map::new();
+            obj.insert("type".into(), json!("integer"));
+            attach_numeric_constraints(
+                &mut obj,
+                minimum.as_ref(),
+                maximum.as_ref(),
+                exclusive_minimum.as_ref(),
+                exclusive_maximum.as_ref(),
+                multiple_of.as_ref(),
+            );
+            Value::Object(obj)
+        }
         Kind::Bool => json!({ "type": "boolean" }),
         Kind::Timestamp => json!({
             "type": "string",
@@ -63,22 +161,32 @@ fn schema_for_kind(kind: &Kind) -> Value {
                 "type": format!("homestead.local/{collection}"),
             }
         }),
-        Kind::Array { of } => json!({
-            "type": "array",
-            "items": schema_for_kind(of),
-        }),
+        Kind::Array {
+            of,
+            min_items,
+            max_items,
+            unique_items,
+        } => {
+            let mut obj = Map::new();
+            obj.insert("type".into(), json!("array"));
+            obj.insert("items".into(), schema_for_kind(of, for_input));
+            if let Some(min) = min_items {
+                obj.insert("minItems".into(), json!(min));
+            }
+            if let Some(max) = max_items {
+                obj.insert("maxItems".into(), json!(max));
+            }
+            if *unique_items {
+                obj.insert("uniqueItems".into(), Value::Bool(true));
+            }
+            Value::Object(obj)
+        }
         Kind::Object { fields } => {
             let mut props = Map::new();
             let mut required = Vec::new();
             for f in fields {
-                let mut prop = schema_for_kind(&f.kind);
-                if !f.description.trim().is_empty() {
-                    if let Some(obj) = prop.as_object_mut() {
-                        obj.insert("description".into(), json!(f.description.trim()));
-                    }
-                }
-                props.insert(f.name.clone(), prop);
-                if f.required {
+                props.insert(f.name.clone(), schema_for_field(f, for_input));
+                if f.required && (!for_input || (f.default.is_none() && !f.default_now)) {
                     required.push(Value::String(f.name.clone()));
                 }
             }
@@ -300,6 +408,43 @@ pub fn build_openapi_with_automation(
                     "description": "Field-level read/write/require_proposal policies keyed by field name."
                 }
             }
+        }),
+    );
+
+    schemas.insert(
+        "FieldSchema".into(),
+        json!({
+            "type": "object",
+            "description": "Typed field definition on a dynamic collection schema.",
+            "properties": {
+                "name": { "type": "string" },
+                "kind": {
+                    "type": "string",
+                    "enum": ["string", "enum", "number", "integer", "bool", "timestamp", "money", "reference", "array", "object"]
+                },
+                "required": { "type": "boolean" },
+                "description": { "type": "string" },
+                "searchable": { "type": "boolean" },
+                "default": { "description": "Static default value applied on create when omitted or null." },
+                "default_now": { "type": "boolean", "description": "Stamp current RFC 3339 UTC timestamp on create (string/timestamp fields only)." },
+                "immutable": { "type": "boolean", "description": "Reject changing or clearing the field on PATCH once set to a non-null value." },
+                "values": { "type": "array", "items": { "type": "string" } },
+                "collection": { "type": "string" },
+                "of": { "type": "object" },
+                "fields": { "type": "array", "items": { "$ref": "#/components/schemas/FieldSchema" } },
+                "min_length": { "type": "integer", "minimum": 0 },
+                "max_length": { "type": "integer", "minimum": 0 },
+                "pattern": { "type": "string" },
+                "minimum": { "type": "number" },
+                "maximum": { "type": "number" },
+                "exclusive_minimum": { "type": "number" },
+                "exclusive_maximum": { "type": "number" },
+                "multiple_of": { "type": "number", "exclusiveMinimum": 0 },
+                "min_items": { "type": "integer", "minimum": 0 },
+                "max_items": { "type": "integer", "minimum": 0 },
+                "unique_items": { "type": "boolean" }
+            },
+            "required": ["name", "kind"]
         }),
     );
 
@@ -618,17 +763,13 @@ pub fn build_openapi_with_automation(
         );
 
         for f in &coll.fields {
-            let mut prop = schema_for_kind(&f.kind);
-            if !f.description.trim().is_empty() {
-                if let Some(obj) = prop.as_object_mut() {
-                    obj.insert("description".into(), json!(f.description.trim()));
-                }
-            }
-            props.insert(f.name.clone(), prop.clone());
-            input_props.insert(f.name.clone(), prop);
+            props.insert(f.name.clone(), schema_for_field(f, false));
+            input_props.insert(f.name.clone(), schema_for_field(f, true));
             if f.required {
                 required.push(Value::String(f.name.clone()));
-                input_required.push(Value::String(f.name.clone()));
+                if f.default.is_none() && !f.default_now {
+                    input_required.push(Value::String(f.name.clone()));
+                }
             }
         }
 
@@ -1415,7 +1556,7 @@ pub fn build_openapi_with_automation(
                                     "type_name": { "type": "string" },
                                     "id_prefix": { "type": "string" },
                                     "description": { "type": "string" },
-                                    "fields": { "type": "array", "items": { "type": "object" } },
+                                    "fields": { "type": "array", "items": { "$ref": "#/components/schemas/FieldSchema" } },
                                     "policy": { "$ref": "#/components/schemas/CollectionPolicy" }
                                 },
                                 "required": ["name"]
@@ -1458,7 +1599,7 @@ pub fn build_openapi_with_automation(
                                 "type": "object",
                                 "properties": {
                                     "description": { "type": "string" },
-                                    "fields": { "type": "array", "items": { "type": "object" } },
+                                    "fields": { "type": "array", "items": { "$ref": "#/components/schemas/FieldSchema" } },
                                     "policy": {
                                         "oneOf": [
                                             { "$ref": "#/components/schemas/CollectionPolicy" },
