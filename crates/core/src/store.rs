@@ -2174,9 +2174,23 @@ impl FieldMap for RecordColumns {
     fn column(&self, path: &str) -> Result<String> {
         let segments = filter::check_path(path)?;
         Ok(match path {
-            "id" | "parent" | "path" | "owner" | "created_by" | "create_time" | "update_time"
+            "id" | "path" | "owner" | "created_by" | "create_time" | "update_time"
             | "delete_time" => path.to_string(),
+            "parent" => "NULLIF(parent, '')".to_string(),
             _ => format!("json_extract(data, '$.{}')", segments.join(".")),
+        })
+    }
+
+    fn field_sql(&self, path: &str) -> Result<filter::FieldSql> {
+        let segments = filter::check_path(path)?;
+        Ok(match path {
+            "id" | "path" | "owner" | "created_by" | "create_time" | "update_time"
+            | "delete_time" => filter::FieldSql::Column(path.to_string()),
+            "parent" => filter::FieldSql::Column("NULLIF(parent, '')".to_string()),
+            _ => filter::FieldSql::Json {
+                col: "data".to_string(),
+                json_path: format!("$.{}", segments.join(".")),
+            },
         })
     }
 }

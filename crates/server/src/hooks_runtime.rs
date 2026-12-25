@@ -789,7 +789,7 @@ async fn run_before_hooks_inner(
         }
 
         let hook_path = format!("hooks/{}", hook.id);
-        let payload = json!({
+        let mut payload = json!({
             "kind": event.as_str(),
             "hook": hook_path,
             "collection": collection,
@@ -802,6 +802,21 @@ async fn run_before_hooks_inner(
             "origin_hook": actor.origin_hook,
             "approval_recheck": recheck_only,
         });
+        if let Some(parent) = before_snapshot
+            .and_then(|v| v.get("parent"))
+            .or_else(|| current_next.get("parent"))
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+        {
+            payload["parent"] = Value::String(parent.to_string());
+        }
+        if let Some(path) = before_snapshot
+            .and_then(|v| v.get("path"))
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+        {
+            payload["path"] = Value::String(path.to_string());
+        }
 
         let dispatch_res = dispatch_sync_invocation(
             hub,

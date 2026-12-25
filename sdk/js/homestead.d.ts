@@ -283,6 +283,10 @@ export interface CelField<V = unknown> {
   lte(value: V | CelTimestamp): CelExpr;
   gt(value: V | CelTimestamp): CelExpr;
   gte(value: V | CelTimestamp): CelExpr;
+  contains(value: V extends (infer U)[] ? U : string | number | boolean): CelExpr;
+  startsWith(prefix: string): CelExpr;
+  endsWith(suffix: string): CelExpr;
+  in(values: readonly (V | CelTimestamp | null)[]): CelExpr;
   isNull(): CelExpr;
   isNotNull(): CelExpr;
   path(): string;
@@ -1073,6 +1077,8 @@ export const cel: {
   field<V = unknown>(path: string): CelField<V>;
   proxy<T = Record<string, unknown>>(): CelBuilder<T>;
   timestamp(value: Date | string): CelTimestamp;
+  has(field: string | CelField<unknown>): CelExpr;
+  in(value: string | number | boolean | CelTimestamp, field: string | CelField<unknown>): CelExpr;
   expr(raw: string): CelExpr;
   and(...exprs: (CelExpr | string)[]): CelExpr;
   or(...exprs: (CelExpr | string)[]): CelExpr;

@@ -227,9 +227,14 @@ offline evaluator (`evaluateCel`) aligned with the exact documented subset in
 
 - Comparisons: `eq` (`==`), `ne` (`!=`), `lt` (`<`), `lte` (`<=`), `gt` (`>`),
   `gte` (`>=`)
+- String & array methods: `contains` (`.contains(...)` — substring on strings,
+  exact element membership on arrays), `startsWith` (`.startsWith(...)`),
+  `endsWith` (`.endsWith(...)`)
+- Membership & presence: `in` (`field in [...]` and `cel.in(val, field)` for
+  array elements / object keys), `cel.has(field)` (`has(field.path)`)
 - Boolean combinators: `and` (`&&`), `or` (`||`), `not` (`!`)
-- Values: strings (escaped), numbers, booleans, `null`, and
-  `cel.timestamp(isoOrDate)` (`timestamp("...")`)
+- Values: strings (double- or single-quoted, escaped), numbers, booleans,
+  `null`, and `cel.timestamp(isoOrDate)` (`timestamp("...")`)
 - Nested dotted paths: `r.total.amount.gt(100)` → `total.amount > 100`
 
 Because `evaluateCel(filter, record)` implements the exact same AST semantics

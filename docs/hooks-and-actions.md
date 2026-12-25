@@ -113,7 +113,7 @@ CREATE TABLE IF NOT EXISTS hooks (
     id                   TEXT PRIMARY KEY,        -- e.g. "invoice-totals"
     display_name         TEXT NOT NULL DEFAULT '',
     description          TEXT NOT NULL DEFAULT '',
-    collection           TEXT NOT NULL,           -- target collection name (or "*" for audit hooks on after_*)
+    collection           TEXT NOT NULL,           -- target collection key, e.g. "invoices", "users/notes", "gift-cards/transactions" (or "*" for audit hooks on after_*)
     event                TEXT NOT NULL,           -- "before_create" | "before_update" | "before_delete"
                                                   -- | "after_create" | "after_update" | "after_delete"
     priority             INTEGER NOT NULL DEFAULT 100, -- ascending execution order for before_*
@@ -152,6 +152,7 @@ CREATE INDEX IF NOT EXISTS hooks_by_worker
 ```
 
 **Notes:**
+- `collection` accepts top-level collections (`invoices`, `users`), parent-qualified nested collection keys (`users/notes`, `gift-cards/transactions`, `projects/milestones/tasks`), or `"*"` for `after_*` hooks.
 - `collection = "*"` is allowed for `after_*` hooks (e.g., global audit/analytics pipelines), but disallowed for `before_*` hooks (preventing accidental global write latency or lockouts on system collections like `users`).
 - Private `http_signing_secrets` (stored in a dedicated private table `hook_secrets`, never returned in `GET /v1/hooks` responses or `changes`) hold raw HMAC keys for `http` transport signing.
 
@@ -288,6 +289,7 @@ Both **Pull Workers** and **Direct HTTP** endpoints receive the exact same JSON 
 }
 ```
 
+- For nested collection records (e.g. `gift-cards/transactions`), `collection` is the parent-qualified key (`"gift-cards/transactions"`), `parent` contains the parent resource path (`"gift-cards/gc1"`), and `path` contains the full canonical resource path (`"gift-cards/gc1/transactions/tx1"`, present on `before_update`, `before_delete`, and all `after_*` events).
 - On `after_create` / `after_update` / `after_delete`, `record` contains the committed snapshot (with `id`, `path`, `etag`, `create_time`, `update_time`), `before` contains the pre-change snapshot (for `update`/`delete`), and `changed_fields` lists top-level changed keys.
 - `token` is omitted (`null`) when `token_mode == "none"`.
 

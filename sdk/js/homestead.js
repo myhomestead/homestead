@@ -329,6 +329,13 @@ function createFieldProxy(prefix) {
     lte: (v) => cmp("<=", v),
     gt: (v) => cmp(">", v),
     gte: (v) => cmp(">=", v),
+    contains: (v) => makeCelExpr(`${prefix}.contains(${formatCelValue(v)})`),
+    startsWith: (v) => makeCelExpr(`${prefix}.startsWith(${formatCelValue(v)})`),
+    endsWith: (v) => makeCelExpr(`${prefix}.endsWith(${formatCelValue(v)})`),
+    in: (values) => {
+      if (!Array.isArray(values)) throw new TypeError("cel .in() expects an array");
+      return makeCelExpr(`${prefix} in [${values.map(formatCelValue).join(", ")}]`);
+    },
     isNull: () => makeCelExpr(`${prefix} == null`),
     isNotNull: () => makeCelExpr(`${prefix} != null`),
     path: () => prefix,
@@ -343,6 +350,14 @@ function createFieldProxy(prefix) {
       return createFieldProxy(nextPath);
     },
   });
+}
+
+function resolveFieldPath(field) {
+  const p = typeof field === "string" ? field : typeof field?.path === "function" ? field.path() : "";
+  if (!p || !/^[a-z][a-z0-9_]*(\.[a-z][a-z0-9_]*)*$/.test(p)) {
+    throw new TypeError(`Invalid CEL field path: ${field}`);
+  }
+  return p;
 }
 
 /**
@@ -361,6 +376,12 @@ export const cel = {
   timestamp(value) {
     const iso = value instanceof Date ? value.toISOString() : String(value);
     return { __celTimestamp: iso };
+  },
+  has(field) {
+    return makeCelExpr(`has(${resolveFieldPath(field)})`);
+  },
+  in(value, field) {
+    return makeCelExpr(`${formatCelValue(value)} in ${resolveFieldPath(field)}`);
   },
   expr(raw) {
     return makeCelExpr(String(raw));
@@ -414,20 +435,30 @@ function tokenizeCel(input) {
     } else if (c === ")") {
       tokens.push({ kind: "rparen" });
       i++;
-    } else if (c === '"') {
+    } else if (c === "[") {
+      tokens.push({ kind: "lbracket" });
+      i++;
+    } else if (c === "]") {
+      tokens.push({ kind: "rbracket" });
+      i++;
+    } else if (c === ",") {
+      tokens.push({ kind: "comma" });
+      i++;
+    } else if (c === '"' || c === "'") {
+      const quote = c;
       let s = "";
       i++;
       let closed = false;
       while (i < input.length) {
         const ch = input[i];
-        if (ch === '"') {
+        if (ch === quote) {
           closed = true;
           i++;
           break;
         }
         if (ch === "\\") {
           const next = input[i + 1];
-          if (next === '"' || next === "\\") {
+          if (next === '"' || next === "'" || next === "\\") {
             s += next;
             i += 2;
             continue;
@@ -469,7 +500,7 @@ function tokenizeCel(input) {
 function parseCelAst(input) {
   const tokens = tokenizeCel(input);
   let pos = 0;
-  const peek = () => tokens[pos] || null;
+  const peek = (offset = 0) => tokens[pos + offset] || null;
   const next = () => tokens[pos++] || null;
 
   function parseOr() {
@@ -501,7 +532,7 @@ function parseCelAst(input) {
       if (next()?.kind !== "rparen") throw new SyntaxError("CEL filter missing ')'");
       return inner;
     }
-    return parseCmp();
+    return parsePrimary();
   }
 
   function parseTerm() {
@@ -513,6 +544,7 @@ function parseCelAst(input) {
       if (t.value === "true") return { kind: "lit", value: true };
       if (t.value === "false") return { kind: "lit", value: false };
       if (t.value === "null") return { kind: "lit", value: null };
+      if (t.value === "in") throw new SyntaxError("Unexpected keyword 'in' in CEL filter");
       if (t.value === "timestamp" && peek()?.kind === "lparen") {
         next();
         const arg = next();
@@ -527,11 +559,74 @@ function parseCelAst(input) {
     throw new SyntaxError("CEL filter expected a field or literal");
   }
 
-  function parseCmp() {
+  function parseList() {
+    if (next()?.kind !== "lbracket") throw new SyntaxError("CEL filter expected '['");
+    const items = [];
+    if (peek()?.kind !== "rbracket") {
+      while (true) {
+        items.push(parseTerm());
+        if (peek()?.kind === "comma") {
+          next();
+          if (peek()?.kind === "rbracket") break;
+        } else if (peek()?.kind === "rbracket") {
+          break;
+        } else {
+          throw new SyntaxError("CEL filter expected ',' or ']' in list literal");
+        }
+      }
+    }
+    if (next()?.kind !== "rbracket") throw new SyntaxError("CEL filter missing ']'");
+    return items;
+  }
+
+  function parsePrimary() {
+    const cur = peek();
+    if (cur?.kind === "ident" && peek(1)?.kind === "lparen" && cur.value !== "timestamp") {
+      if (cur.value === "has") {
+        next();
+        next();
+        const arg = next();
+        if (
+          arg?.kind !== "ident" ||
+          ["true", "false", "null", "in", "timestamp"].includes(arg.value)
+        ) {
+          throw new SyntaxError("has() requires a field path argument");
+        }
+        if (next()?.kind !== "rparen") throw new SyntaxError("has() missing ')'");
+        return { kind: "has", path: arg.value };
+      }
+      const dot = cur.value.lastIndexOf(".");
+      if (dot <= 0) {
+        throw new SyntaxError(`Unsupported CEL filter function "${cur.value}"`);
+      }
+      const field = cur.value.slice(0, dot);
+      const method = cur.value.slice(dot + 1);
+      if (!["contains", "startsWith", "endsWith"].includes(method)) {
+        throw new SyntaxError(`Unsupported CEL filter method "${method}"`);
+      }
+      next();
+      next();
+      const arg = parseTerm();
+      if (next()?.kind !== "rparen") throw new SyntaxError(`${method}() missing ')'`);
+      return { kind: "method", field, method, arg };
+    }
+
     const left = parseTerm();
+    if (peek()?.kind === "ident" && peek().value === "in") {
+      next();
+      if (peek()?.kind === "lbracket") {
+        return { kind: "in_list", needle: left, list: parseList() };
+      }
+      const right = parseTerm();
+      if (right.kind !== "field") {
+        throw new SyntaxError("Right-hand side of 'in' must be a list literal or field path");
+      }
+      return { kind: "in_field", needle: left, field: right.path };
+    }
+
     const op = next();
     if (op?.kind !== "op" || !["==", "!=", "<", "<=", ">", ">="].includes(op.value)) {
-      throw new SyntaxError("CEL filter expected a comparison operator");
+      throw new SyntaxError("CEL filter expected a comparison operator or 'in'");
     }
     const right = parseTerm();
     return { kind: "cmp", op: op.value, left, right };
@@ -544,19 +639,129 @@ function parseCelAst(input) {
 
 function evalCelTerm(term, record) {
   if (term.kind === "field") return { value: getFieldValue(record, term.path), isTs: false };
-  if (term.kind === "timestamp") return { value: term.ms, isTs: true };
+  if (term.kind === "timestamp") return { value: term.ms, isTs: true, iso: term.iso };
   return { value: term.value, isTs: false };
 }
 
-function evalCelNode(node, record) {
-  if (node.kind === "or") return evalCelNode(node.left, record) || evalCelNode(node.right, record);
-  if (node.kind === "and") return evalCelNode(node.left, record) && evalCelNode(node.right, record);
-  if (node.kind === "not") return !evalCelNode(node.expr, record);
+function strictJsonMatch(a, b) {
+  if (typeof a === "string" && typeof b === "string") return a === b;
+  if (typeof a === "number" && typeof b === "number") return a === b;
+  if (typeof a === "boolean" && typeof b === "boolean") return a === b;
+  return false;
+}
+
+function evalCelTri(node, record) {
+  if (node.kind === "or") {
+    const l = evalCelTri(node.left, record);
+    const r = evalCelTri(node.right, record);
+    if (l === true || r === true) return true;
+    if (l === false && r === false) return false;
+    return null;
+  }
+  if (node.kind === "and") {
+    const l = evalCelTri(node.left, record);
+    const r = evalCelTri(node.right, record);
+    if (l === false || r === false) return false;
+    if (l === true && r === true) return true;
+    return null;
+  }
+  if (node.kind === "not") {
+    const v = evalCelTri(node.expr, record);
+    return v === null ? null : !v;
+  }
+  if (node.kind === "has") {
+    const v = getFieldValue(record, node.path);
+    return v !== undefined && v !== null;
+  }
+  if (node.kind === "method") {
+    const lv = getFieldValue(record, node.field);
+    const r = evalCelTerm(node.arg, record);
+    const rv = r.isTs ? r.iso : r.value;
+    if (lv === undefined || lv === null || rv === undefined || rv === null) return null;
+    if (node.method === "startsWith") {
+      return typeof lv === "string" && typeof rv === "string" ? lv.startsWith(rv) : false;
+    }
+    if (node.method === "endsWith") {
+      return typeof lv === "string" && typeof rv === "string" ? lv.endsWith(rv) : false;
+    }
+    if (node.method === "contains") {
+      if (typeof lv === "string" && typeof rv === "string") return lv.includes(rv);
+      if (Array.isArray(lv)) return lv.some((el) => strictJsonMatch(el, rv));
+      return false;
+    }
+    return false;
+  }
+  if (node.kind === "in_list") {
+    if (node.list.length === 0) return false;
+    const isNeedleNullLit = node.needle.kind === "lit" && node.needle.value === null;
+    if (isNeedleNullLit) {
+      return node.list.some((item) => {
+        if (item.kind === "lit" && item.value === null) return true;
+        if (item.kind === "field") {
+          const v = getFieldValue(record, item.path);
+          return v === undefined || v === null;
+        }
+        return false;
+      });
+    }
+    const l = evalCelTerm(node.needle, record);
+    if (l.value === undefined || l.value === null) {
+      const listHasNull = node.list.some((item) => item.kind === "lit" && item.value === null);
+      return listHasNull ? true : null;
+    }
+    let hadUnknown = false;
+    for (const item of node.list) {
+      if (item.kind === "lit" && item.value === null) continue;
+      const r = evalCelTerm(item, record);
+      let lv = l.value;
+      let rv = r.value;
+      if (rv === undefined || rv === null) {
+        hadUnknown = true;
+        continue;
+      }
+      if (l.isTs && typeof rv === "string") {
+        const ms = Date.parse(rv);
+        rv = Number.isNaN(ms) ? undefined : ms;
+      } else if (r.isTs && typeof lv === "string") {
+        const ms = Date.parse(lv);
+        lv = Number.isNaN(ms) ? undefined : ms;
+      }
+      if (lv === rv) return true;
+      if (typeof lv === "boolean" && typeof rv === "number" && Number(lv) === rv) return true;
+      if (typeof lv === "number" && typeof rv === "boolean" && lv === Number(rv)) return true;
+    }
+    return hadUnknown ? null : false;
+  }
+  if (node.kind === "in_field") {
+    const haystack = getFieldValue(record, node.field);
+    const l = evalCelTerm(node.needle, record);
+    const needleVal = l.isTs ? l.iso : l.value;
+    if (haystack === undefined || haystack === null || needleVal === undefined || needleVal === null) {
+      return null;
+    }
+    if (Array.isArray(haystack)) {
+      return haystack.some((el) => strictJsonMatch(el, needleVal));
+    }
+    if (typeof haystack === "object") {
+      return typeof needleVal === "string" && Object.prototype.hasOwnProperty.call(haystack, needleVal);
+    }
+    return false;
+  }
   if (node.kind === "cmp") {
+    const leftIsNullLit = node.left.kind === "lit" && node.left.value === null;
+    const rightIsNullLit = node.right.kind === "lit" && node.right.value === null;
+    if (leftIsNullLit || rightIsNullLit) {
+      const other = leftIsNullLit ? evalCelTerm(node.right, record).value : evalCelTerm(node.left, record).value;
+      const isNull = other === null || other === undefined;
+      if (node.op === "==") return isNull;
+      if (node.op === "!=") return !isNull;
+      return false;
+    }
     const l = evalCelTerm(node.left, record);
     const r = evalCelTerm(node.right, record);
     let lv = l.value;
     let rv = r.value;
+    if (lv === null || lv === undefined || rv === null || rv === undefined) return null;
     if (l.isTs && typeof rv === "string") {
       const ms = Date.parse(rv);
       rv = Number.isNaN(ms) ? undefined : ms;
@@ -564,16 +769,11 @@ function evalCelNode(node, record) {
       const ms = Date.parse(lv);
       lv = Number.isNaN(ms) ? undefined : ms;
     }
-    if (node.op === "==" || node.op === "!=") {
-      const eq =
-        lv === null || lv === undefined
-          ? rv === null || rv === undefined
-          : rv === null || rv === undefined
-            ? false
-            : lv === rv;
-      return node.op === "==" ? eq : !eq;
-    }
-    if (lv === null || lv === undefined || rv === null || rv === undefined) return false;
+    if (lv === undefined || rv === undefined) return null;
+    if (typeof lv === "boolean" && typeof rv === "number") lv = Number(lv);
+    if (typeof lv === "number" && typeof rv === "boolean") rv = Number(rv);
+    if (node.op === "==") return lv === rv;
+    if (node.op === "!=") return lv !== rv;
     if (typeof lv !== typeof rv) return false;
     if (node.op === "<") return lv < rv;
     if (node.op === "<=") return lv <= rv;
@@ -581,6 +781,10 @@ function evalCelNode(node, record) {
     if (node.op === ">=") return lv >= rv;
   }
   return false;
+}
+
+function evalCelNode(node, record) {
+  return evalCelTri(node, record) === true;
 }
 
 /**
