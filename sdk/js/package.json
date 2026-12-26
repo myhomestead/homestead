@@ -1,6 +1,6 @@
 {
   "name": "@myhomestead/sdk",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "AEP-native offline-first JavaScript/TypeScript Client SDK for Homestead",
   "license": "MIT",
   "homepage": "https://myhomestead.dev/docs/aep-client-sdk/",

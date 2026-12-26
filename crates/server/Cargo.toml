@@ -11,7 +11,7 @@ keywords = ["baas", "mcp", "aep", "openapi", "sqlite"]
 categories = ["web-programming::http-server", "database"]
 
 [dependencies]
-homestead-core = { version = "0.1.0", path = "../core" }
+homestead-core = { version = "0.2.0", path = "../core" }
 serde.workspace = true
 serde_json.workspace = true
 chrono.workspace = true

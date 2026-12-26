@@ -6,6 +6,17 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-26
+
+### Added
+
+- Nested collection hook paths (`users/notes`, etc.) and richer SQL filter operators (`.contains()`, `.startsWith()`, `.endsWith()`, `in`, `has()`) (#140).
+- Native schema field defaults (`default`, `default_now`), `kind: "integer"`, JSON Schema constraints (`minimum`, `maximum`, `exclusive_minimum`, `exclusive_maximum`, `multiple_of`, `min_length`, `max_length`, `pattern`, `min_items`, `max_items`, `unique_items`), and `immutable: true` fields across REST, CEL, OpenAPI 3.1, MCP, TypeScript codegen, and Console UI (#141).
+- Non-agent proposal capability scopes (`proposals:read`, `proposals:decide`), first-class `proposals` SSE stream, `homestead proposal` CLI subcommands, macOS menu-bar notification app, and Slack Socket Mode approval bot (#142).
+- Declarative `homestead.yaml` Blueprints (`homestead up`, `dev`, `apply`, `export`, `blueprint`, `/v1/blueprints*`) and hardened static frontend hosting (`--public-dir`, Console at `/_/`, and origin-isolated Blueprint UIs) (#143).
+- Admin Console (`hs_admin`) vs. hosted app (`hs_session`) cookie isolation, opt-in anonymous CEL policies (`actor.is_authenticated`), and zero-config browser `createClient()` in `@myhomestead/sdk` (#144).
+- Redesigned Console UI using shadcn/ui with split-tree data explorer and type-aware `SchemaForm` (#138, #139).
+
 ## [0.1.0] - 2026-12-23
 
 Initial public release of Homestead.
@@ -26,5 +37,6 @@ Initial public release of Homestead.
 - Embedded React + Tailwind v4 Console UI, runnable flagship example (`examples/expense-approval-agent`), and public documentation site (`myhomestead.dev`) with `llms.txt` / `llms-full.txt`.
 - Multi-platform CLI & package distribution: GitHub Releases (macOS, Linux, Windows), Homebrew tap, Scoop bucket, crates.io + `cargo-binstall`, npm (`@myhomestead/sdk`), multi-arch Docker/GHCR images (`linux/amd64`, `linux/arm64`), Nix flake, and shell/PowerShell installers.
 
-[Unreleased]: https://github.com/myhomestead/homestead/compare/v0.1.0...HEAD
+[Unreleased]: https://github.com/myhomestead/homestead/compare/v0.2.0...HEAD
+[0.2.0]: https://github.com/myhomestead/homestead/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/myhomestead/homestead/releases/tag/v0.1.0
