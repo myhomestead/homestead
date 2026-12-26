@@ -1,0 +1,263 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Starter Tasks — Powered by Homestead</title>
+  <style>
+    :root {
+      color-scheme: light dark;
+      --bg: #f6f8f5;
+      --card: #ffffff;
+      --text: #16221b;
+      --muted: #5a6b60;
+      --border: #dce3dc;
+      --accent: #2f6f4e;
+    }
+    @media (prefers-color-scheme: dark) {
+      :root {
+        --bg: #111613;
+        --card: #18201b;
+        --text: #edf2ee;
+        --muted: #93a398;
+        --border: #2a352e;
+        --accent: #4ca375;
+      }
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      background: var(--bg);
+      color: var(--text);
+      line-height: 1.5;
+    }
+    main {
+      max-width: 720px;
+      margin: 0 auto;
+      padding: 40px 20px 64px;
+    }
+    header {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 16px;
+      margin-bottom: 24px;
+      flex-wrap: wrap;
+    }
+    h1 { margin: 0; font-size: 1.5rem; }
+    .sub { color: var(--muted); font-size: 0.92rem; margin: 4px 0 0; }
+    .pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      padding: 6px 12px;
+      border-radius: 999px;
+      border: 1px solid var(--border);
+      background: var(--card);
+      color: var(--text);
+      text-decoration: none;
+      font-size: 0.85rem;
+      font-weight: 500;
+    }
+    .card {
+      background: var(--card);
+      border: 1px solid var(--border);
+      border-radius: 14px;
+      padding: 18px;
+      margin-bottom: 16px;
+    }
+    .row {
+      display: flex;
+      gap: 8px;
+      align-items: center;
+      flex-wrap: wrap;
+    }
+    input, select, button {
+      font: inherit;
+      padding: 8px 12px;
+      border-radius: 8px;
+      border: 1px solid var(--border);
+      background: var(--bg);
+      color: var(--text);
+    }
+    input { flex: 1; min-width: 180px; }
+    button {
+      background: var(--accent);
+      color: #fff;
+      border-color: transparent;
+      cursor: pointer;
+      font-weight: 600;
+    }
+    button.ghost {
+      background: transparent;
+      color: var(--text);
+      border-color: var(--border);
+    }
+    ul { list-style: none; padding: 0; margin: 0; }
+    li {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 12px;
+      padding: 12px 0;
+      border-bottom: 1px solid var(--border);
+    }
+    li:last-child { border-bottom: none; }
+    .badge {
+      font-size: 0.75rem;
+      padding: 2px 8px;
+      border-radius: 999px;
+      border: 1px solid var(--border);
+      color: var(--muted);
+    }
+    .meta { font-size: 0.82rem; color: var(--muted); }
+    code { font-size: 0.84rem; }
+  </style>
+</head>
+<body>
+  <main>
+    <header>
+      <div>
+        <h1>Starter Tasks Blueprint</h1>
+        <p class="sub">Served directly from Homestead alongside your SQLite API, Auth, and MCP server.</p>
+      </div>
+      <div class="row">
+        <a id="console-link" class="pill" href="/_/">Open Console (/_/)</a>
+      </div>
+    </header>
+
+    <section class="card" id="auth-card">
+      <div class="row">
+        <input id="token-input" type="password" placeholder="Paste a Homestead Bearer token (or sign in at /_/ first)" />
+        <button id="connect-btn" type="button">Load Tasks</button>
+      </div>
+      <p class="meta" id="status-line">Discovering Homestead runtime via <code>/__homestead.json</code>…</p>
+    </section>
+
+    <section class="card">
+      <form id="create-form" class="row" style="margin-bottom: 12px;">
+        <input id="title-input" type="text" placeholder="Add a new task…" required />
+        <select id="priority-input">
+          <option value="medium">medium</option>
+          <option value="high">high</option>
+          <option value="low">low</option>
+        </select>
+        <button type="submit">Add</button>
+      </form>
+      <ul id="task-list"></ul>
+    </section>
+  </main>
+
+  <script>
+    let apiBase = "/v1";
+    let bearer = localStorage.getItem("hs_starter_token") || "";
+    const tokenInput = document.getElementById("token-input");
+    const statusLine = document.getElementById("status-line");
+    const taskList = document.getElementById("task-list");
+    tokenInput.value = bearer;
+
+    function headers() {
+      const h = { "content-type": "application/json", "x-homestead-request": "1" };
+      if (bearer) h["authorization"] = `Bearer ${bearer}`;
+      return h;
+    }
+
+    async function init() {
+      try {
+        const res = await fetch("/__homestead.json");
+        if (res.ok) {
+          const cfg = await res.json();
+          apiBase = cfg.api_url || "/v1";
+          if (cfg.console_url) document.getElementById("console-link").href = cfg.console_url;
+          statusLine.textContent = `Connected to ${cfg.url} (blueprint: ${cfg.blueprint || "local"})`;
+        }
+      } catch (err) {
+        statusLine.textContent = "Using same-origin /v1 API";
+      }
+      await loadTasks();
+    }
+
+    async function loadTasks() {
+      const res = await fetch(`${apiBase}/tasks?max_page_size=50`, {
+        headers: headers(),
+        credentials: "include",
+      });
+      if (!res.ok) {
+        taskList.innerHTML = `<li class="meta">Sign in at <a href="/_/">/_/</a> or paste a token above to view tasks (HTTP ${res.status}).</li>`;
+        return;
+      }
+      const data = await res.json();
+      const rows = data.results || [];
+      if (!rows.length) {
+        taskList.innerHTML = `<li class="meta">No tasks yet. Add one above!</li>`;
+        return;
+      }
+      taskList.innerHTML = "";
+      for (const t of rows) {
+        const li = document.createElement("li");
+        const left = document.createElement("div");
+        const title = document.createElement("div");
+        title.textContent = t.title;
+        title.style.fontWeight = "600";
+        const meta = document.createElement("div");
+        meta.className = "meta";
+        meta.textContent = t.private_note ? `Note: ${t.private_note}` : "Agent view: private_note redacted";
+        left.append(title, meta);
+
+        const right = document.createElement("div");
+        right.className = "row";
+        const badge = document.createElement("span");
+        badge.className = "badge";
+        badge.textContent = `${t.status || "todo"} · ${t.priority || "medium"}`;
+        const toggle = document.createElement("button");
+        toggle.type = "button";
+        toggle.className = "ghost";
+        toggle.textContent = t.status === "done" ? "Reopen" : "Done";
+        toggle.onclick = async () => {
+          await fetch(`${apiBase}/${t.path}`, {
+            method: "PATCH",
+            headers: headers(),
+            credentials: "include",
+            body: JSON.stringify({ status: t.status === "done" ? "todo" : "done" }),
+          });
+          await loadTasks();
+        };
+        right.append(badge, toggle);
+        li.append(left, right);
+        taskList.append(li);
+      }
+    }
+
+    document.getElementById("connect-btn").onclick = async () => {
+      bearer = tokenInput.value.trim();
+      localStorage.setItem("hs_starter_token", bearer);
+      await loadTasks();
+    };
+
+    document.getElementById("create-form").onsubmit = async (e) => {
+      e.preventDefault();
+      const titleInput = document.getElementById("title-input");
+      const priorityInput = document.getElementById("priority-input");
+      const res = await fetch(`${apiBase}/tasks`, {
+        method: "POST",
+        headers: headers(),
+        credentials: "include",
+        body: JSON.stringify({
+          title: titleInput.value.trim(),
+          status: "todo",
+          priority: priorityInput.value,
+        }),
+      });
+      if (res.ok) {
+        titleInput.value = "";
+        await loadTasks();
+      } else {
+        statusLine.textContent = `Create failed (HTTP ${res.status}) — sign in at /_/ or provide a token.`;
+      }
+    };
+
+    init();
+  </script>
+</body>
+</html>

@@ -361,15 +361,91 @@ fn icon_svg_response(label: &str, accent_color: &str) -> Response {
     res
 }
 
-/// Serves Console static assets or returns 404.
+/// Serves host-isolated Blueprint sites, `/_/` Console, `/apps/{blueprint}` sandboxed Blueprint sites,
+/// `--public-dir` static files, or `/` Console fallback.
 pub async fn fallback(State(hub): State<AppState>, req: Request) -> Response {
-    serve_console(&hub, req.uri().path()).unwrap_or_else(|| {
-        ApiError(Error::NotFound(format!("nothing at {}", req.uri().path()))).into_response()
+    let path = req.uri().path();
+    let headers = req.headers();
+
+    // 1. Subdomain-isolated Blueprint app (e.g. `receipt-vault.apps.localhost:8787` or
+    //    `receipt-vault--example.com`). Runs on a distinct browser origin so Hub
+    //    session cookies are never sent to it.
+    if let Some(raw_host) = headers.get(header::HOST).and_then(|v| v.to_str().ok()) {
+        let host_no_port = crate::hosts::strip_port(raw_host).unwrap_or_default();
+        if let crate::hosts::Host::App(app_slug) = crate::hosts::classify(&host_no_port) {
+            if let Some(site) = hub.blueprint_site(app_slug) {
+                if let Some(res) =
+                    crate::static_site::serve_static_dir(&hub, &site, path, headers, false)
+                {
+                    return res;
+                }
+                return ApiError(Error::NotFound(format!("nothing at {path}"))).into_response();
+            }
+        }
+    }
+
+    // 2. Embedded Console UI is always reachable at `/_/` (and redirects `/_` -> `/_/`).
+    if path == "/_" {
+        let mut res = StatusCode::TEMPORARY_REDIRECT.into_response();
+        res.headers_mut()
+            .insert(header::LOCATION, HeaderValue::from_static("/_/"));
+        return res;
+    }
+    if let Some(sub) = path.strip_prefix("/_/") {
+        let sub_path = format!("/{sub}");
+        if let Some(res) = serve_console_under(&hub, &sub_path, "/_") {
+            return res;
+        }
+        return ApiError(Error::NotFound(format!("nothing at {path}"))).into_response();
+    }
+
+    // 3. Path-mounted Blueprint fallback (`/apps/{slug}/...`) served under an opaque-origin
+    //    CSP sandbox so untrusted Blueprint UIs cannot access Hub session cookies.
+    if let Some(rest) = path.strip_prefix("/apps/") {
+        let (slug, sub) = match rest.split_once('/') {
+            Some((s, tail)) => (s, format!("/{tail}")),
+            None => (rest, String::new()),
+        };
+        if !slug.is_empty() {
+            if let Some(site) = hub.blueprint_site(slug) {
+                if sub.is_empty() {
+                    let loc = format!("/apps/{slug}/");
+                    if let Ok(val) = HeaderValue::from_str(&loc) {
+                        let mut res = StatusCode::TEMPORARY_REDIRECT.into_response();
+                        res.headers_mut().insert(header::LOCATION, val);
+                        return res;
+                    }
+                }
+                if let Some(res) =
+                    crate::static_site::serve_static_dir(&hub, &site, &sub, headers, true)
+                {
+                    return res;
+                }
+                return ApiError(Error::NotFound(format!("nothing at {path}"))).into_response();
+            }
+        }
+    }
+
+    // 4. Operator's root `--public-dir` / `site.mount: root` static site (if mounted).
+    if let Some(site) = hub.public_site() {
+        if let Some(res) = crate::static_site::serve_static_dir(&hub, &site, path, headers, false) {
+            return res;
+        }
+        return ApiError(Error::NotFound(format!("nothing at {path}"))).into_response();
+    }
+
+    // 5. Default when no root static site is mounted: serve Console at `/`.
+    serve_console(&hub, path).unwrap_or_else(|| {
+        ApiError(Error::NotFound(format!("nothing at {path}"))).into_response()
     })
 }
 
 /// Serves the embedded Admin Console UI at `/`.
 pub fn serve_console(hub: &crate::Hub, path: &str) -> Option<Response> {
+    serve_console_under(hub, path, "")
+}
+
+fn serve_console_under(hub: &crate::Hub, path: &str, _mount: &str) -> Option<Response> {
     if path == "/manifest.webmanifest" {
         let name = hub
             .store
@@ -412,9 +488,13 @@ pub fn serve_console(hub: &crate::Hub, path: &str) -> Option<Response> {
         return Some(res);
     }
     if let Some(art_bytes) = match path {
-        "/console/art/home-hearth.jpg" => Some(CONSOLE_ART_HOME_HEARTH),
-        "/console/art/studio-atelier.jpg" => Some(CONSOLE_ART_STUDIO_ATELIER),
-        "/console/art/welcome-doorway.jpg" => Some(CONSOLE_ART_WELCOME_DOORWAY),
+        "/console/art/home-hearth.jpg" | "/art/home-hearth.jpg" => Some(CONSOLE_ART_HOME_HEARTH),
+        "/console/art/studio-atelier.jpg" | "/art/studio-atelier.jpg" => {
+            Some(CONSOLE_ART_STUDIO_ATELIER)
+        }
+        "/console/art/welcome-doorway.jpg" | "/art/welcome-doorway.jpg" => {
+            Some(CONSOLE_ART_WELCOME_DOORWAY)
+        }
         _ => None,
     } {
         let mut res = (StatusCode::OK, art_bytes).into_response();
@@ -432,8 +512,8 @@ pub fn serve_console(hub: &crate::Hub, path: &str) -> Option<Response> {
     }
     let (body, kind) = match path {
         "/" | "/index.html" => (CONSOLE_HTML, "text/html; charset=utf-8"),
-        "/console/app.js" => (CONSOLE_JS, "text/javascript; charset=utf-8"),
-        "/console/style.css" => (CONSOLE_CSS, "text/css; charset=utf-8"),
+        "/console/app.js" | "/app.js" => (CONSOLE_JS, "text/javascript; charset=utf-8"),
+        "/console/style.css" | "/style.css" => (CONSOLE_CSS, "text/css; charset=utf-8"),
         "/sw.js" => (CONSOLE_SW, "text/javascript; charset=utf-8"),
         _ => return None,
     };

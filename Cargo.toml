@@ -39,3 +39,5 @@ openssl = { version = "0.10", features = ["vendored"] }
 ring = "0.17"
 url = "2"
 regex = "1"
+serde_yaml_ng = "0.10"
+tar = "0.4"

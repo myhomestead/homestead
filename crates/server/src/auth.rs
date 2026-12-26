@@ -138,6 +138,8 @@ pub struct Hub {
     pub hooks: std::sync::Arc<crate::hooks_runtime::HookRuntime>,
     pub search_indexer: std::sync::Arc<crate::search::SearchIndexer>,
     pub extensions: std::sync::Arc<crate::library::ExtensionRegistry>,
+    public_site: std::sync::RwLock<Option<crate::static_site::StaticSiteConfig>>,
+    blueprint_sites: std::sync::RwLock<HashMap<String, crate::static_site::StaticSiteConfig>>,
 }
 
 impl Hub {
@@ -202,8 +204,56 @@ impl Hub {
             hooks,
             search_indexer: std::sync::Arc::new(crate::search::SearchIndexer::new()),
             extensions: std::sync::Arc::new(crate::library::ExtensionRegistry::default()),
+            public_site: std::sync::RwLock::new(None),
+            blueprint_sites: std::sync::RwLock::new(HashMap::new()),
         };
+        crate::blueprints_api::restore_blueprint_sites(&hub);
         Ok(hub)
+    }
+
+    /// Returns the currently mounted root `--public-dir` site, if any.
+    pub fn public_site(&self) -> Option<crate::static_site::StaticSiteConfig> {
+        self.public_site.read().expect("public_site lock").clone()
+    }
+
+    /// Sets or clears the root `--public-dir` static site served at `/`.
+    pub fn set_public_site(&self, site: Option<crate::static_site::StaticSiteConfig>) {
+        *self.public_site.write().expect("public_site lock") = site;
+    }
+
+    /// Returns the mounted static site for an installed Blueprint ID, if any.
+    pub fn blueprint_site(&self, blueprint_id: &str) -> Option<crate::static_site::StaticSiteConfig> {
+        self.blueprint_sites
+            .read()
+            .expect("blueprint_sites lock")
+            .get(blueprint_id)
+            .cloned()
+    }
+
+    /// Mounts a Blueprint static site (served at `{blueprint_id}.apps.<host>` and `/apps/{blueprint_id}/`).
+    pub fn set_blueprint_site(&self, blueprint_id: impl Into<String>, site: crate::static_site::StaticSiteConfig) {
+        self.blueprint_sites
+            .write()
+            .expect("blueprint_sites lock")
+            .insert(blueprint_id.into(), site);
+    }
+
+    /// Unmounts a Blueprint static site.
+    pub fn remove_blueprint_site(&self, blueprint_id: &str) {
+        self.blueprint_sites
+            .write()
+            .expect("blueprint_sites lock")
+            .remove(blueprint_id);
+    }
+
+    /// Lists currently mounted Blueprint static sites.
+    pub fn blueprint_site_ids(&self) -> Vec<String> {
+        self.blueprint_sites
+            .read()
+            .expect("blueprint_sites lock")
+            .keys()
+            .cloned()
+            .collect()
     }
 
     /// Subscribes to real-time `changes.seq` notifications emitted on every committed write.

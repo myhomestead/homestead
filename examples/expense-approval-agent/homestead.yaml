@@ -1,0 +1,111 @@
+api_version: homestead/v1
+
+blueprint:
+  id: expense-approval-agent
+  name: Expense Approval Agent
+  version: 0.1.0
+  description: Human-in-the-loop expense approval with field redaction, approval recheck, and retry-safe Pull Worker payouts.
+  license: MIT
+
+collections:
+  expenses:
+    type_name: expense
+    prefix: ex
+    description: Team expenses managed by agents under human-in-the-loop policy rules
+    fields:
+      - { name: merchant, kind: string, required: true, description: Vendor or merchant name }
+      - { name: amount, kind: number, required: true, description: Amount in USD }
+      - { name: category, kind: string, description: Expense category }
+      - { name: status, kind: string, required: true, description: "submitted | approved | rejected" }
+      - { name: payout_status, kind: string, description: "unpaid | paid" }
+      - { name: policy_check, kind: string, description: Stamped by recheck_on_approval hook }
+      - { name: internal_audit_note, kind: string, description: Finance-only note redacted from agents }
+    policy:
+      default_posture: owner_and_grants
+      read:
+        allow: 'is_owner(actor, record) || has_grant(actor, record, "read") || actor.origin_hook == "hooks/expense-payout"'
+      update:
+        allow: 'is_owner(actor, record) || has_grant(actor, record, "update") || actor.origin_hook == "hooks/expense-payout"'
+        require_proposal: 'actor.is_agent && ("status" in changed_fields || next.amount > 100)'
+      delete:
+        require_proposal: "actor.is_agent"
+      fields:
+        internal_audit_note:
+          read: "!actor.is_agent"
+          write: "!actor.is_agent"
+
+  payouts:
+    type_name: payout
+    prefix: po
+    description: Idempotent payout ledger keyed by Homestead invocation_id
+    fields:
+      - { name: invocation_id, kind: string, required: true, description: Deduplication key from invocation.id }
+      - { name: expense, kind: reference, collection: expenses, required: true, description: Approved expense path }
+      - { name: amount, kind: number, required: true, description: Paid amount in USD }
+      - { name: status, kind: string, required: true, description: paid }
+      - { name: attempts_seen, kind: number, description: Delivery attempt that completed the payout }
+    policy:
+      default_posture: owner_and_grants
+      read:
+        allow: 'is_owner(actor, record) || has_grant(actor, record, "read") || actor.origin_hook == "hooks/expense-payout"'
+      create:
+        allow: 'is_owner(actor, next) || actor.origin_hook == "hooks/expense-payout"'
+
+groups:
+  finance:
+    display_name: Finance Team
+    description: Finance reviewers authorized to approve high-value expenses
+
+workers:
+  payout-worker:
+    display_name: Payout Worker
+    description: Validates policy ceilings on approval and executes retry-safe payouts
+
+agents:
+  expense-agent:
+    display_name: Expense Triage Agent
+    scopes:
+      - expenses:write
+      - payouts:read
+
+hooks:
+  expense-approval-recheck:
+    display_name: Expense Approval Recheck
+    collection: expenses
+    event: before_update
+    worker: payout-worker
+    priority: 10
+    recheck_on_approval: true
+    failure_policy: fail_closed
+    mutates_fields: [policy_check]
+    can_require_proposal: true
+
+  expense-payout:
+    display_name: Expense Payout Trigger
+    collection: expenses
+    event: after_update
+    worker: payout-worker
+    filter_cel: 'next.status == "approved" && next.payout_status != "paid"'
+    token_mode: scoped
+    token_scopes:
+      - expenses:write
+      - payouts:write
+
+seed:
+  expenses:
+    - id: exp-coffee
+      merchant: Blue Bottle Coffee
+      amount: 18
+      category: uncategorized
+      status: submitted
+      payout_status: unpaid
+      internal_audit_note: "Receipt verified against corporate card statement #904"
+      owner: groups/finance
+    - id: exp-laptop
+      merchant: Apple Store
+      amount: 1850
+      category: hardware
+      status: submitted
+      payout_status: unpaid
+      internal_audit_note: "Q4 engineering hardware allocation — requires Finance Manager approval"
+      owner: groups/finance

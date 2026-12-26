@@ -4,7 +4,8 @@ import "@/styles/homestead.css";
 import { App } from "./App";
 
 if ("serviceWorker" in navigator) {
-  navigator.serviceWorker.register("/sw.js").catch(() => {});
+  const swPath = window.location.pathname.startsWith("/_/") ? "/_/sw.js" : "/sw.js";
+  navigator.serviceWorker.register(swPath).catch(() => {});
 }
 
 const rootEl = document.getElementById("root");

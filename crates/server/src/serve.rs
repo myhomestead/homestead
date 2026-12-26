@@ -19,16 +19,24 @@ pub struct Running {
     pub setup_code: Option<String>,
     /// Signs a superuser in from this computer (`POST /v1/sessions:localSignIn`).
     pub local_key: String,
+    /// True when a root static site (`--public-dir` / `site.mount: root`) owns `/`,
+    /// placing the Admin Console at `/_/`.
+    pub has_public_site: bool,
 }
 
 impl Running {
     /// The console address that signs in (or sets up) without a passkey.
     /// Only for this computer: it carries the local key.
     pub fn console_url(&self) -> String {
+        let base = if self.has_public_site {
+            format!("{}/_/", self.local)
+        } else {
+            format!("{}/", self.local)
+        };
         // Both, so the same link works before and after setup.
         match &self.setup_code {
-            Some(code) => format!("{}/#setup={code}&local={}", self.local, self.local_key),
-            None => format!("{}/#local={}", self.local, self.local_key),
+            Some(code) => format!("{base}#setup={code}&local={}", self.local_key),
+            None => format!("{base}#local={}", self.local_key),
         }
     }
 }
@@ -49,7 +57,17 @@ pub async fn start_homestead(
     listener: tokio::net::TcpListener,
     origin: &str,
 ) -> Result<Running, String> {
-    start_with_options(db, listener, origin, None, None).await
+    start_with_options(db, listener, origin, None, None, None).await
+}
+
+/// Starts a standalone `homestead` server with an optional root static site (`--public-dir`).
+pub async fn start_homestead_with_site(
+    db: &str,
+    listener: tokio::net::TcpListener,
+    origin: &str,
+    public_site: Option<crate::StaticSiteConfig>,
+) -> Result<Running, String> {
+    start_with_options(db, listener, origin, None, public_site, None).await
 }
 
 /// Like [`start`], with an optional default workspace folder.
@@ -59,7 +77,7 @@ pub async fn start_with_apps_dir(
     origin: &str,
     default_apps_dir: Option<std::path::PathBuf>,
 ) -> Result<Running, String> {
-    start_with_options(db, listener, origin, default_apps_dir, None).await
+    start_with_options(db, listener, origin, default_apps_dir, None, None).await
 }
 
 /// Starts a server with a custom hook invoked on the constructed `Arc<Hub>`
@@ -76,6 +94,7 @@ pub async fn start_with_init(
         listener,
         origin,
         default_apps_dir,
+        None,
         Some(Box::new(on_hub_init)),
     )
     .await
@@ -88,6 +107,7 @@ async fn start_with_options(
     listener: tokio::net::TcpListener,
     origin: &str,
     _default_apps_dir: Option<std::path::PathBuf>,
+    public_site: Option<crate::StaticSiteConfig>,
     on_hub_init: Option<HubInitHook>,
 ) -> Result<Running, String> {
     let store = Store::open(db).map_err(|e| format!("could not open {db}: {e}"))?;
@@ -106,6 +126,10 @@ async fn start_with_options(
         },
     )
     .map_err(|e| e.to_string())?;
+    let has_public_site = public_site.is_some();
+    if let Some(site) = public_site {
+        hub.set_public_site(Some(site));
+    }
     let addr = listener.local_addr().map_err(|e| e.to_string())?;
     let local = format!("http://localhost:{}", addr.port());
     hub.set_local_origin(&local);
@@ -127,6 +151,7 @@ async fn start_with_options(
         origin,
         setup_code,
         local_key,
+        has_public_site,
     })
 }
 
