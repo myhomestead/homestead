@@ -59,6 +59,8 @@ export function TokensView() {
     "blobs:write": false,
     "schema:read": false,
     "schema:propose": false,
+    "proposals:read": false,
+    "proposals:decide": false,
     "ai:use": false,
     "ai:vision": false,
   });
@@ -111,6 +113,8 @@ export function TokensView() {
       "blobs:write": false,
       "schema:read": false,
       "schema:propose": false,
+      "proposals:read": false,
+      "proposals:decide": false,
       "ai:use": false,
       "ai:vision": false,
     });
@@ -413,7 +417,13 @@ export function TokensView() {
               <Label htmlFor="tok-kind">Client kind</Label>
               <Select
                 value={clientKind}
-                onValueChange={(v) => setClientKind(v as ClientKind)}
+                onValueChange={(v) => {
+                  const next = v as ClientKind;
+                  setClientKind(next);
+                  if (next === "agent") {
+                    setServiceScopes((prev) => ({ ...prev, "proposals:decide": false }));
+                  }
+                }}
               >
                 <SelectTrigger id="tok-kind" className="w-full text-xs">
                   <SelectValue />
@@ -466,20 +476,27 @@ export function TokensView() {
             <div className="flex flex-col gap-2">
               <Label>Platform services</Label>
               <div className="grid grid-cols-2 gap-2 rounded-lg border border-border p-2.5 text-xs">
-                {Object.entries(serviceScopes).map(([scope, checked]) => (
-                  <div key={scope} className="flex items-center gap-2">
-                    <Checkbox
-                      id={`svc-scope-${scope}`}
-                      checked={checked}
-                      onCheckedChange={(v) =>
-                        setServiceScopes((prev) => ({ ...prev, [scope]: Boolean(v) }))
-                      }
-                    />
-                    <Label htmlFor={`svc-scope-${scope}`} className="cursor-pointer font-mono text-xs font-normal">
-                      {scope}
-                    </Label>
-                  </div>
-                ))}
+                {Object.entries(serviceScopes).map(([scope, checked]) => {
+                  const disabled = scope === "proposals:decide" && clientKind === "agent";
+                  return (
+                    <div key={scope} className="flex items-center gap-2">
+                      <Checkbox
+                        id={`svc-scope-${scope}`}
+                        checked={disabled ? false : checked}
+                        disabled={disabled}
+                        onCheckedChange={(v) =>
+                          setServiceScopes((prev) => ({ ...prev, [scope]: Boolean(v) }))
+                        }
+                      />
+                      <Label
+                        htmlFor={`svc-scope-${scope}`}
+                        className={`font-mono text-xs font-normal ${disabled ? "cursor-not-allowed text-muted-foreground line-through" : "cursor-pointer"}`}
+                      >
+                        {scope}
+                      </Label>
+                    </div>
+                  );
+                })}
               </div>
             </div>
           </div>

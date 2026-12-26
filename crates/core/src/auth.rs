@@ -395,6 +395,9 @@ pub(crate) fn validate_scopes(scopes: &[String]) -> Result<()> {
             if coll == "groups" {
                 return matches!(level, "read" | "write");
             }
+            if coll == "proposals" {
+                return matches!(level, "read" | "decide");
+            }
             if coll == "blobs" {
                 return matches!(
                     level,
@@ -415,11 +418,34 @@ pub(crate) fn validate_scopes(scopes: &[String]) -> Result<()> {
         });
         if !ok {
             return Err(Error::invalid(format!(
-                "scope \"{scope}\" must look like receipts:read, projects/tasks:write, projects/*:read, receipts:propose, receipts:extend, schema:propose, albums:share, grants:manage, groups:read, blobs:read_referenced, ai:use, ai:vision, or *:read"
+                "scope \"{scope}\" must look like receipts:read, projects/tasks:write, projects/*:read, receipts:propose, receipts:extend, schema:propose, albums:share, grants:manage, groups:read, proposals:read, proposals:decide, blobs:read_referenced, ai:use, ai:vision, or *:read"
             )));
         }
     }
     Ok(())
+}
+
+/// Returns `true` strictly when `app_id` is an active registered `apps` row with
+/// `client_kind = 'app'` and is NOT backed by an OAuth `agent_connections` entry.
+/// Hook tokens (`hook-*`), attenuated user/superuser tokens (`token-*`), and
+/// autonomous agents (`client_kind = 'agent'` or OAuth agents) always return `false`.
+pub(crate) fn is_non_agent_app_conn(conn: &Connection, app_id: &str) -> Result<bool> {
+    let kind: Option<String> = conn
+        .query_row(
+            "SELECT client_kind FROM apps WHERE id = ?1 AND delete_time IS NULL",
+            params![app_id],
+            |r| r.get(0),
+        )
+        .optional()?;
+    if kind.as_deref() != Some("app") {
+        return Ok(false);
+    }
+    let is_oauth_agent: i64 = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM agent_connections WHERE app_id = ?1)",
+        params![app_id],
+        |r| r.get(0),
+    )?;
+    Ok(is_oauth_agent == 0)
 }
 
 pub fn hash_secret(secret: &str) -> String {
@@ -520,10 +546,12 @@ pub fn scope_is_covered_by(candidate: &str, parent_scopes: &[String]) -> bool {
         let Some((p_coll, p_level)) = p.split_once(':') else {
             return false;
         };
-        // Explicit capability scopes (ai:*, grants:*, groups:*) never match wildcards.
-        if matches!(c_coll, "ai" | "grants" | "groups") {
+        // Explicit capability scopes (ai:*, grants:*, groups:*, proposals:*) never match wildcards.
+        if matches!(c_coll, "ai" | "grants" | "groups" | "proposals") {
             return p_coll == c_coll
-                && (p_level == c_level || (c_coll == "groups" && p_level == "write" && c_level == "read"));
+                && (p_level == c_level
+                    || (c_coll == "groups" && p_level == "write" && c_level == "read")
+                    || (c_coll == "proposals" && p_level == "decide" && c_level == "read"));
         }
         if c_coll == "blobs" || c_coll == "schema" {
             if p_coll != c_coll {
@@ -1061,6 +1089,13 @@ impl Store {
         client_kind: crate::policy::ClientKind,
     ) -> Result<App> {
         validate_scopes(&scopes)?;
+        if client_kind == crate::policy::ClientKind::Agent
+            && scopes.iter().any(|s| s == "proposals:decide")
+        {
+            return Err(Error::invalid(
+                "proposals:decide cannot be granted to agent tokens; use client_kind \"app\"",
+            ));
+        }
         self.insert_app_row(id, display_name, scopes, client_kind)
     }
 
@@ -1072,6 +1107,11 @@ impl Store {
     ) -> Result<App> {
         if !scopes.is_empty() {
             validate_scopes(&scopes)?;
+            if scopes.iter().any(|s| s == "proposals:decide") {
+                return Err(Error::invalid(
+                    "proposals:decide cannot be granted to agent tokens",
+                ));
+            }
         }
         self.insert_app_row(Some(id), display_name, scopes, crate::policy::ClientKind::Agent)
     }

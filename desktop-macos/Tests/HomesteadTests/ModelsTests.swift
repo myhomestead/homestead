@@ -70,4 +70,38 @@ final class ModelsTests: XCTestCase {
         XCTAssertEqual(Formatters.relativeDate(from: ""), "Never")
         XCTAssertFalse(Formatters.relativeDate(from: "2026-11-24T12:00:00Z").isEmpty)
     }
+
+    func testProposalChangeEventDecoding() throws {
+        let json = """
+        {
+          "op": "upsert",
+          "path": "proposals/pr_abc",
+          "collection": "proposals",
+          "id": "pr_abc",
+          "cursor": "42",
+          "record": {
+            "id": "pr_abc",
+            "path": "proposals/pr_abc",
+            "status": "pending",
+            "title": "Approve laptop purchase",
+            "reason": "Needed for onboarding",
+            "policy_reason": "actor.is_agent",
+            "proposed_by": "apps/buyer-agent",
+            "target_owner": "household",
+            "changes": [
+              { "op": "record_create", "collection": "expenses" }
+            ],
+            "create_time": "2026-12-25T10:00:00Z",
+            "update_time": "2026-12-25T10:00:00Z",
+            "expire_time": "2027-01-08T10:00:00Z"
+          }
+        }
+        """
+        let event = try JSONDecoder().decode(ProposalChangeEvent.self, from: Data(json.utf8))
+        XCTAssertEqual(event.id, "pr_abc")
+        XCTAssertEqual(event.cursor, "42")
+        XCTAssertEqual(event.record.title, "Approve laptop purchase")
+        XCTAssertEqual(event.record.notificationSubtitle, "apps/buyer-agent")
+        XCTAssertEqual(event.record.notificationBody, "Needed for onboarding")
+    }
 }

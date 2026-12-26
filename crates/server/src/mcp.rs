@@ -777,6 +777,10 @@ fn mcp_notifications_for_row(
         return Ok(out);
     }
 
+    if row.collection == "proposals" {
+        return Ok(out);
+    }
+
     let Some(set) = subs else {
         return Ok(out);
     };

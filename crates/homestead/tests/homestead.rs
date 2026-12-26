@@ -7754,5 +7754,203 @@ async fn field_defaults_constraints_immutability_policies_openapi_and_mcp() {
     assert_eq!(mcp_bad_update["result"]["isError"], true, "{mcp_bad_update}");
 }
 
+#[tokio::test]
+async fn proposals_sse_and_bridge_app_decisions() {
+    let hub = std::sync::Arc::new(
+        Hub::new(
+            Store::open_in_memory().unwrap(),
+            Config {
+                origin: "http://localhost:8787".into(),
+                setup_code: Some("setup-proposals-bridge".into()),
+                sandbox: None,
+                local_key: None,
+            },
+        )
+        .unwrap(),
+    );
+    let router = homestead_server::router_shared(hub.clone());
+    let (st, setup) = call(
+        &router,
+        "POST",
+        "/v1/superusers:bootstrap",
+        None,
+        Some(json!({
+            "setup_code": "setup-proposals-bridge",
+            "homestead_name": "Bridge Lab",
+            "email": "alex@example.com",
+            "password": "strong-password-123",
+            "display_name": "Alex"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{setup}");
+    let admin = setup["token"].as_str().unwrap().to_string();
+
+    // 1. Create a collection where agent writes require a proposal.
+    let (st, body) = call(
+        &router,
+        "POST",
+        "/v1/types",
+        Some(&admin),
+        Some(json!({
+            "name": "orders",
+            "type_name": "order",
+            "fields": [
+                { "name": "item", "kind": "string", "required": true },
+                { "name": "amount", "kind": "number", "required": true }
+            ],
+            "policy": {
+                "create": { "require_proposal": "actor.is_agent" }
+            }
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{body}");
+
+    // 2. Agent tokens MUST NOT be allowed to hold `proposals:decide`.
+    let (st, bad_agent) = call(
+        &router,
+        "POST",
+        "/v1/apps?id=rogue-agent",
+        Some(&admin),
+        Some(json!({
+            "display_name": "Rogue Agent",
+            "client_kind": "agent",
+            "scopes": ["orders:write", "proposals:decide"]
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "{bad_agent}");
+
+    // 3. Register a normal agent (`orders:write`) and a non-agent bridge (`proposals:read,proposals:decide`).
+    let (st, _) = call(
+        &router,
+        "POST",
+        "/v1/apps?id=buyer-agent",
+        Some(&admin),
+        Some(json!({
+            "display_name": "Buyer Agent",
+            "client_kind": "agent",
+            "scopes": ["orders:write"]
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let (st, agent_tok_res) = call(
+        &router,
+        "POST",
+        "/v1/apps/buyer-agent:issueToken",
+        Some(&admin),
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let agent_tok = agent_tok_res["token"].as_str().unwrap().to_string();
+
+    let (st, _) = call(
+        &router,
+        "POST",
+        "/v1/apps?id=slack-bridge",
+        Some(&admin),
+        Some(json!({
+            "display_name": "Slack Bridge",
+            "client_kind": "app",
+            "scopes": ["proposals:read", "proposals:decide"]
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let (st, bridge_tok_res) = call(
+        &router,
+        "POST",
+        "/v1/apps/slack-bridge:issueToken",
+        Some(&admin),
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let bridge_tok = bridge_tok_res["token"].as_str().unwrap().to_string();
+
+    // Verify least-privilege: bridge token cannot read `orders` directly!
+    let (st, _) = call(&router, "GET", "/v1/orders", Some(&bridge_tok), None).await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+
+    // 4. Open SSE stream on `/v1/changes:stream?collections=proposals` using the bridge token.
+    let sse_req = Request::builder()
+        .method("GET")
+        .uri("/v1/changes:stream?collections=proposals")
+        .header("authorization", format!("Bearer {bridge_tok}"))
+        .body(Body::empty())
+        .unwrap();
+    let sse_resp = router.clone().oneshot(sse_req).await.unwrap();
+    assert_eq!(sse_resp.status(), StatusCode::OK);
+    let mut sse_body = sse_resp.into_body();
+    let (ev, _, _) = next_sse_frame(&mut sse_body).await.expect("ready frame");
+    assert_eq!(ev, "ready");
+
+    // 5. Agent submits a gated write -> returns 202 and streams a pending proposal event!
+    let (st, op_res) = call(
+        &router,
+        "POST",
+        "/v1/orders?id=ord-1",
+        Some(&agent_tok),
+        Some(json!({ "item": "Standing desk", "amount": 650 })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::ACCEPTED, "{op_res}");
+    let prop_path = op_res["metadata"]["proposal"].as_str().unwrap().to_string();
+
+    let (ev, _, pending_ev) = next_sse_frame(&mut sse_body)
+        .await
+        .expect("pending proposal frame");
+    assert_eq!(ev, "upsert");
+    assert_eq!(pending_ev["collection"], "proposals");
+    assert_eq!(pending_ev["path"], prop_path);
+    assert_eq!(pending_ev["record"]["status"], "pending");
+
+    // 6. Agent cannot approve its own proposal; bridge approves it with Slack attribution note!
+    let (st, _) = call(
+        &router,
+        "POST",
+        &format!("/v1/{prop_path}:approve"),
+        Some(&agent_tok),
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+
+    let (st, approved_res) = call(
+        &router,
+        "POST",
+        &format!("/v1/{prop_path}:approve"),
+        Some(&bridge_tok),
+        Some(json!({ "note": "Approved in Slack by @alex" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{approved_res}");
+    assert_eq!(approved_res["proposal"]["status"], "approved");
+    assert_eq!(approved_res["proposal"]["decided_by"], "apps/slack-bridge");
+    assert_eq!(
+        approved_res["proposal"]["decision_note"],
+        "Approved in Slack by @alex"
+    );
+
+    // 7. SSE stream receives the approved update event immediately!
+    let (ev, _, approved_ev) = next_sse_frame(&mut sse_body)
+        .await
+        .expect("approved proposal frame");
+    assert_eq!(ev, "upsert");
+    assert_eq!(approved_ev["path"], prop_path);
+    assert_eq!(approved_ev["record"]["status"], "approved");
+    assert_eq!(approved_ev["record"]["decided_by"], "apps/slack-bridge");
+
+    // 8. Verify the order record was committed atomically.
+    let (st, rec) = call(&router, "GET", "/v1/orders/ord-1", Some(&admin), None).await;
+    assert_eq!(st, StatusCode::OK, "{rec}");
+    assert_eq!(rec["item"], "Standing desk");
+    drop(hub);
+}
+
+
 
 

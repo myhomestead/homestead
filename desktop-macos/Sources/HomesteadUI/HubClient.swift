@@ -18,6 +18,7 @@ public actor HubClient: HubAPI {
     public let baseURL: URL
     private var bearerToken: String?
     private let session: URLSession
+    private let streamSession: URLSession
 
     public init(baseURL: URL = HubProcess.baseURL) {
         self.baseURL = baseURL
@@ -25,6 +26,11 @@ public actor HubClient: HubAPI {
         config.timeoutIntervalForRequest = 15
         config.timeoutIntervalForResource = 60
         self.session = URLSession(configuration: config)
+
+        let streamConfig = URLSessionConfiguration.ephemeral
+        streamConfig.timeoutIntervalForRequest = 60
+        streamConfig.timeoutIntervalForResource = 0
+        self.streamSession = URLSession(configuration: streamConfig)
     }
 
     public func setToken(_ token: String?) {
@@ -191,5 +197,119 @@ public actor HubClient: HubAPI {
             body["recovery_key"] = recoveryKey
         }
         return try await request("POST", path: "/v1/homestead:verifyBackup", body: body)
+    }
+
+    // MARK: - Proposals
+
+    public func listProposals(status: String? = "pending", maxPageSize: Int = 50) async throws -> ProposalListResponse {
+        var query: [String] = ["max_page_size=\(maxPageSize)"]
+        if let status, !status.isEmpty,
+           let encoded = status.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) {
+            query.append("status=\(encoded)")
+        }
+        return try await request("GET", path: "/v1/proposals?\(query.joined(separator: "&"))")
+    }
+
+    public func approveProposal(id: String, note: String? = nil, force: Bool = false) async throws -> ProposalDecisionResponse {
+        let bareID = id.hasPrefix("proposals/") ? String(id.dropFirst("proposals/".count)) : id
+        var body: [String: Any] = ["force": force]
+        if let note, !note.isEmpty {
+            body["note"] = note
+        }
+        return try await request("POST", path: "/v1/proposals/\(bareID):approve", body: body)
+    }
+
+    public func rejectProposal(id: String, reason: String? = nil) async throws -> ProposalDecisionResponse {
+        let bareID = id.hasPrefix("proposals/") ? String(id.dropFirst("proposals/".count)) : id
+        var body: [String: Any] = [:]
+        if let reason, !reason.isEmpty {
+            body["reason"] = reason
+        }
+        return try await request("POST", path: "/v1/proposals/\(bareID):reject", body: body)
+    }
+
+    public func streamProposalEvents(since: String? = nil) async throws -> AsyncThrowingStream<ProposalChangeEvent, Error> {
+        guard let url = URL(string: "/v1/changes:stream?collections=proposals", relativeTo: baseURL) else {
+            throw HubAPIError.invalidResponse
+        }
+        var req = URLRequest(url: url)
+        req.httpMethod = "GET"
+        req.setValue("1", forHTTPHeaderField: "X-Homestead-Request")
+        req.setValue("text/event-stream", forHTTPHeaderField: "Accept")
+        if let token = bearerToken {
+            req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+        }
+        if let since, !since.isEmpty {
+            req.setValue(since, forHTTPHeaderField: "Last-Event-ID")
+        }
+
+        let (bytes, response) = try await streamSession.bytes(for: req)
+        guard let http = response as? HTTPURLResponse else {
+            throw HubAPIError.invalidResponse
+        }
+        guard (200..<300).contains(http.statusCode) else {
+            throw HubAPIError.server(status: http.statusCode, message: "Proposal stream failed (\(http.statusCode))")
+        }
+
+        return AsyncThrowingStream { continuation in
+            let task = Task.detached {
+                var eventName = ""
+                var dataLines: [String] = []
+                let decoder = JSONDecoder()
+
+                func flushFrame() throws {
+                    guard !dataLines.isEmpty else {
+                        eventName = ""
+                        return
+                    }
+                    let payload = dataLines.joined(separator: "\n")
+                    let currentEvent = eventName
+                    eventName = ""
+                    dataLines.removeAll(keepingCapacity: true)
+
+                    if currentEvent == "error" {
+                        throw HubAPIError.server(status: 401, message: "Proposal stream interrupted")
+                    }
+                    if currentEvent == "upsert" || currentEvent.isEmpty {
+                        if let data = payload.data(using: .utf8),
+                           let decoded = try? decoder.decode(ProposalChangeEvent.self, from: data) {
+                            continuation.yield(decoded)
+                        }
+                    }
+                }
+
+                do {
+                    for try await rawLine in bytes.lines {
+                        let line = rawLine.hasSuffix("\r") ? String(rawLine.dropLast()) : rawLine
+                        if line.isEmpty {
+                            try flushFrame()
+                            continue
+                        }
+                        if line.hasPrefix(":") {
+                            continue
+                        }
+                        if let value = line.split(separator: ":", maxSplits: 1).dropFirst().first {
+                            let field = String(line.prefix(while: { $0 != ":" }))
+                            let trimmed = value.hasPrefix(" ") ? String(value.dropFirst()) : String(value)
+                            switch field {
+                            case "event":
+                                eventName = trimmed
+                            case "data":
+                                dataLines.append(trimmed)
+                            default:
+                                break
+                            }
+                        }
+                    }
+                    try flushFrame()
+                    continuation.finish()
+                } catch {
+                    continuation.finish(throwing: error)
+                }
+            }
+            continuation.onTermination = { _ in
+                task.cancel()
+            }
+        }
     }
 }

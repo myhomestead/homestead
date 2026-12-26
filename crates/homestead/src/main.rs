@@ -48,6 +48,12 @@ Lifecycle Hooks, Actions & Workers:
   homestead invocation get <id>
   homestead invocation replay <id>
 
+Proposals:
+  homestead proposal list [--status <pending|approved|rejected|cancelled|expired>] [--limit <n>] [--json]
+  homestead proposal get <id> [--json]
+  homestead proposal approve <id> [--note <text>] [--force] [--json]
+  homestead proposal reject <id> [--reason <text>] [--json]
+
 Backups & Info:
   homestead backup [now | list | verify [--recovery-key <key>]]
   homestead --version
@@ -151,6 +157,8 @@ async fn main() {
                     | "--input-schema"
                     | "--input"
                     | "--status"
+                    | "--note"
+                    | "--reason"
             ) {
                 skip = true;
                 continue;
@@ -1002,6 +1010,103 @@ async fn main() {
                     println!("{}", serde_json::to_string_pretty(&res).unwrap_or_default());
                 }
                 Some(other) => fail(format!("unknown invocation subcommand \"{other}\"")),
+            }
+        }
+        "proposal" | "proposals" => {
+            let c = client();
+            let normalize_id = |raw: &str| raw.strip_prefix("proposals/").unwrap_or(raw).to_string();
+            match positional.get(1).map(|s| s.as_str()) {
+                Some("list") | None => {
+                    let mut q = Vec::new();
+                    if let Some(st) = flag("--status") {
+                        q.push(format!("status={}", client::encode_query_value(&st)));
+                    }
+                    if let Some(lim) = flag("--limit") {
+                        q.push(format!("max_page_size={}", client::encode_query_value(&lim)));
+                    }
+                    let path = if q.is_empty() {
+                        "v1/proposals".to_string()
+                    } else {
+                        format!("v1/proposals?{}", q.join("&"))
+                    };
+                    let res = c.call("GET", &path, None).unwrap_or_else(|e| fail(e));
+                    if has("--json") {
+                        println!("{}", serde_json::to_string_pretty(&res).unwrap_or_default());
+                    } else {
+                        let items = res["results"].as_array().cloned().unwrap_or_default();
+                        if items.is_empty() {
+                            println!("No proposals found.");
+                        } else {
+                            for p in items {
+                                println!(
+                                    "{}\t{}\t{}\t{}\t{}",
+                                    p["id"].as_str().unwrap_or(""),
+                                    p["status"].as_str().unwrap_or(""),
+                                    p["proposed_by"].as_str().unwrap_or(""),
+                                    p["title"].as_str().unwrap_or(""),
+                                    p["create_time"].as_str().unwrap_or("")
+                                );
+                            }
+                        }
+                    }
+                }
+                Some("get") | Some("show") => {
+                    let raw = positional
+                        .get(2)
+                        .unwrap_or_else(|| fail("usage: homestead proposal get <id> [--json]"));
+                    let id = normalize_id(raw);
+                    let res = c
+                        .call("GET", &format!("v1/proposals/{id}"), None)
+                        .unwrap_or_else(|e| fail(e));
+                    println!("{}", serde_json::to_string_pretty(&res).unwrap_or_default());
+                }
+                Some("approve") => {
+                    let raw = positional.get(2).unwrap_or_else(|| {
+                        fail("usage: homestead proposal approve <id> [--note <text>] [--force] [--json]")
+                    });
+                    let id = normalize_id(raw);
+                    let mut body = json!({ "force": has("--force") });
+                    if let Some(note) = flag("--note") {
+                        body["note"] = json!(note);
+                    }
+                    let res = c
+                        .call("POST", &format!("v1/proposals/{id}:approve"), Some(&body))
+                        .unwrap_or_else(|e| fail(e));
+                    if has("--json") {
+                        println!("{}", serde_json::to_string_pretty(&res).unwrap_or_default());
+                    } else {
+                        let prop = &res["proposal"];
+                        println!(
+                            "Approved {} (decided_by={})",
+                            prop["path"].as_str().unwrap_or(&format!("proposals/{id}")),
+                            prop["decided_by"].as_str().unwrap_or("")
+                        );
+                    }
+                }
+                Some("reject") | Some("deny") => {
+                    let raw = positional.get(2).unwrap_or_else(|| {
+                        fail("usage: homestead proposal reject <id> [--reason <text>] [--json]")
+                    });
+                    let id = normalize_id(raw);
+                    let mut body = json!({});
+                    if let Some(reason) = flag("--reason") {
+                        body["reason"] = json!(reason);
+                    }
+                    let res = c
+                        .call("POST", &format!("v1/proposals/{id}:reject"), Some(&body))
+                        .unwrap_or_else(|e| fail(e));
+                    if has("--json") {
+                        println!("{}", serde_json::to_string_pretty(&res).unwrap_or_default());
+                    } else {
+                        let prop = &res["proposal"];
+                        println!(
+                            "Rejected {} (decided_by={})",
+                            prop["path"].as_str().unwrap_or(&format!("proposals/{id}")),
+                            prop["decided_by"].as_str().unwrap_or("")
+                        );
+                    }
+                }
+                Some(other) => fail(format!("unknown proposal subcommand \"{other}\"")),
             }
         }
         "backup" => {

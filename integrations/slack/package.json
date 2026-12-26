@@ -1,0 +1,18 @@
+{
+  "name": "@myhomestead/slack-bot",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Slack Socket Mode approval bot for Homestead human-in-the-loop proposals",
+  "type": "module",
+  "main": "src/index.mjs",
+  "scripts": {
+    "start": "node src/index.mjs",
+    "test": "node --test test/*.test.mjs"
+  },
+  "engines": {
+    "node": ">=20"
+  },
+  "dependencies": {
+    "@slack/bolt": "^4.3.0"
+  }
+}
