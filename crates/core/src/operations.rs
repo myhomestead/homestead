@@ -263,12 +263,22 @@ impl Store {
         }
         let now = timefmt::now();
         if let Some(prop_id) = row.proposal_id.as_deref() {
-            tx.execute(
+            let changed = tx.execute(
                 "UPDATE proposals
                  SET status = 'cancelled', decided_by = ?2, decision_note = 'Cancelled by caller', update_time = ?3
                  WHERE id = ?1 AND status = 'pending'",
                 params![prop_id, who.path(), now],
             )?;
+            if changed > 0 {
+                crate::proposals::append_proposal_change_by_id(
+                    &tx,
+                    prop_id,
+                    &who.path(),
+                    2,
+                    "update",
+                    &now,
+                )?;
+            }
         }
         let err = problem_error(
             499,

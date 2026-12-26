@@ -1,0 +1,24 @@
+display_information:
+  name: Homestead Proposals
+  description: Real-time Slack notifications and Approve/Reject actions for Homestead agent proposals
+  background_color: "#2f6f4e"
+features:
+  bot_user:
+    display_name: Homestead
+    always_online: true
+  slash_commands:
+    - command: /homestead-proposals
+      description: List currently pending Homestead proposals
+      should_escape: false
+oauth_config:
+  scopes:
+    bot:
+      - chat:write
+      - commands
+      - users:read
+settings:
+  interactivity:
+    is_enabled: true
+  org_deploy_enabled: false
+  socket_mode_enabled: true
+  token_rotation_enabled: false

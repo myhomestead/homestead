@@ -303,19 +303,21 @@ CREATE INDEX IF NOT EXISTS proposals_by_proposer ON proposals (proposed_by, stat
 
 | Method | Route | Who | Behavior |
 | --- | --- | --- | --- |
-| `GET` | `/v1/proposals` | Admin / Owner / Proposer | List proposals (`?status=pending&max_page_size=50`). Admins see all household/schema proposals; Members see proposals targeting their own private records; Agents see **only their own** proposals. |
+| `GET` | `/v1/proposals` | Admin / Owner / Proposer / `proposals:read` | List proposals (`?status=pending&max_page_size=50`). Admins and apps with `proposals:read` or `proposals:decide` see all non-private proposals; Members see proposals targeting their own private records; Agents see **only their own** proposals. |
 | `POST` | `/v1/proposals` | Any caller with `propose` or `write` on every target | Submit an explicit multi-op batch proposal (`{ title, reason, derived_from, changes }`). Returns **`202 Accepted`** with the linked AEP-151 `Operation`. |
 | `GET` | `/v1/proposals/{id}` | Authorized viewer | Fetch proposal details plus live current snapshots for any `RecordUpdate`/`RecordDelete` targets so the UI can render exact diffs. |
-| `POST` | `/v1/proposals/{id}:approve` | **Human (`Principal::Person`) only** | Validates authority + `base_etag`s (`412` on conflict unless `force: true`), optionally merges inline `edits` (`{ edits?: ProposalChange[], note?: string, force?: boolean }`), applies all changes in **one SQLite transaction**, stamps `proposed_by`, `approved_by`, `proposal_id`, and `edited_by_approver`, and completes `operations/{operation_id}` with `done: true, response: ...`. |
-| `POST` | `/v1/proposals/{id}:reject` | **Human (`Principal::Person`) only** | Marks proposal `rejected` with optional `{ reason }` and completes `operations/{operation_id}` with `done: true, error: { status: 403, title: "Proposal rejected", detail }`. |
+| `POST` | `/v1/proposals/{id}:approve` | **Human (`Superuser` / `User`) or non-agent app with `proposals:decide`** | Validates authority + `base_etag`s (`412` on conflict unless `force: true`), optionally merges inline `edits` (`{ edits?: ProposalChange[], note?: string, force?: boolean }`), applies all changes in **one SQLite transaction**, stamps `proposed_by`, `approved_by`, `proposal_id`, and `edited_by_approver`, and completes `operations/{operation_id}` with `done: true, response: ...`. |
+| `POST` | `/v1/proposals/{id}:reject` | **Human (`Superuser` / `User`) or non-agent app with `proposals:decide`** | Marks proposal `rejected` with optional `{ reason }` and completes `operations/{operation_id}` with `done: true, error: { status: 403, title: "Proposal rejected", detail }`. |
+
+Every proposal lifecycle transition (`pending` → `approved` / `rejected` / `cancelled` / `expired`) also appends a change event (`collection: "proposals"`, `path: "proposals/{id}"`) to `/v1/changes` and `/v1/changes:stream?collections=proposals`, filtered by the same visibility rules as `GET /v1/proposals`.
 
 ### 5.4 Security Invariants & Limits
 
-1. **Agents can never approve or reject:** `Principal::App` and `Principal::Share` are unconditionally rejected (`403`) on `:approve` and `:reject` in `crates/core`, regardless of scopes.
+1. **Agents can never approve or reject:** Agent tokens (`client_kind = "agent"`, MCP tokens, OAuth `agent_connections`, device-flow agents) and apps without explicit `proposals:decide` are unconditionally rejected (`403`) on `:approve` and `:reject` in `crates/core`. `proposals:decide` never matches `*:*` wildcards, cannot be granted to `client_kind = "agent"`, and cannot be used by an app to self-approve its own proposal.
 2. **Approval authority:**
-   - Schema changes (`SchemaCreate`/`SchemaUpdate`/`SchemaDelete`): `Principal::Person { role: Admin }` only.
-   - Private records (`owner == "users/sam"`): strictly `users/sam` (or a superuser).
-   - Household records (`owner == "household"`): `Principal::Person { role: Admin }`.
+   - Schema changes (`SchemaCreate`/`SchemaUpdate`/`SchemaDelete`): `Superuser` or non-agent app with `proposals:decide`.
+   - Private records (`owner == "users/sam"`): strictly `users/sam` (never apps or other users).
+   - Household/shared records (`owner == "household"` or `groups/*`): `Superuser` or non-agent app with `proposals:decide`.
    - Mixed-owner batches are rejected at proposal creation (`400 InvalidArgument`) so every proposal has one clear approver boundary.
 3. **Runaway-agent cap:** Max **50** `pending` proposals per `proposed_by` principal (`429 ResourceExhausted`).
 4. **Automatic expiration:** Default **14-day TTL** (`expire_time`). Lazily swept on list/get/approve (and periodic background sweep), flipping expired proposals to `expired` and their linked `Operation` to `done: true` with `error.status = 408`.
@@ -344,5 +346,10 @@ CREATE INDEX IF NOT EXISTS proposals_by_proposer ON proposals (proposed_by, stat
   - Renders each pending proposal card with proposer badge, `reason`, clickable `derived_from` blob previews, field-level before/after diffs, inline edit-before-approve, and **Approve** / **Reject** buttons.
 - **Collection Policy Editor** inside `CollectionSchemaDialog` / Collection Settings:
   - 1-click presets (*"Require approval for agent deletes"*, *"Require approval for all agent writes"*, *"Admin-only writes"*) plus raw CEL editor with live validation.
-- **4-Level Scope Picker** (`None` / `Read` / `Propose` / `Write`) in `TokensView` and `AiAgentsView`.
+- **4-Level Scope Picker** (`None` / `Read` / `Propose` / `Write`) in `TokensView` and `AiAgentsView`, plus `proposals:read` and `proposals:decide` (non-agent apps only) under Platform services.
+
+### 6.4 CLI, macOS App, and Slack Approvals
+- **CLI (`homestead proposal`):** `homestead proposal list|get|approve|reject` for terminal review and scripting.
+- **macOS Menu-Bar App (`desktop-macos/`):** Subscribes to `/v1/changes:stream?collections=proposals`, shows a live menu-bar pending count with inline Approve/Reject cards, and posts native macOS notifications with **Approve**, **Reject**, and **Review in Console** actions.
+- **Slack Bot ([`integrations/slack/`](../integrations/slack/README.md)):** Socket Mode approval bot authenticated with a least-privilege non-agent `proposals:read,proposals:decide` token that posts Block Kit diff cards and keeps them synced bi-directionally across Console, Mac App, CLI, and Slack.
 

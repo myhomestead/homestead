@@ -109,12 +109,13 @@ See [`examples/expense-approval-agent/`](examples/expense-approval-agent/README.
 | --- | --- |
 | `crates/core` | `homestead-core`: SQLite store, dynamic schemas, FTS5 + semantic search, CEL filter & policy engine, Auth v2, Permissions v2, Proposals/LROs, Hooks/Actions/Workers queue, and encrypted backups |
 | `crates/server` | `homestead-server`: embeddable Rust server library — AEP REST API, live OpenAPI 3.1, SSE real-time streams, Streamable HTTP MCP server, brokered AI, and embedded Console UI |
-| `crates/homestead` | `homestead`: single-binary server & CLI (`serve`, `superuser`, `login`, `collections`, `query`, `search`, `typegen`, `openapi`, `token`, `worker`, `hook`, `action`, `invocation`, `mcp`, `backup`) |
+| `crates/homestead` | `homestead`: single-binary server & CLI (`serve`, `superuser`, `login`, `collections`, `query`, `search`, `typegen`, `openapi`, `token`, `proposal`, `worker`, `hook`, `action`, `invocation`, `mcp`, `backup`) |
 | `examples/expense-approval-agent` | Runnable flagship end-to-end example (repeatable setup, MCP reads, proposals, approval recheck, retry-safe Pull Worker, activity trail) |
-| `desktop-macos` | Thin SwiftUI macOS menu-bar runner supervising `homestead serve` ([`desktop-macos/README.md`](desktop-macos/README.md)) |
+| `desktop-macos` | Thin SwiftUI macOS menu-bar runner supervising `homestead serve` with live proposal notifications ([`desktop-macos/README.md`](desktop-macos/README.md)) |
 | `sdk/js` | `@myhomestead/sdk`: JavaScript/TypeScript AEP client SDK with offline cache, SSE `watch()`, Auth v2, and Pull Worker runner |
 | `web` | React + Vite + Tailwind v4 source for the embedded Console UI (`crates/server/console/`) |
 | `integrations/claude-code` | Claude Code plugin & MCP configuration for Homestead |
+| `integrations/slack` | Slack Socket Mode approval bot for real-time proposal notifications and Approve/Reject actions ([`integrations/slack/README.md`](integrations/slack/README.md)) |
 
 ---
 
@@ -125,7 +126,7 @@ cargo test --workspace
 cargo clippy --workspace --all-targets -- -D warnings
 cargo build -p homestead-cli --bin homestead && node --test examples/expense-approval-agent/demo.test.mjs
 npm --prefix web run typecheck && npm --prefix web run build:console
-npm --prefix sdk/js test && make lint-js
+npm --prefix sdk/js test && npm --prefix integrations/slack test && make lint-js
 node --test e2e/harness.test.mjs
 HOMESTEAD_LIVE_HUB_TEST=1 swift test --package-path desktop-macos
 ```

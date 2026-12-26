@@ -23,6 +23,10 @@ public struct MenuBarView: View {
             } else if appState.needsSetup {
                 needsSetupSection
             } else {
+                if appState.pendingProposalsCount > 0 {
+                    pendingProposalsSection
+                    Divider()
+                }
                 runningSections
             }
 
@@ -34,11 +38,16 @@ public struct MenuBarView: View {
             Divider()
 
             VStack(alignment: .leading, spacing: 4) {
-                Toggle("Keep Mac awake while plugged in", isOn: $appState.keepAwake)
+                Toggle("Notify on new proposals", isOn: $appState.proposalNotificationsEnabled)
                     .toggleStyle(.checkbox)
                     .font(.callout)
                     .padding(.horizontal, 14)
                     .padding(.top, 8)
+
+                Toggle("Keep Mac awake while plugged in", isOn: $appState.keepAwake)
+                    .toggleStyle(.checkbox)
+                    .font(.callout)
+                    .padding(.horizontal, 14)
 
                 Toggle("Start at login", isOn: Binding(
                     get: { appState.launchAtLogin },
@@ -180,6 +189,78 @@ public struct MenuBarView: View {
         .padding(14)
     }
 
+    private var pendingProposalsSection: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack {
+                Label(
+                    "\(appState.pendingProposalsCount) Pending \(appState.pendingProposalsCount == 1 ? "Proposal" : "Proposals")",
+                    systemImage: "tray.full.fill"
+                )
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(.orange)
+
+                Spacer()
+
+                Button("Open Inbox") {
+                    appState.openWebConsole(route: "/inbox")
+                }
+                .buttonStyle(.link)
+                .font(.caption)
+            }
+
+            ForEach(appState.pendingProposals.prefix(3)) { proposal in
+                VStack(alignment: .leading, spacing: 5) {
+                    Text(proposal.title.isEmpty ? proposal.path : proposal.title)
+                        .font(.callout.weight(.medium))
+                        .lineLimit(2)
+
+                    Text(proposal.notificationSubtitle)
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+
+                    HStack(spacing: 6) {
+                        let busy = appState.decidingProposalIDs.contains(proposal.id)
+                        Button("Approve") {
+                            Task { await appState.approveProposal(id: proposal.id) }
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .controlSize(.mini)
+                        .disabled(busy)
+
+                        Button("Reject") {
+                            Task { await appState.rejectProposal(id: proposal.id) }
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.mini)
+                        .disabled(busy)
+
+                        Spacer()
+
+                        Button("Details") {
+                            appState.openWebConsole(route: "/inbox")
+                        }
+                        .buttonStyle(.borderless)
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                    }
+                }
+                .padding(8)
+                .background(Color.primary.opacity(0.04))
+                .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+            }
+
+            if let err = appState.proposalActionError, !err.isEmpty {
+                Text(err)
+                    .font(.caption2)
+                    .foregroundStyle(.red)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 10)
+    }
+
     private var runningSections: some View {
         VStack(alignment: .leading, spacing: 2) {
             MenuRowButton(
@@ -189,6 +270,15 @@ public struct MenuBarView: View {
                 keyEquivalent: "o"
             ) {
                 appState.openWebConsole()
+            }
+
+            MenuRowButton(
+                title: appState.pendingProposalsCount > 0
+                    ? "Review Inbox (\(appState.pendingProposalsCount))"
+                    : "Review Inbox",
+                systemImage: appState.pendingProposalsCount > 0 ? "tray.full.fill" : "tray"
+            ) {
+                appState.openWebConsole(route: "/inbox")
             }
 
             MenuRowButton(

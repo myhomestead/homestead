@@ -123,7 +123,7 @@ pub async fn stream(
                     set.clear();
                     break;
                 }
-                if part != "operations" {
+                if part != "operations" && part != "proposals" {
                     hub.store.collection(part)?;
                 }
                 set.insert(part.to_string());
@@ -150,7 +150,7 @@ pub async fn stream(
             let check_colls: Vec<String> = match &collections {
                 Some(set) => set
                     .iter()
-                    .filter(|c| c.as_str() != "operations")
+                    .filter(|c| !matches!(c.as_str(), "operations" | "proposals"))
                     .cloned()
                     .collect(),
                 None => hub
@@ -413,6 +413,32 @@ fn page(
                 "op": "upsert",
                 "path": path,
                 "collection": "operations",
+                "id": row.id,
+                "time": row.time,
+                "record": row.snapshot,
+            });
+            entry["cursor"] = row.seq.to_string().into();
+            out.push(entry);
+            continue;
+        }
+
+        if row.collection == "proposals" {
+            if parent_prefix.is_some() {
+                continue;
+            }
+            if !homestead_core::proposals::can_view_proposal_snapshot(who, &row.snapshot) {
+                continue;
+            }
+            if let Some(expr) = cel_filter {
+                if !filter::eval(expr, &row.snapshot) {
+                    continue;
+                }
+            }
+            let path = format!("proposals/{}", row.id);
+            let mut entry = json!({
+                "op": "upsert",
+                "path": path,
+                "collection": "proposals",
                 "id": row.id,
                 "time": row.time,
                 "record": row.snapshot,

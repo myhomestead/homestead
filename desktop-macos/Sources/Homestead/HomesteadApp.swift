@@ -70,12 +70,21 @@ struct HomesteadApp: App {
     private let launchOptions = DevLaunchOptions.current()
 
     var body: some Scene {
-        MenuBarExtra("Homestead", systemImage: appState.menuBarSymbolName) {
+        MenuBarExtra {
             MenuBarView()
                 .environmentObject(appState)
                 .task {
                     await bootIfNeeded()
                 }
+        } label: {
+            if appState.pendingProposalsCount > 0 {
+                HStack(spacing: 3) {
+                    Image(systemName: appState.menuBarSymbolName)
+                    Text("\(appState.pendingProposalsCount)")
+                }
+            } else {
+                Image(systemName: appState.menuBarSymbolName)
+            }
         }
         .menuBarExtraStyle(.window)
 

@@ -167,6 +167,168 @@ public struct ProblemDetail: Decodable, Sendable {
     public let detail: String?
 }
 
+// MARK: - Proposals & Real-Time Events
+
+public struct ProposalChangeSummary: Decodable, Sendable, Equatable {
+    public let op: String
+    public let collection: String?
+    public let path: String?
+    public let name: String?
+    public let actionId: String?
+
+    enum CodingKeys: String, CodingKey {
+        case op, collection, path, name
+        case actionId = "action_id"
+    }
+
+    public init(
+        op: String,
+        collection: String? = nil,
+        path: String? = nil,
+        name: String? = nil,
+        actionId: String? = nil
+    ) {
+        self.op = op
+        self.collection = collection
+        self.path = path
+        self.name = name
+        self.actionId = actionId
+    }
+}
+
+public struct ProposalSummary: Decodable, Identifiable, Sendable, Equatable {
+    public let id: String
+    public let path: String
+    public let status: String
+    public let title: String
+    public let reason: String
+    public let policyReason: String
+    public let proposedBy: String
+    public let targetOwner: String
+    public let decidedBy: String?
+    public let decisionNote: String?
+    public let changes: [ProposalChangeSummary]
+    public let createTime: String
+    public let updateTime: String
+    public let expireTime: String
+
+    enum CodingKeys: String, CodingKey {
+        case id, path, status, title, reason, changes
+        case policyReason = "policy_reason"
+        case proposedBy = "proposed_by"
+        case targetOwner = "target_owner"
+        case decidedBy = "decided_by"
+        case decisionNote = "decision_note"
+        case createTime = "create_time"
+        case updateTime = "update_time"
+        case expireTime = "expire_time"
+    }
+
+    public init(
+        id: String,
+        path: String? = nil,
+        status: String = "pending",
+        title: String,
+        reason: String = "",
+        policyReason: String = "",
+        proposedBy: String = "apps/agent",
+        targetOwner: String = "household",
+        decidedBy: String? = nil,
+        decisionNote: String? = nil,
+        changes: [ProposalChangeSummary] = [],
+        createTime: String = "",
+        updateTime: String = "",
+        expireTime: String = ""
+    ) {
+        self.id = id
+        self.path = path ?? "proposals/\(id)"
+        self.status = status
+        self.title = title
+        self.reason = reason
+        self.policyReason = policyReason
+        self.proposedBy = proposedBy
+        self.targetOwner = targetOwner
+        self.decidedBy = decidedBy
+        self.decisionNote = decisionNote
+        self.changes = changes
+        self.createTime = createTime
+        self.updateTime = updateTime
+        self.expireTime = expireTime
+    }
+
+    public var notificationSubtitle: String {
+        let proposer = proposedBy.isEmpty ? "An agent" : proposedBy
+        if changes.count > 1 {
+            return "\(proposer) · \(changes.count) changes"
+        }
+        return proposer
+    }
+
+    public var notificationBody: String {
+        let trimmedReason = reason.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmedReason.isEmpty {
+            return trimmedReason
+        }
+        let trimmedPolicy = policyReason.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmedPolicy.isEmpty {
+            return "Requires approval (\(trimmedPolicy))"
+        }
+        return "Review this proposal in Homestead."
+    }
+}
+
+public struct ProposalListResponse: Decodable, Sendable {
+    public let results: [ProposalSummary]
+
+    public init(results: [ProposalSummary] = []) {
+        self.results = results
+    }
+}
+
+public struct ProposalDecisionResponse: Decodable, Sendable {
+    public let proposal: ProposalSummary
+
+    public init(proposal: ProposalSummary) {
+        self.proposal = proposal
+    }
+}
+
+public struct ProposalChangeEvent: Decodable, Sendable, Equatable {
+    public let op: String
+    public let path: String
+    public let collection: String
+    public let id: String
+    public let cursor: String?
+    public let record: ProposalSummary
+
+    public init(
+        op: String = "upsert",
+        path: String,
+        collection: String = "proposals",
+        id: String,
+        cursor: String? = nil,
+        record: ProposalSummary
+    ) {
+        self.op = op
+        self.path = path
+        self.collection = collection
+        self.id = id
+        self.cursor = cursor
+        self.record = record
+    }
+}
+
+public protocol ProposalNotifying: Sendable {
+    func configure(
+        onApprove: @escaping @Sendable (String) async -> Void,
+        onReject: @escaping @Sendable (String) async -> Void,
+        onOpenInbox: @escaping @Sendable () async -> Void
+    ) async
+    func requestAuthorizationIfNeeded() async
+    func notifyNewProposal(_ proposal: ProposalSummary) async
+    func removeNotification(forProposalID id: String) async
+}
+
 // MARK: - Launch Options
 
 public struct DevLaunchOptions: Sendable, Equatable {
@@ -209,6 +371,10 @@ public protocol HubAPI: Sendable {
     func runBackupNow() async throws
     func listBackups() async throws -> BackupListResponse
     func verifyBackup(recoveryKey: String?) async throws -> BackupVerifyResponse
+    func listProposals(status: String?, maxPageSize: Int) async throws -> ProposalListResponse
+    func approveProposal(id: String, note: String?, force: Bool) async throws -> ProposalDecisionResponse
+    func rejectProposal(id: String, reason: String?) async throws -> ProposalDecisionResponse
+    func streamProposalEvents(since: String?) async throws -> AsyncThrowingStream<ProposalChangeEvent, Error>
 }
 
 // MARK: - Formatters

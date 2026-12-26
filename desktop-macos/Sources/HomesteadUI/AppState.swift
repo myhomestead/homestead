@@ -7,6 +7,7 @@ import SwiftUI
 public final class AppState: ObservableObject {
     public let hubProcess: HubProcess
     public let client: any HubAPI
+    public let notifier: any ProposalNotifying
 
     @Published public var isStarting = true
     @Published public var startupError: String?
@@ -16,6 +17,9 @@ public final class AppState: ObservableObject {
     @Published public var justCompletedSetup = false
 
     @Published public var stats: HomesteadStats?
+    @Published public var pendingProposals: [ProposalSummary] = []
+    @Published public var decidingProposalIDs: Set<String> = []
+    @Published public var proposalActionError: String?
     @Published public var backupSettings: BackupSettings?
     @Published public var backups: BackupListResponse?
     @Published public var recoveryKey: String?
@@ -32,26 +36,44 @@ public final class AppState: ObservableObject {
             UserDefaults.standard.set(keepAwake, forKey: "homestead.keepAwake")
         }
     }
+    @Published public var proposalNotificationsEnabled = true {
+        didSet {
+            guard observersEnabled else { return }
+            UserDefaults.standard.set(proposalNotificationsEnabled, forKey: "homestead.proposalNotifications")
+            if proposalNotificationsEnabled {
+                Task { await notifier.requestAuthorizationIfNeeded() }
+            }
+        }
+    }
     @Published public var launchAtLogin = false
 
     private let observersEnabled: Bool
     private var wakeObserver: NSObjectProtocol?
     private let pathMonitor = NWPathMonitor()
     private let pathQueue = DispatchQueue(label: "dev.myhomestead.network-monitor")
+    private var proposalWatcherTask: Task<Void, Never>?
+    private var notifiedProposalIDs: Set<String> = []
+    private var hasSeededProposals = false
+    private var lastProposalCursor: String?
 
     public init(
         hubProcess: HubProcess = HubProcess(),
         client: (any HubAPI)? = nil,
+        notifier: (any ProposalNotifying)? = nil,
         startObservers: Bool = true
     ) {
         self.hubProcess = hubProcess
         let hubURL = URL(string: "http://localhost:\(hubProcess.listenPort)") ?? HubProcess.baseURL
         self.client = client ?? HubClient(baseURL: hubURL)
+        self.notifier = notifier ?? UserNotificationProposalNotifier()
         self.observersEnabled = startObservers
 
         if startObservers {
             let savedKeepAwake = UserDefaults.standard.bool(forKey: "homestead.keepAwake")
             self.keepAwake = savedKeepAwake
+            if UserDefaults.standard.object(forKey: "homestead.proposalNotifications") != nil {
+                self.proposalNotificationsEnabled = UserDefaults.standard.bool(forKey: "homestead.proposalNotifications")
+            }
             self.launchAtLogin = HubProcess.launchAtLoginEnabled
             hubProcess.setKeepAwake(savedKeepAwake)
 
@@ -128,13 +150,22 @@ public final class AppState: ObservableObject {
         return "Local"
     }
 
+    public var pendingProposalsCount: Int {
+        if hasSeededProposals || !pendingProposals.isEmpty {
+            return pendingProposals.count
+        }
+        return stats?.openProposals ?? 0
+    }
+
     public var healthSummaryLine: String {
         if startupError != nil { return "Needs attention" }
         if isStarting { return "Starting…" }
         if needsSetup { return "Ready for setup" }
         if isBackingUp { return "Backing up…" }
         let secondary: String
-        if let latest = backups?.results.first?.createTime {
+        if pendingProposalsCount > 0 {
+            secondary = "\(pendingProposalsCount) pending \(pendingProposalsCount == 1 ? "proposal" : "proposals")"
+        } else if let latest = backups?.results.first?.createTime {
             secondary = "Backup \(Formatters.relativeDate(from: latest))"
         } else if let count = stats?.collections?.count {
             secondary = "\(count) \(count == 1 ? "collection" : "collections")"
@@ -172,6 +203,9 @@ public final class AppState: ObservableObject {
                 if info.setupComplete {
                     await signInLocallyIfPossible()
                     await refreshDashboardData()
+                    if observersEnabled {
+                        startProposalWatcher()
+                    }
                 }
                 return
             }
@@ -204,10 +238,148 @@ public final class AppState: ObservableObject {
         async let statsTask = client.stats()
         async let backupSettingsTask = client.backupSettings()
         async let backupsTask = client.listBackups()
+        async let proposalsTask = client.listProposals(status: "pending", maxPageSize: 50)
 
         if let s = try? await statsTask { self.stats = s }
         if let bs = try? await backupSettingsTask { self.backupSettings = bs }
         if let bl = try? await backupsTask { self.backups = bl }
+        if let pl = try? await proposalsTask {
+            await applyPendingProposalsSnapshot(pl.results, notifyNew: hasSeededProposals)
+        }
+    }
+
+    // MARK: - Proposals & Notifications
+
+    public func startProposalWatcher() {
+        proposalWatcherTask?.cancel()
+        proposalWatcherTask = Task { [weak self] in
+            guard let self else { return }
+            await self.notifier.configure(
+                onApprove: { [weak self] proposalID in
+                    await self?.approveProposal(id: proposalID)
+                },
+                onReject: { [weak self] proposalID in
+                    await self?.rejectProposal(id: proposalID)
+                },
+                onOpenInbox: { [weak self] in
+                    await MainActor.run {
+                        self?.openWebConsole(route: "/inbox")
+                    }
+                }
+            )
+            if self.proposalNotificationsEnabled {
+                await self.notifier.requestAuthorizationIfNeeded()
+            }
+
+            // Seed initial pending list without spamming alerts for already-existing items.
+            if let initial = try? await self.client.listProposals(status: "pending", maxPageSize: 50) {
+                await self.applyPendingProposalsSnapshot(initial.results, notifyNew: false)
+            }
+
+            while !Task.isCancelled {
+                do {
+                    let stream = try await self.client.streamProposalEvents(since: self.lastProposalCursor)
+                    for try await event in stream {
+                        if Task.isCancelled { break }
+                        await self.handleProposalEvent(event)
+                    }
+                } catch {
+                    if Task.isCancelled { break }
+                }
+
+                // Back off briefly, refresh auth & proposals to catch anything missed during reconnect.
+                try? await Task.sleep(for: .seconds(2))
+                if Task.isCancelled { break }
+                await self.signInLocallyIfPossible()
+                if let refreshed = try? await self.client.listProposals(status: "pending", maxPageSize: 50) {
+                    await self.applyPendingProposalsSnapshot(refreshed.results, notifyNew: true)
+                }
+            }
+        }
+    }
+
+    public func applyPendingProposalsSnapshot(_ proposals: [ProposalSummary], notifyNew: Bool) async {
+        let wasSeeded = hasSeededProposals
+        hasSeededProposals = true
+        let pendingOnly = proposals.filter { $0.status == "pending" }
+        let activeIDs = Set(pendingOnly.map(\.id))
+
+        for previous in pendingProposals where !activeIDs.contains(previous.id) {
+            await notifier.removeNotification(forProposalID: previous.id)
+        }
+
+        self.pendingProposals = pendingOnly
+
+        if !wasSeeded && !notifyNew {
+            notifiedProposalIDs.formUnion(activeIDs)
+            return
+        }
+
+        if notifyNew && proposalNotificationsEnabled {
+            for proposal in pendingOnly where !notifiedProposalIDs.contains(proposal.id) {
+                notifiedProposalIDs.insert(proposal.id)
+                await notifier.notifyNewProposal(proposal)
+            }
+        }
+    }
+
+    public func handleProposalEvent(_ event: ProposalChangeEvent) async {
+        if let cursor = event.cursor, !cursor.isEmpty {
+            lastProposalCursor = cursor
+        }
+        hasSeededProposals = true
+        let proposal = event.record
+        if proposal.status == "pending" {
+            if let idx = pendingProposals.firstIndex(where: { $0.id == proposal.id }) {
+                pendingProposals[idx] = proposal
+            } else {
+                pendingProposals.insert(proposal, at: 0)
+            }
+            if proposalNotificationsEnabled && !notifiedProposalIDs.contains(proposal.id) {
+                notifiedProposalIDs.insert(proposal.id)
+                await notifier.notifyNewProposal(proposal)
+            }
+        } else {
+            pendingProposals.removeAll { $0.id == proposal.id }
+            await notifier.removeNotification(forProposalID: proposal.id)
+        }
+    }
+
+    public func approveProposal(id: String) async {
+        guard !decidingProposalIDs.contains(id) else { return }
+        decidingProposalIDs.insert(id)
+        proposalActionError = nil
+        defer { decidingProposalIDs.remove(id) }
+        do {
+            _ = try await client.approveProposal(
+                id: id,
+                note: "Approved from Homestead Mac App",
+                force: false
+            )
+            pendingProposals.removeAll { $0.id == id }
+            await notifier.removeNotification(forProposalID: id)
+            Haptics.tap(.generic)
+        } catch {
+            proposalActionError = error.localizedDescription
+        }
+    }
+
+    public func rejectProposal(id: String) async {
+        guard !decidingProposalIDs.contains(id) else { return }
+        decidingProposalIDs.insert(id)
+        proposalActionError = nil
+        defer { decidingProposalIDs.remove(id) }
+        do {
+            _ = try await client.rejectProposal(
+                id: id,
+                reason: "Rejected from Homestead Mac App"
+            )
+            pendingProposals.removeAll { $0.id == id }
+            await notifier.removeNotification(forProposalID: id)
+            Haptics.tap(.generic)
+        } catch {
+            proposalActionError = error.localizedDescription
+        }
     }
 
     // MARK: - Quick Start Actions
@@ -238,6 +410,9 @@ public final class AppState: ObservableObject {
         self.justCompletedSetup = true
         self.needsSetup = false
         await refreshDashboardData()
+        if observersEnabled {
+            startProposalWatcher()
+        }
         Haptics.tap(.levelChange)
     }
 
@@ -257,6 +432,9 @@ public final class AppState: ObservableObject {
         self.needsSetup = false
         await signInLocallyIfPossible()
         await refreshDashboardData()
+        if observersEnabled {
+            startProposalWatcher()
+        }
         Haptics.tap(.levelChange)
     }
 
@@ -307,11 +485,15 @@ public final class AppState: ObservableObject {
     }
 
     public func restartHub() async {
+        proposalWatcherTask?.cancel()
+        proposalWatcherTask = nil
         hubProcess.stop()
         await boot()
     }
 
     public func shutdown() {
+        proposalWatcherTask?.cancel()
+        proposalWatcherTask = nil
         pathMonitor.cancel()
         if let wakeObserver {
             NSWorkspace.shared.notificationCenter.removeObserver(wakeObserver)

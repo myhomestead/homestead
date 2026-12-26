@@ -1411,7 +1411,7 @@ pub fn build_openapi_with_automation(
             ],
             "post": {
                 "operationId": "approve_proposal",
-                "summary": "Approve a pending Proposal and apply all changes atomically (human only)",
+                "summary": "Approve a pending Proposal and apply all changes atomically (human or non-agent app with proposals:decide)",
                 "tags": ["proposals"],
                 "requestBody": {
                     "content": {
@@ -1429,7 +1429,7 @@ pub fn build_openapi_with_automation(
                 },
                 "responses": {
                     "200": { "description": "Approved proposal and completed Operation." },
-                    "403": problem_response("Only authorized signed-in people can approve proposals"),
+                    "403": problem_response("Only authorized signed-in people or non-agent apps with proposals:decide can approve proposals"),
                     "412": problem_response("Proposal is not pending or base_etag conflict")
                 }
             }
@@ -1444,7 +1444,7 @@ pub fn build_openapi_with_automation(
             ],
             "post": {
                 "operationId": "reject_proposal",
-                "summary": "Reject a pending Proposal and complete its linked Operation with an error (human only)",
+                "summary": "Reject a pending Proposal and complete its linked Operation with an error (human or non-agent app with proposals:decide)",
                 "tags": ["proposals"],
                 "requestBody": {
                     "content": {
@@ -1460,7 +1460,7 @@ pub fn build_openapi_with_automation(
                 },
                 "responses": {
                     "200": { "description": "Rejected proposal and completed Operation." },
-                    "403": problem_response("Only authorized signed-in people can reject proposals"),
+                    "403": problem_response("Only authorized signed-in people or non-agent apps with proposals:decide can reject proposals"),
                     "412": problem_response("Proposal is not pending")
                 }
             }
@@ -1856,7 +1856,7 @@ pub fn build_openapi_with_automation(
                 "summary": "Real-time Server-Sent Events (SSE) stream of permission-filtered and field-redacted changes",
                 "tags": ["realtime"],
                 "parameters": [
-                    { "name": "collections", "in": "query", "description": "Optional comma-separated collection names (e.g. tasks,projects/tasks,operations).", "schema": { "type": "string" } },
+                    { "name": "collections", "in": "query", "description": "Optional comma-separated collection names (e.g. tasks,projects/tasks,operations,proposals).", "schema": { "type": "string" } },
                     { "name": "parent", "in": "query", "description": "Optional parent resource path prefix filter (e.g. `projects/pr1`).", "schema": { "type": "string" } },
                     { "name": "filter", "in": "query", "description": "Optional AEP-160 CEL predicate evaluated against redacted snapshots.", "schema": { "type": "string" } },
                     { "name": "since", "in": "query", "description": "Optional integer cursor to resume from (or pass Last-Event-ID header). Omit to tail from now.", "schema": { "type": "integer" } }

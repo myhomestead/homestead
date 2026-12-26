@@ -327,23 +327,52 @@ fn auto_title(changes: &[ProposalChange]) -> String {
     }
 }
 
-fn can_view_proposal(who: &Principal, p: &Proposal) -> bool {
+fn can_view_proposal_parts(who: &Principal, target_owner: &str, proposed_by: &str) -> bool {
     match who {
         Principal::Superuser { id, .. } => {
             let my_path = format!("superusers/{id}");
-            !p.target_owner.starts_with("users/")
-                || p.target_owner == my_path
-                || p.proposed_by == my_path
+            !target_owner.starts_with("users/")
+                || target_owner == my_path
+                || proposed_by == my_path
         }
         Principal::User { id, .. } => {
             let my_path = format!("users/{id}");
-            p.target_owner == my_path || p.proposed_by == my_path
+            target_owner == my_path || proposed_by == my_path
         }
-        Principal::App { .. } => p.proposed_by == who.path(),
+        Principal::App { scopes, .. } => {
+            if proposed_by == who.path() {
+                return true;
+            }
+            let has_proposals_read =
+                scopes.iter().any(|s| s == "proposals:read" || s == "proposals:decide");
+            has_proposals_read && !target_owner.starts_with("users/")
+        }
     }
 }
 
-fn require_approval_authority(who: &Principal, target_owner: &str) -> Result<String> {
+fn can_view_proposal(who: &Principal, p: &Proposal) -> bool {
+    can_view_proposal_parts(who, &p.target_owner, &p.proposed_by)
+}
+
+/// Checks whether `who` may view a serialized `Proposal` snapshot from the `changes` feed.
+pub fn can_view_proposal_snapshot(who: &Principal, snapshot: &Value) -> bool {
+    let target_owner = snapshot
+        .get("target_owner")
+        .and_then(Value::as_str)
+        .unwrap_or("household");
+    let proposed_by = snapshot
+        .get("proposed_by")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    can_view_proposal_parts(who, target_owner, proposed_by)
+}
+
+fn require_approval_authority_conn(
+    conn: &Connection,
+    who: &Principal,
+    proposal: &Proposal,
+) -> Result<String> {
+    let target_owner = proposal.target_owner.as_str();
     match who {
         Principal::Superuser { id, .. } => {
             let my_path = format!("superusers/{id}");
@@ -364,10 +393,62 @@ fn require_approval_authority(who: &Principal, target_owner: &str) -> Result<Str
                 ))
             }
         }
-        Principal::App { .. } => Err(Error::PermissionDenied(
-            "only signed-in humans can approve or reject proposals".into(),
-        )),
+        Principal::App { id, scopes, .. } => {
+            if !scopes.iter().any(|s| s == "proposals:decide") {
+                return Err(Error::PermissionDenied(
+                    "only signed-in humans or apps with proposals:decide can approve or reject proposals"
+                        .into(),
+                ));
+            }
+            if !crate::auth::is_non_agent_app_conn(conn, id)? {
+                return Err(Error::PermissionDenied(
+                    "agent tokens cannot approve or reject proposals".into(),
+                ));
+            }
+            let my_path = who.path();
+            if proposal.proposed_by == my_path {
+                return Err(Error::PermissionDenied(
+                    "an app cannot approve or reject its own proposal".into(),
+                ));
+            }
+            if target_owner.starts_with("users/") {
+                return Err(Error::PermissionDenied(format!(
+                    "only {target_owner} can decide proposals for their private records"
+                )));
+            }
+            Ok(my_path)
+        }
     }
+}
+
+pub(crate) fn append_proposal_change(
+    tx: &Connection,
+    prop: &Proposal,
+    actor: &str,
+    revision: i64,
+    change_op: &str,
+    now: &str,
+) -> Result<()> {
+    let snap = serde_json::to_string(prop)
+        .map_err(|e| Error::Internal(format!("can't serialize proposal snapshot: {e}")))?;
+    tx.execute(
+        "INSERT INTO changes (collection, parent, id, path, revision, op, actor, person, patch, snapshot, time)
+         VALUES ('proposals', '', ?1, ?2, ?3, ?4, ?5, NULL, NULL, ?6, ?7)",
+        params![prop.id, prop.path, revision, change_op, actor, snap, now],
+    )?;
+    Ok(())
+}
+
+pub(crate) fn append_proposal_change_by_id(
+    tx: &Connection,
+    prop_id: &str,
+    actor: &str,
+    revision: i64,
+    change_op: &str,
+    now: &str,
+) -> Result<()> {
+    let prop = get_proposal_row(tx, prop_id)?;
+    append_proposal_change(tx, &prop, actor, revision, change_op, now)
 }
 
 fn row_to_proposal(r: &rusqlite::Row<'_>) -> rusqlite::Result<Proposal> {
@@ -480,6 +561,7 @@ impl Store {
                 "UPDATE proposals SET status = 'expired', update_time = ?2 WHERE id = ?1",
                 params![prop_id, now],
             )?;
+            append_proposal_change_by_id(&tx, prop_id, "system", 2, "update", &now)?;
             let _ = complete_operation_on_tx(&tx, op_id, None, Some(&err), &now)?;
         }
         tx.commit()?;
@@ -1058,6 +1140,7 @@ impl Store {
             &now,
         )?;
         let prop = get_proposal_row(&tx, &prop_id)?;
+        append_proposal_change(&tx, &prop, &actor.path, 1, "create", &now)?;
         tx.commit()?;
         drop(conn);
         self.notify_latest_change();
@@ -1219,7 +1302,7 @@ impl Store {
         let id = raw_id.strip_prefix("proposals/").unwrap_or(raw_id);
         let conn = self.conn();
         let proposal = get_proposal_row(&conn, id)?;
-        let _ = require_approval_authority(who, &proposal.target_owner)?;
+        let _ = require_approval_authority_conn(&conn, who, &proposal)?;
         if proposal.status != "pending" {
             return Err(Error::FailedPrecondition(format!(
                 "proposals/{id} is already {}",
@@ -1230,7 +1313,7 @@ impl Store {
     }
 
     /// Approves a pending proposal and applies all changes inside one atomic SQLite transaction.
-    /// Hard-blocked for `Principal::App`.
+    /// Hard-blocked for agent tokens and apps without explicit `proposals:decide` scope.
     pub fn approve_proposal(
         &self,
         who: &Principal,
@@ -1258,7 +1341,7 @@ impl Store {
         let mut conn = self.conn();
         let tx = conn.transaction()?;
         let proposal = get_proposal_row(&tx, id)?;
-        let approver = require_approval_authority(who, &proposal.target_owner)?;
+        let approver = require_approval_authority_conn(&tx, who, &proposal)?;
         if proposal.status != "pending" {
             return Err(Error::FailedPrecondition(format!(
                 "proposals/{id} is already {}",
@@ -1575,6 +1658,7 @@ impl Store {
             )?
         };
         let updated_prop = get_proposal_row(&tx, id)?;
+        append_proposal_change(&tx, &updated_prop, &approver, 2, "update", &now)?;
         tx.commit()?;
         drop(conn);
         self.invalidate_group_cache();
@@ -1596,7 +1680,7 @@ impl Store {
     }
 
     /// Rejects a pending proposal and completes its linked AEP-151 Operation with a `403` error.
-    /// Hard-blocked for `Principal::App` and `Principal::Share`.
+    /// Hard-blocked for agent tokens and apps without explicit `proposals:decide` scope.
     pub fn reject_proposal(
         &self,
         who: &Principal,
@@ -1608,7 +1692,7 @@ impl Store {
         let mut conn = self.conn();
         let tx = conn.transaction()?;
         let proposal = get_proposal_row(&tx, id)?;
-        let decider = require_approval_authority(who, &proposal.target_owner)?;
+        let decider = require_approval_authority_conn(&tx, who, &proposal)?;
         if proposal.status != "pending" {
             return Err(Error::FailedPrecondition(format!(
                 "proposals/{id} is already {}",
@@ -1630,6 +1714,7 @@ impl Store {
         let err = problem_error(403, "Proposal rejected", clean_reason);
         let op = complete_operation_on_tx(&tx, &proposal.operation_id, None, Some(&err), &now)?;
         let updated_prop = get_proposal_row(&tx, id)?;
+        append_proposal_change(&tx, &updated_prop, &decider, 2, "update", &now)?;
         tx.commit()?;
         drop(conn);
         self.notify_latest_change();
@@ -2207,5 +2292,226 @@ mod tests {
             )
             .unwrap()
             .is_allow());
+    }
+
+    #[test]
+    fn non_agent_app_with_proposals_decide_can_approve_and_reject_with_guardrails() {
+        let (store, _admin, member, agent) = setup_store();
+
+        // Agent tokens cannot be granted `proposals:decide`.
+        let err = store
+            .create_app_with_kind(
+                Some("bad-agent"),
+                "Bad Agent",
+                vec!["proposals:decide".into()],
+                ClientKind::Agent,
+            )
+            .unwrap_err();
+        assert!(matches!(err, Error::InvalidArgument(_)), "got {err:?}");
+
+        // Wildcard scopes never imply `proposals:read` or `proposals:decide`.
+        assert!(!crate::auth::scope_is_covered_by(
+            "proposals:read",
+            &["*:write".into()]
+        ));
+        assert!(!crate::auth::scope_is_covered_by(
+            "proposals:decide",
+            &["*:write".into()]
+        ));
+        assert!(crate::auth::scope_is_covered_by(
+            "proposals:read",
+            &["proposals:decide".into()]
+        ));
+
+        // Register a non-agent bridge app (e.g. Slack bot) with `proposals:read,proposals:decide`.
+        store
+            .create_app_with_kind(
+                Some("slack-bot"),
+                "Slack Approvals",
+                vec!["proposals:read".into(), "proposals:decide".into()],
+                ClientKind::App,
+            )
+            .unwrap();
+        let bridge_tok = store.issue_app_token("slack-bot").unwrap();
+        let bridge = store.authenticate(&bridge_tok.token).unwrap();
+
+        // Register a read-only proposals viewer app.
+        store
+            .create_app_with_kind(
+                Some("notifier"),
+                "Proposal Notifier",
+                vec!["proposals:read".into()],
+                ClientKind::App,
+            )
+            .unwrap();
+        let viewer_tok = store.issue_app_token("notifier").unwrap();
+        let viewer = store.authenticate(&viewer_tok.token).unwrap();
+
+        // Agent creates two household proposals.
+        let agent_actor = store.actor_context(&agent).unwrap();
+        let cursor_before = store.latest_change().unwrap();
+        let (p1, _) = store
+            .create_proposal(
+                &agent,
+                &agent_actor,
+                CreateProposalInput {
+                    title: "Add task 1".into(),
+                    reason: "Office chairs".into(),
+                    policy_reason: "actor.is_agent".into(),
+                    derived_from: vec![],
+                    changes: vec![ProposalChange::RecordCreate {
+                        collection: "tasks".into(),
+                        parent: None,
+                        id: Some("tk-bridge-1".into()),
+                        body: json!({ "title": "Office chairs", "done": false }),
+                    }],
+                    unwrap_single: false,
+                },
+            )
+            .unwrap();
+        let (p2, _) = store
+            .create_proposal(
+                &agent,
+                &agent_actor,
+                CreateProposalInput {
+                    title: "Add task 2".into(),
+                    reason: "Monitor".into(),
+                    policy_reason: "actor.is_agent".into(),
+                    derived_from: vec![],
+                    changes: vec![ProposalChange::RecordCreate {
+                        collection: "tasks".into(),
+                        parent: None,
+                        id: Some("tk-bridge-2".into()),
+                        body: json!({ "title": "Monitor", "done": false }),
+                    }],
+                    unwrap_single: false,
+                },
+            )
+            .unwrap();
+
+        // `proposals:read` app sees both proposals, but cannot approve/reject.
+        let visible = store.list_proposals(&viewer, Some("pending"), 20).unwrap();
+        assert_eq!(visible.len(), 2);
+        let deny_viewer = store
+            .approve_proposal(&viewer, &p1.id, ApproveProposalOptions::default())
+            .unwrap_err();
+        assert!(matches!(deny_viewer, Error::PermissionDenied(_)));
+
+        // Non-agent `proposals:decide` bridge approves p1 with Slack attribution note.
+        let (approved, op1, _) = store
+            .approve_proposal(
+                &bridge,
+                &p1.id,
+                ApproveProposalOptions {
+                    edits: None,
+                    note: Some("Approved in Slack by @alex".into()),
+                    force: false,
+                },
+            )
+            .unwrap();
+        assert_eq!(approved.status, "approved");
+        assert_eq!(approved.decided_by.as_deref(), Some("apps/slack-bot"));
+        assert_eq!(
+            approved.decision_note.as_deref(),
+            Some("Approved in Slack by @alex")
+        );
+        assert!(op1.done);
+        assert_eq!(store.get("tasks", "tk-bridge-1").unwrap().data["title"], "Office chairs");
+
+        // Non-agent `proposals:decide` bridge rejects p2.
+        let (rejected, op2) = store
+            .reject_proposal(&bridge, &p2.id, Some("Rejected in Slack by @alex"))
+            .unwrap();
+        assert_eq!(rejected.status, "rejected");
+        assert_eq!(rejected.decided_by.as_deref(), Some("apps/slack-bot"));
+        assert!(op2.done);
+
+        // Even if an app holds `proposals:decide` + `tasks:propose`, it CANNOT self-approve!
+        store
+            .create_app_with_kind(
+                Some("dual-app"),
+                "Dual App",
+                vec!["tasks:propose".into(), "proposals:decide".into()],
+                ClientKind::App,
+            )
+            .unwrap();
+        let dual_tok = store.issue_app_token("dual-app").unwrap();
+        let dual = store.authenticate(&dual_tok.token).unwrap();
+        let dual_actor = store.actor_context(&dual).unwrap();
+        let (self_prop, _) = store
+            .create_proposal(
+                &dual,
+                &dual_actor,
+                CreateProposalInput {
+                    title: "Self-proposed".into(),
+                    reason: "Sneaky".into(),
+                    policy_reason: String::new(),
+                    derived_from: vec![],
+                    changes: vec![ProposalChange::RecordCreate {
+                        collection: "tasks".into(),
+                        parent: None,
+                        id: Some("tk-self".into()),
+                        body: json!({ "title": "Self", "done": false }),
+                    }],
+                    unwrap_single: false,
+                },
+            )
+            .unwrap();
+        let self_err = store
+            .approve_proposal(&dual, &self_prop.id, ApproveProposalOptions::default())
+            .unwrap_err();
+        assert!(matches!(self_err, Error::PermissionDenied(_)));
+
+        // Private `users/sam` proposals stay hidden from and undecidable by `proposals:decide` apps.
+        let member_actor = store.actor_context(&member).unwrap();
+        let (priv_prop, _) = store
+            .create_proposal(
+                &member,
+                &member_actor,
+                CreateProposalInput {
+                    title: "Sam private task".into(),
+                    reason: "Private".into(),
+                    policy_reason: String::new(),
+                    derived_from: vec![],
+                    changes: vec![ProposalChange::RecordCreate {
+                        collection: "tasks".into(),
+                        parent: None,
+                        id: Some("tk-priv".into()),
+                        body: json!({ "title": "Private", "done": false, "owner": "users/sam" }),
+                    }],
+                    unwrap_single: false,
+                },
+            )
+            .unwrap();
+        assert!(store.get_proposal_detail(&bridge, &priv_prop.id).is_err());
+        let priv_err = store
+            .approve_proposal(&bridge, &priv_prop.id, ApproveProposalOptions::default())
+            .unwrap_err();
+        assert!(matches!(priv_err, Error::PermissionDenied(_)));
+
+        // Verify `proposals` change feed rows were appended for create, approve, and reject.
+        let changes = store.changes_after(cursor_before, 100).unwrap();
+        let prop_changes: Vec<_> = changes
+            .iter()
+            .filter(|c| c.collection == "proposals")
+            .collect();
+        assert!(
+            prop_changes
+                .iter()
+                .any(|c| c.id == p1.id && c.snapshot["status"] == "pending"),
+            "expected pending proposal change for p1"
+        );
+        assert!(
+            prop_changes
+                .iter()
+                .any(|c| c.id == p1.id && c.snapshot["status"] == "approved"),
+            "expected approved proposal change for p1"
+        );
+        assert!(
+            prop_changes
+                .iter()
+                .any(|c| c.id == p2.id && c.snapshot["status"] == "rejected"),
+            "expected rejected proposal change for p2"
+        );
     }
 }
