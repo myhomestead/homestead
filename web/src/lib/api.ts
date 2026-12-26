@@ -29,6 +29,7 @@ export async function api<T = any>(
 ): Promise<T> {
   const reqHeaders: Record<string, string> = {
     "X-Homestead-Request": "1",
+    "X-Homestead-Console": "1",
     ...headers,
   };
   const opts: RequestInit = {

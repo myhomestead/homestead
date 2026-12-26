@@ -1063,14 +1063,19 @@ export interface HomesteadClient<Schema extends Record<string, Resource> = Recor
 export type PageClient<Schema extends Record<string, Resource> = Record<string, Resource>> = HomesteadClient<Schema>;
 
 export interface CreateClientOptions {
-  /** Base URL of your Homestead hub, e.g. `http://localhost:8787` or `https://ellis.example.com`. */
-  url: string;
+  /**
+   * Base URL of your Homestead hub, e.g. `http://localhost:8787` or `https://ellis.example.com`.
+   * Optional in browsers hosted by Homestead (defaults to `hubOrigin(window.location)`).
+   */
+  url?: string;
   /** Static Bearer token or async token getter. */
   token?: string | (() => string | null | Promise<string | null>);
   /** Optional OAuth 2.1 + PKCE S256 browser/mobile sign-in controller. */
   auth?: OAuthOptions;
   /** Optional app ID when calling `state` / `surfaces`. */
   app?: string;
+  /** Optional Location override used when resolving the default browser URL. */
+  location?: Location;
   fetch?: typeof fetch;
   /** Enable offline cache & mutation queue (default false for standalone clients). */
   offline?: boolean;
@@ -1078,9 +1083,9 @@ export interface CreateClientOptions {
   offlineDbName?: string;
 }
 
-/** Creates a standalone AEP-native Homestead client for external apps, scripts, or servers. */
+/** Creates an AEP-native Homestead client. Zero-config in hosted browser apps; pass `url` in Node/external apps. */
 export function createClient<Schema extends Record<string, Resource> = Record<string, Resource>>(
-  options: CreateClientOptions,
+  options?: CreateClientOptions,
 ): HomesteadClient<Schema>;
 
 /** Signs a bundled app page in, redirecting through the hub if it needs a token. */

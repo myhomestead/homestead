@@ -1329,30 +1329,42 @@ function createOAuthController(apiBase, authOpts, doFetch) {
   };
 }
 
+function resolveDefaultBrowserUrl(loc = globalThis.location) {
+  if (!loc || typeof loc !== "object") return "";
+  const origin = typeof loc.origin === "string" ? loc.origin.trim() : "";
+  if (!origin || origin === "null" || !/^https?:\/\//i.test(origin)) return "";
+  return hubOrigin(loc);
+}
+
 /**
- * Creates a standalone AEP-native Homestead client for external web apps,
- * scripts, CLIs, Node/Bun/Deno, or mobile apps.
+ * Creates a standalone AEP-native Homestead client for hosted web apps,
+ * external SPAs, scripts, CLIs, Node/Bun/Deno, or mobile apps.
  *
- * Unlike `connect()` (which is zero-config for bundled app pages), `createClient()`
- * is synchronous and takes an explicit `url` plus either a `token` (static string
- * or async getter) or `auth: { mode: "oauth", ... }`.
+ * In a browser served by Homestead (`--public-dir` at `/` or a Blueprint app
+ * origin), `url` may be omitted and defaults automatically via `hubOrigin(location)`.
+ * Outside a browser (e.g. Node.js), pass an explicit `url` such as `'http://localhost:8787'`.
  */
 export function createClient(options = {}) {
-  if (!options || typeof options.url !== "string" || !options.url.trim()) {
-    throw new TypeError("createClient requires a non-empty `url` (e.g. 'http://localhost:8787')");
+  const opts = options && typeof options === "object" ? options : {};
+  const explicitUrl = typeof opts.url === "string" ? opts.url.trim() : "";
+  const resolvedUrl = explicitUrl || resolveDefaultBrowserUrl(opts.location);
+  if (!resolvedUrl) {
+    throw new TypeError(
+      "createClient requires a non-empty `url` outside a browser origin (e.g. 'http://localhost:8787')",
+    );
   }
-  const apiBase = options.url.trim().replace(/\/+$/, "");
-  const doFetch = options.fetch || globalThis.fetch.bind(globalThis);
+  const apiBase = resolvedUrl.replace(/\/+$/, "");
+  const doFetch = opts.fetch || globalThis.fetch.bind(globalThis);
   const authController =
-    options.auth && options.auth.mode === "oauth"
-      ? createOAuthController(apiBase, options.auth, doFetch)
+    opts.auth && opts.auth.mode === "oauth"
+      ? createOAuthController(apiBase, opts.auth, doFetch)
       : null;
   let sessionToken = null;
 
-  const offlineEnabled = options.offline === true || Boolean(options.offlineStore);
-  const dbName = options.offlineDbName || `homestead_client_${apiBase.replace(/[^a-zA-Z0-9]+/g, "_")}`;
+  const offlineEnabled = opts.offline === true || Boolean(opts.offlineStore);
+  const dbName = opts.offlineDbName || `homestead_client_${apiBase.replace(/[^a-zA-Z0-9]+/g, "_")}`;
   const offlineStore = offlineEnabled
-    ? (options.offlineStore ||
+    ? (opts.offlineStore ||
         (typeof globalThis.indexedDB !== "undefined"
           ? createIndexedDbOfflineStore(dbName)
           : createMemoryOfflineStore()))
@@ -1361,20 +1373,20 @@ export function createClient(options = {}) {
   const { client } = buildClientCore({
     apiBase,
     hub: apiBase,
-    app: options.app || null,
+    app: opts.app || null,
     isSandbox: false,
     shareId: null,
     doFetch,
     getToken: async () => {
       if (sessionToken) return sessionToken;
-      if (typeof options.token === "function") return await options.token();
-      if (typeof options.token === "string" && options.token) return options.token;
+      if (typeof opts.token === "function") return await opts.token();
+      if (typeof opts.token === "string" && opts.token) return opts.token;
       if (authController) return authController.token();
       return null;
     },
     getTokenSync: () => {
       if (sessionToken) return sessionToken;
-      if (typeof options.token === "string" && options.token) return options.token;
+      if (typeof opts.token === "string" && opts.token) return opts.token;
       if (authController) return authController.token() || "";
       return "";
     },
@@ -1390,7 +1402,7 @@ export function createClient(options = {}) {
     },
     offlineEnabled,
     offlineStore,
-    customFetchProvided: Boolean(options.fetch),
+    customFetchProvided: Boolean(opts.fetch),
     registerSw: false,
     authController,
   });
@@ -1620,7 +1632,11 @@ function buildClientCore({
     const buildInit = async () => {
       const tok = await getToken();
       const headers = { ...extraHeaders };
-      if (tok) headers.authorization = `Bearer ${tok}`;
+      if (tok) {
+        headers.authorization = `Bearer ${tok}`;
+      } else if (method !== "GET" && method !== "HEAD") {
+        headers["x-homestead-request"] = "1";
+      }
       let payload;
       if (body instanceof Blob || (typeof ArrayBuffer !== "undefined" && body instanceof ArrayBuffer)) {
         payload = body;

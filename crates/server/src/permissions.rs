@@ -18,6 +18,7 @@ use crate::{ok_json, ops, parse_json, ApiError, ApiResult, AppState};
 
 fn require_groups_read(who: &Principal) -> Result<(), ApiError> {
     match who {
+        Principal::Anonymous => Err(ApiError(Error::Unauthenticated("sign in first".into()))),
         Principal::Superuser { .. } | Principal::User { .. } => Ok(()),
         Principal::App { scopes, .. } => {
             if scopes

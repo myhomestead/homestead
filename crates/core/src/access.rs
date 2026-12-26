@@ -119,7 +119,9 @@ fn coarse_capability_decision(
     verb: RecordVerb,
 ) -> Decision {
     match who {
-        Principal::Superuser { .. } | Principal::User { .. } => Decision::Allow,
+        Principal::Anonymous | Principal::Superuser { .. } | Principal::User { .. } => {
+            Decision::Allow
+        }
         Principal::App { scopes, .. } => {
             scope_decision_for_record(scopes, app_scope_collection, verb)
         }
@@ -129,6 +131,7 @@ fn coarse_capability_decision(
 /// Default role check (for when no explicit `allow` policy or grant overrides it).
 fn baseline_role_allows(who: &Principal, target_collection: &str, verb: RecordVerb) -> bool {
     match who {
+        Principal::Anonymous => false,
         Principal::Superuser { .. } => true,
         Principal::User { .. } => target_collection != "users" || verb == RecordVerb::Read,
         Principal::App { user: Some(u), .. } => {
@@ -144,17 +147,24 @@ fn baseline_role_allows(who: &Principal, target_collection: &str, verb: RecordVe
 
 /// Default owner visibility (superuser sees all; others see `can_see_owner` OR group/principal match).
 fn baseline_owner_visible(who: &Principal, actor: &ActorContext, owner: &str) -> bool {
+    if !actor.is_authenticated {
+        return false;
+    }
     who.can_see_owner(owner) || owners_match(owner, &actor.principal, &actor.groups)
 }
 
 fn principal_blob_decision(who: &Principal, access: Access) -> Decision {
     match who {
+        Principal::Anonymous => Decision::deny("authentication required"),
         Principal::Superuser { .. } | Principal::User { .. } => Decision::Allow,
         Principal::App { scopes, .. } => scope_decision_for_blob(scopes, access),
     }
 }
 
 fn pushdown_owner_list(who: &Principal, actor: &ActorContext) -> Option<Vec<String>> {
+    if !actor.is_authenticated {
+        return Some(Vec::new());
+    }
     if matches!(who, Principal::Superuser { .. }) {
         return None;
     }
@@ -175,6 +185,9 @@ fn pushdown_owner_list(who: &Principal, actor: &ActorContext) -> Option<Vec<Stri
 }
 
 fn grant_subject_list(actor: &ActorContext) -> Vec<String> {
+    if !actor.is_authenticated {
+        return Vec::new();
+    }
     let mut subs = Vec::with_capacity(actor.groups.len() + 2);
     subs.push("*".into());
     subs.push(actor.principal.clone());
@@ -275,6 +288,22 @@ pub(crate) fn eval_list_row_read_conn(
         ref_resolver: Some(&ref_resolver),
         grant_checker: None,
     };
+
+    // Unauthenticated callers can only read rows when the collection defines an explicit
+    // `read.allow` CEL rule (never via grants, default_posture, or baseline).
+    if !actor.is_authenticated {
+        if collection == "users" {
+            return Ok((false, None));
+        }
+        let Some(comp) = compiled else {
+            return Ok((false, None));
+        };
+        if comp.for_verb(RecordVerb::Read).allow.is_none() {
+            return Ok((false, None));
+        }
+        let d = evaluate_compiled_verb_policy(comp, RecordVerb::Read, &base_ctx, None);
+        return Ok((d.is_allow(), None));
+    }
 
     // 1. Token cel_constraint.
     if let Some(expr) = actor.token_constraint.as_deref() {
@@ -414,6 +443,9 @@ pub(crate) fn redact_resource_in_place_conn(
 impl Store {
     /// Resolves a [`Principal`] into a server-verified [`ActorContext`] with cached transitive groups.
     pub fn actor_context(&self, who: &Principal) -> Result<ActorContext> {
+        if who.is_anonymous() {
+            return Ok(ActorContext::from_principal(who, false));
+        }
         let is_agent = match who {
             Principal::App { id, .. } => self.is_agent_app(id)?,
             _ => false,
@@ -432,6 +464,21 @@ impl Store {
         };
         actor = actor.with_resolved_groups(merged_groups.into_iter().collect(), client_groups);
         Ok(actor)
+    }
+
+    /// True when `collection` exists, is not the protected `users` collection, and defines
+    /// an explicit CEL `allow` rule for `verb` (making opt-in anonymous evaluation eligible).
+    pub fn collection_has_verb_allow(&self, collection: &str, verb: RecordVerb) -> Result<bool> {
+        if collection == "users" {
+            return Ok(false);
+        }
+        if self.collection(collection).is_err() {
+            return Ok(false);
+        }
+        Ok(self
+            .compiled_policy(collection)?
+            .as_deref()
+            .is_some_and(|c| c.for_verb(verb).allow.is_some()))
     }
 
     /// Evaluates the full tri-state policy (`Allow | RequireProposal | Deny`) for an
@@ -528,6 +575,31 @@ impl Store {
             ref_resolver: Some(&ref_resolver),
             grant_checker: None,
         };
+
+        // Unauthenticated callers require an explicit verb `allow` CEL rule on a non-`users`
+        // collection (never grants, default_posture, or baseline).
+        if !actor.is_authenticated {
+            if target_collection == "users" {
+                return Ok((Decision::deny("authentication required"), None));
+            }
+            let Some(comp) = compiled.as_deref() else {
+                return Ok((Decision::deny("authentication required"), None));
+            };
+            if comp.for_verb(verb).allow.is_none() {
+                return Ok((Decision::deny("authentication required"), None));
+            }
+            let mut decision =
+                evaluate_compiled_verb_policy(comp, verb, &base_ctx, trace.as_deref_mut());
+            if decision.is_deny() {
+                return Ok((decision, None));
+            }
+            if matches!(verb, RecordVerb::Update | RecordVerb::Extend) {
+                let field_dec =
+                    evaluate_compiled_field_writes(comp, &touched, &base_ctx, trace);
+                decision = decision.combine(field_dec);
+            }
+            return Ok((decision, None));
+        }
 
         // 2. Token-level `cel_constraint`.
         if let Some(expr) = actor.token_constraint.as_deref() {
@@ -819,6 +891,33 @@ impl Store {
             grant_checker: None,
         };
 
+        // Unauthenticated creates require an explicit `create.allow` CEL rule on a non-`users`
+        // collection (never grants, default_posture, or baseline).
+        if !actor.is_authenticated {
+            if target_collection == "users" {
+                return Ok(Decision::deny("authentication required"));
+            }
+            let Some(comp) = compiled.as_deref() else {
+                return Ok(Decision::deny("authentication required"));
+            };
+            if comp.for_verb(RecordVerb::Create).allow.is_none() {
+                return Ok(Decision::deny("authentication required"));
+            }
+            let mut decision = evaluate_compiled_verb_policy(
+                comp,
+                RecordVerb::Create,
+                &base_ctx,
+                trace.as_deref_mut(),
+            );
+            if decision.is_deny() {
+                return Ok(decision);
+            }
+            let field_dec =
+                evaluate_compiled_field_writes(comp, &touched, &base_ctx, trace);
+            decision = decision.combine(field_dec);
+            return Ok(decision);
+        }
+
         if let Some(expr) = actor.token_constraint.as_deref() {
             let ok = eval_policy_condition(expr, &base_ctx)?;
             if let Some(t) = trace.as_deref_mut() {
@@ -944,6 +1043,7 @@ impl Store {
     /// Evaluates the tri-state policy for schema reads or mutations (`schema:read|propose|write`).
     pub fn evaluate_schema_policy(&self, who: &Principal, write: bool) -> Decision {
         match who {
+            Principal::Anonymous => Decision::deny("authentication required"),
             Principal::Superuser { .. } => Decision::Allow,
             Principal::User { .. } => {
                 if write {
@@ -1302,11 +1402,25 @@ impl Store {
             None => self.actor_context(who)?,
         };
         let compiled = self.compiled_policy(target_collection)?;
-        let has_grants = self.has_any_grants_for_collection(target_collection)?;
-
         let has_custom_read_allow = compiled
             .as_deref()
             .is_some_and(|c| c.for_verb(RecordVerb::Read).allow.is_some());
+
+        // Unauthenticated callers can only list a non-`users` collection with an explicit
+        // `read.allow` CEL rule, and every row is checked strictly by CEL (no grants/baseline).
+        if !actor.is_authenticated {
+            if target_collection == "users" || !has_custom_read_allow {
+                return Ok(VisibilityFilter::None);
+            }
+            return Ok(VisibilityFilter::FilterPolicy {
+                actor: Box::new(actor),
+                admin_unrestricted: false,
+                pushdown_owners: None,
+                grant_subjects: Vec::new(),
+            });
+        }
+
+        let has_grants = self.has_any_grants_for_collection(target_collection)?;
         let has_read_deny = compiled
             .as_deref()
             .is_some_and(|c| c.for_verb(RecordVerb::Read).deny.is_some());
@@ -1453,6 +1567,20 @@ impl Store {
             ref_resolver: Some(&ref_resolver),
             grant_checker: None,
         };
+
+        if !actor.is_authenticated {
+            if target_collection == "users" {
+                return Ok(false);
+            }
+            let Some(comp) = compiled.as_deref() else {
+                return Ok(false);
+            };
+            if comp.for_verb(RecordVerb::Read).allow.is_none() {
+                return Ok(false);
+            }
+            let d = evaluate_compiled_verb_policy(comp, RecordVerb::Read, &base_ctx, None);
+            return Ok(d.is_allow());
+        }
 
         if let Some(expr) = actor.token_constraint.as_deref() {
             if !eval_policy_condition(expr, &base_ctx)? {
@@ -1684,6 +1812,9 @@ impl Store {
     }
 
     fn resolve_simulated_principal(&self, actor_path: &str) -> Result<Principal> {
+        if actor_path == "anonymous" {
+            return Ok(Principal::Anonymous);
+        }
         if let Some(su_id) = actor_path.strip_prefix("superusers/") {
             let su = self.get_superuser(su_id)?;
             return Ok(Principal::Superuser {

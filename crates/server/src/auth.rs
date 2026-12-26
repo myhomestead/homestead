@@ -371,6 +371,8 @@ fn bearer(headers: &HeaderMap) -> Option<&str> {
 
 pub const COOKIE: &str = "hs_session";
 pub const HOST_COOKIE: &str = "__Host-hs_session";
+pub const ADMIN_COOKIE: &str = "hs_admin";
+pub const HOST_ADMIN_COOKIE: &str = "__Host-hs_admin";
 
 fn find_cookie<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
     headers
@@ -384,9 +386,34 @@ fn find_cookie<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
         .filter(|v| !v.is_empty())
 }
 
-/// The session cookie's value, if the request carries one.
-pub fn cookie(headers: &HeaderMap) -> Option<&str> {
+/// True when the request explicitly identifies itself as coming from the embedded Admin Console (`/_/`).
+pub fn is_console_request(headers: &HeaderMap) -> bool {
+    headers
+        .get("x-homestead-console")
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v.trim() == "1")
+}
+
+/// The Admin Console superuser cookie value, if present.
+pub fn admin_cookie(headers: &HeaderMap) -> Option<&str> {
+    find_cookie(headers, HOST_ADMIN_COOKIE).or_else(|| find_cookie(headers, ADMIN_COOKIE))
+}
+
+/// The end-user application session cookie value, if present.
+pub fn user_cookie(headers: &HeaderMap) -> Option<&str> {
     find_cookie(headers, HOST_COOKIE).or_else(|| find_cookie(headers, COOKIE))
+}
+
+/// The active session cookie for this request:
+/// - Requests with `X-Homestead-Console: 1` read `hs_admin` (falling back to legacy `hs_session`).
+/// - All other requests (such as hosted apps at `/`) read ONLY `hs_session` so a superuser's
+///   Console session never bleeds into an application frontend on the same origin.
+pub fn cookie(headers: &HeaderMap) -> Option<&str> {
+    if is_console_request(headers) {
+        admin_cookie(headers).or_else(|| user_cookie(headers))
+    } else {
+        user_cookie(headers)
+    }
 }
 
 /// Raw bearer or session cookie token carried by `headers`, if any.
@@ -417,6 +444,37 @@ pub fn require(hub: &Hub, headers: &HeaderMap) -> Result<Principal, ApiError> {
 pub fn require_read(hub: &Hub, headers: &HeaderMap) -> Result<Principal, ApiError> {
     if let Some(token) = bearer(headers).or_else(|| cookie(headers)) {
         return Ok(hub.store.authenticate(token)?);
+    }
+    Err(ApiError(Error::Unauthenticated("sign in first".into())))
+}
+
+/// Read auth for direct browser navigation downloads of admin-only resources (e.g. `.hsbackup`),
+/// accepting Bearer, the Admin Console cookie, or a legacy session cookie.
+pub fn require_admin_read(hub: &Hub, headers: &HeaderMap) -> Result<Principal, ApiError> {
+    if let Some(token) = bearer(headers)
+        .or_else(|| admin_cookie(headers))
+        .or_else(|| user_cookie(headers))
+    {
+        return Ok(hub.store.authenticate(token)?);
+    }
+    Err(ApiError(Error::Unauthenticated("sign in first".into())))
+}
+
+/// Read auth for routes that can be opened directly in a new tab from the Admin Console
+/// (such as `/v1/openapi.json` and `/v1/types:typescript`). Accepts the Admin Console cookie
+/// on top-level browser navigations (`Sec-Fetch-Mode: navigate`) without leaking it to `fetch()`.
+pub fn require_read_or_admin_nav(hub: &Hub, headers: &HeaderMap) -> Result<Principal, ApiError> {
+    if let Some(token) = bearer(headers).or_else(|| cookie(headers)) {
+        return Ok(hub.store.authenticate(token)?);
+    }
+    let is_nav = headers
+        .get("sec-fetch-mode")
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v.eq_ignore_ascii_case("navigate"));
+    if is_nav {
+        if let Some(token) = admin_cookie(headers) {
+            return Ok(hub.store.authenticate(token)?);
+        }
     }
     Err(ApiError(Error::Unauthenticated("sign in first".into())))
 }
@@ -500,8 +558,13 @@ impl Hub {
         format!("{}/mcp", local.trim_end_matches('/'))
     }
 
-    /// `Set-Cookie` for a session token, or to clear it.
-    pub fn session_cookie(&self, token: Option<&str>, max_age: i64) -> String {
+    fn build_cookie(
+        &self,
+        host_name: &str,
+        plain_name: &str,
+        token: Option<&str>,
+        max_age: i64,
+    ) -> String {
         let is_https = self.origin().starts_with("https://");
         let secure = if is_https { "; Secure" } else { "" };
         // A sandbox's cookie stays under its own path, apart from the real one.
@@ -512,9 +575,9 @@ impl Hub {
         // On HTTPS real Homestead origins (Path=/, Secure, no Domain), use the
         // `__Host-` prefix so sibling subdomains on shared relays cannot toss cookies.
         let name = if is_https && self.sandbox.is_none() {
-            HOST_COOKIE
+            host_name
         } else {
-            COOKIE
+            plain_name
         };
         let (value, age) = match token {
             Some(t) => (t, max_age),
@@ -522,9 +585,19 @@ impl Hub {
         };
         format!("{name}={value}; Path={path}; HttpOnly; SameSite=Lax; Max-Age={age}{secure}")
     }
+
+    /// `Set-Cookie` for an end-user session token, or to clear it.
+    pub fn session_cookie(&self, token: Option<&str>, max_age: i64) -> String {
+        self.build_cookie(HOST_COOKIE, COOKIE, token, max_age)
+    }
+
+    /// `Set-Cookie` for an Admin Console superuser session token, or to clear it.
+    pub fn admin_session_cookie(&self, token: Option<&str>, max_age: i64) -> String {
+        self.build_cookie(HOST_ADMIN_COOKIE, ADMIN_COOKIE, token, max_age)
+    }
 }
 
-/// A JSON response that also sets (or clears) the session cookie.
+/// A JSON response that also sets (or clears) the end-user session cookie.
 pub(crate) fn with_cookie(
     hub: &Hub,
     value: &impl serde::Serialize,
@@ -538,6 +611,27 @@ pub(crate) fn with_cookie(
     if token.is_none() && hub.origin().starts_with("https://") {
         // Also clear any legacy non-prefixed cookie on sign-out.
         let legacy = format!("{COOKIE}=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0; Secure");
+        if let Ok(v) = axum::http::HeaderValue::from_str(&legacy) {
+            res.headers_mut().append(header::SET_COOKIE, v);
+        }
+    }
+    Ok(res)
+}
+
+/// A JSON response that also sets (or clears) the Admin Console session cookie.
+pub(crate) fn with_admin_cookie(
+    hub: &Hub,
+    value: &impl serde::Serialize,
+    token: Option<&str>,
+    max_age: i64,
+) -> ApiResult {
+    let mut res = ok_json(value)?;
+    if let Ok(v) = axum::http::HeaderValue::from_str(&hub.admin_session_cookie(token, max_age)) {
+        res.headers_mut().append(header::SET_COOKIE, v);
+    }
+    if token.is_none() && hub.origin().starts_with("https://") {
+        let legacy =
+            format!("{ADMIN_COOKIE}=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0; Secure");
         if let Ok(v) = axum::http::HeaderValue::from_str(&legacy) {
             res.headers_mut().append(header::SET_COOKIE, v);
         }
@@ -569,6 +663,27 @@ pub fn actor_from_headers(
     Ok(actor)
 }
 
+/// Optional caller authentication for collection routes that may opt into
+/// anonymous CEL policies (`actor.is_authenticated == false`).
+///
+/// If a Bearer token or session cookie IS present, it is strictly verified
+/// (an invalid/expired credential still fails with `401 Unauthorized` rather
+/// than silently downgrading to `Principal::Anonymous`).
+pub fn optional(hub: &Hub, headers: &HeaderMap, is_write: bool) -> Result<Principal, ApiError> {
+    if let Some(token) = bearer(headers) {
+        return Ok(hub.store.authenticate(token)?);
+    }
+    if let Some(token) = cookie(headers) {
+        if is_write && !headers.contains_key("x-homestead-request") {
+            return Err(ApiError(Error::PermissionDenied(
+                "requests signed in with a cookie need the X-Homestead-Request header".into(),
+            )));
+        }
+        return Ok(hub.store.authenticate(token)?);
+    }
+    Ok(Principal::Anonymous)
+}
+
 /// Extracts the signed-in caller, or answers 401.
 pub struct Auth(pub Principal);
 
@@ -581,6 +696,20 @@ impl FromRequestParts<AppState> for Auth {
         } else {
             require(hub, &parts.headers).map(Auth)
         }
+    }
+}
+
+/// Extracts the signed-in caller when credentials are present, or `Principal::Anonymous`
+/// when no credentials are sent. Invalid credentials still answer 401.
+pub struct OptionalAuth(pub Principal);
+
+impl FromRequestParts<AppState> for OptionalAuth {
+    type Rejection = ApiError;
+
+    async fn from_request_parts(parts: &mut Parts, hub: &AppState) -> Result<Self, ApiError> {
+        let is_write =
+            parts.method != axum::http::Method::GET && parts.method != axum::http::Method::HEAD;
+        optional(hub, &parts.headers, is_write).map(OptionalAuth)
     }
 }
 
@@ -798,7 +927,7 @@ fn local_sign_in(hub: &Hub, peer_is_loopback: bool, body: &Value) -> ApiResult {
     hub.store
         .log_auth(&account, "session.start_local", &account)?;
     let token = session.token.clone();
-    with_cookie(
+    with_admin_cookie(
         hub,
         &session,
         Some(&token),
@@ -819,6 +948,9 @@ pub async fn get_session(
     let who = require(&hub, &headers)?;
     let actor = hub.store.actor_context(&who)?;
     let body = match &who {
+        Principal::Anonymous => {
+            return Err(ApiError(Error::Unauthenticated("sign in first".into())));
+        }
         Principal::Superuser { id, email } => {
             let mut v = json!({
                 "principal": who.path(),
@@ -1000,6 +1132,14 @@ pub(crate) fn collection_method(
             hub.store.log_auth(&person, "session.start", &person)?;
             if wants_cookie(&body) {
                 let token = session.token.clone();
+                if person.starts_with("superusers/") {
+                    return with_admin_cookie(
+                        hub,
+                        &session,
+                        Some(&token),
+                        homestead_core::auth::SESSION_SECONDS,
+                    );
+                }
                 return with_cookie(
                     hub,
                     &session,
@@ -1028,7 +1168,13 @@ pub(crate) fn collection_method(
             hub.store.revoke_token(token)?;
             hub.store
                 .log_auth(&who.path(), "session.end", &who.path())?;
-            with_cookie(hub, &json!({}), None, 0)
+            if is_console_request(headers)
+                && (admin_cookie(headers).is_some() || who.is_superuser())
+            {
+                with_admin_cookie(hub, &json!({}), None, 0)
+            } else {
+                with_cookie(hub, &json!({}), None, 0)
+            }
         }
         (c, m) => Err(ApiError(Error::NotFound(format!(
             "no method named {c}:{m}"

@@ -250,6 +250,9 @@ pub(crate) fn delete_grants_for_collection_conn(conn: &Connection, collection: &
 }
 
 fn actor_principal_subjects(actor: &ActorContext) -> Vec<String> {
+    if !actor.is_authenticated {
+        return Vec::new();
+    }
     let mut subs = Vec::with_capacity(actor.groups.len() + 2);
     subs.push(actor.principal.clone());
     subs.extend(actor.groups.iter().cloned());
@@ -629,6 +632,9 @@ pub(crate) fn evaluate_grants_for_resource_conn(
     verb: RecordVerb,
     ctx: &PolicyEvalContext<'_>,
 ) -> Result<GrantEvalResult> {
+    if !actor.is_authenticated {
+        return Ok(GrantEvalResult::default());
+    }
     let principal_subs = actor_principal_subjects(actor);
     let client_subs = actor_client_subjects(actor);
     let now = timefmt::now();

@@ -922,7 +922,8 @@ async fn list_types(State(hub): State<AppState>, Auth(_): Auth) -> ApiResult {
     ok_json(json!({ "results": hub.collections()? }))
 }
 
-async fn list_types_typescript(State(hub): State<AppState>, Auth(who): Auth) -> ApiResult {
+async fn list_types_typescript(State(hub): State<AppState>, headers: HeaderMap) -> ApiResult {
+    let who = auth::require_read_or_admin_nav(&hub, &headers)?;
     let collections = match &who {
         homestead_core::Principal::App { .. } => hub
             .collections()?
@@ -1181,7 +1182,7 @@ fn clean_v1_tail(tail: &str) -> Result<Vec<&str>, ApiError> {
 /// - even segments -> AEP-131 Get
 async fn dispatch_v1_get(
     State(hub): State<AppState>,
-    Auth(who): Auth,
+    auth::OptionalAuth(who): auth::OptionalAuth,
     Path(tail): Path<String>,
     Query(q): Query<ListQuery>,
     headers: HeaderMap,
@@ -1190,12 +1191,18 @@ async fn dispatch_v1_get(
     if segs.len() >= 3 && segs.len() % 2 == 1 {
         let last = segs[segs.len() - 1];
         if last == "revisions" {
+            if who.is_anonymous() {
+                return Err(ApiError(Error::Unauthenticated("sign in first".into())));
+            }
             let rec_path = segs[..segs.len() - 1].join("/");
             let schema_ver = schema_version(&headers)?;
             let revisions = ops::revisions_by_path_with_version(&hub, &who, &rec_path, schema_ver)?;
             return Ok(Json(json!({ "results": revisions })).into_response());
         }
         if last == "grants" {
+            if who.is_anonymous() {
+                return Err(ApiError(Error::Unauthenticated("sign in first".into())));
+            }
             let rec_path = segs[..segs.len() - 1].join("/");
             return permissions::list_record_grants_by_path(&hub, &who, &rec_path);
         }
@@ -1204,6 +1211,13 @@ async fn dispatch_v1_get(
     let trimmed = tail.trim_matches('/');
     if segs.len() % 2 == 1 {
         let parsed = homestead_core::paths::parse_collection_path(trimmed, true)?;
+        if who.is_anonymous()
+            && !hub
+                .store
+                .collection_has_verb_allow(&parsed.collection, homestead_core::RecordVerb::Read)?
+        {
+            return Err(ApiError(Error::Unauthenticated("sign in first".into())));
+        }
         let schema_ver = schema_version(&headers)?;
         let expand_specs = match q.expand.as_deref() {
             Some(raw) if !raw.trim().is_empty() => expand::parse_expand_str(raw)?,
@@ -1247,6 +1261,13 @@ async fn dispatch_v1_get(
         Ok(Json(body).into_response())
     } else {
         let parsed = homestead_core::paths::parse_resource_path(trimmed)?;
+        if who.is_anonymous()
+            && !hub
+                .store
+                .collection_has_verb_allow(&parsed.collection, homestead_core::RecordVerb::Read)?
+        {
+            return Err(ApiError(Error::Unauthenticated("sign in first".into())));
+        }
         let schema_ver = schema_version(&headers)?;
         Ok(resource_response(&ops::visible_by_path_with_version(
             &hub,
@@ -1384,9 +1405,26 @@ async fn dispatch_v1_post(
 
         // Standard AEP-133 Create
         let parsed = homestead_core::paths::parse_collection_path(trimmed, false)?;
-        let who = auth::require(&hub, &headers)?;
+        let who = auth::optional(&hub, &headers, true)?;
+        if who.is_anonymous() {
+            if !hub
+                .store
+                .collection_has_verb_allow(&parsed.collection, homestead_core::RecordVerb::Create)?
+            {
+                return Err(ApiError(Error::Unauthenticated("sign in first".into())));
+            }
+            let ip = auth::client_ip(&headers);
+            hub.limiter_check(
+                &format!("anon-write:{}:{ip}", parsed.collection),
+                30,
+                std::time::Duration::from_secs(600),
+            )?;
+        }
         let _schema_ver = schema_version(&headers)?;
         if parsed.collection == "users" && parsed.parent.is_empty() {
+            if who.is_anonymous() {
+                return Err(ApiError(Error::Unauthenticated("sign in first".into())));
+            }
             let mut user_body = body;
             let password = user_body
                 .as_object_mut()
@@ -1534,7 +1572,7 @@ async fn dispatch_v1_post(
 
 async fn dispatch_v1_patch(
     State(hub): State<AppState>,
-    Auth(who): Auth,
+    auth::OptionalAuth(who): auth::OptionalAuth,
     Path(tail): Path<String>,
     headers: HeaderMap,
     body: axum::body::Bytes,
@@ -1546,6 +1584,20 @@ async fn dispatch_v1_patch(
         )));
     }
     let parsed = homestead_core::paths::parse_resource_path(tail.trim_matches('/'))?;
+    if who.is_anonymous() {
+        if !hub
+            .store
+            .collection_has_verb_allow(&parsed.collection, homestead_core::RecordVerb::Update)?
+        {
+            return Err(ApiError(Error::Unauthenticated("sign in first".into())));
+        }
+        let ip = auth::client_ip(&headers);
+        hub.limiter_check(
+            &format!("anon-write:{}:{ip}", parsed.collection),
+            30,
+            std::time::Duration::from_secs(600),
+        )?;
+    }
     let canonical = parsed.full_path();
     let _schema_ver = schema_version(&headers)?;
     let patch = parse_json(&body)?;
@@ -1581,7 +1633,7 @@ async fn dispatch_v1_patch(
 
 async fn dispatch_v1_delete(
     State(hub): State<AppState>,
-    Auth(who): Auth,
+    auth::OptionalAuth(who): auth::OptionalAuth,
     Path(tail): Path<String>,
     Query(q): Query<DeleteRecordQuery>,
     headers: HeaderMap,
@@ -1593,6 +1645,20 @@ async fn dispatch_v1_delete(
         )));
     }
     let parsed = homestead_core::paths::parse_resource_path(tail.trim_matches('/'))?;
+    if who.is_anonymous() {
+        if !hub
+            .store
+            .collection_has_verb_allow(&parsed.collection, homestead_core::RecordVerb::Delete)?
+        {
+            return Err(ApiError(Error::Unauthenticated("sign in first".into())));
+        }
+        let ip = auth::client_ip(&headers);
+        hub.limiter_check(
+            &format!("anon-write:{}:{ip}", parsed.collection),
+            30,
+            std::time::Duration::from_secs(600),
+        )?;
+    }
     let canonical = parsed.full_path();
     let _schema_ver = schema_version(&headers)?;
     let actor = auth::actor_from_headers(&hub, &headers, &who)?;

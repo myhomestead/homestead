@@ -176,6 +176,9 @@ pub struct ActingUser {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Principal {
+    /// Unauthenticated public caller (`anonymous`). Denied by default on every collection
+    /// unless a collection's CEL policy explicitly permits the verb via `allow`.
+    Anonymous,
     /// Isolated server/Console operator (`superusers/{id}`). Never appears in `users`
     /// and bypasses collection/record policies for operator administration.
     Superuser {
@@ -206,6 +209,7 @@ impl Principal {
     /// The resource path recorded as the actor in the change log.
     pub fn path(&self) -> String {
         match self {
+            Principal::Anonymous => "anonymous".to_string(),
             Principal::Superuser { id, .. } => format!("superusers/{id}"),
             Principal::User { id, .. } => format!("users/{id}"),
             Principal::App { id, .. } => format!("apps/{id}"),
@@ -216,11 +220,16 @@ impl Principal {
     /// calling through a delegated client token.
     pub fn acting_person(&self) -> Option<String> {
         match self {
+            Principal::Anonymous => None,
             Principal::Superuser { id, .. } => Some(format!("superusers/{id}")),
             Principal::User { id, .. } => Some(format!("users/{id}")),
             Principal::App { user: Some(u), .. } => Some(u.path.clone()),
             Principal::App { user: None, .. } => None,
         }
+    }
+
+    pub fn is_anonymous(&self) -> bool {
+        matches!(self, Principal::Anonymous)
     }
 
     pub fn is_superuser(&self) -> bool {
@@ -234,6 +243,7 @@ impl Principal {
     /// Whether this caller may read or write a collection at all.
     pub fn can(&self, access: Access, collection: &str) -> bool {
         match self {
+            Principal::Anonymous => false,
             Principal::Superuser { .. } => true,
             Principal::User { .. } => collection != "users" || access == Access::Read,
             Principal::App { scopes, user, .. } => {
@@ -249,6 +259,7 @@ impl Principal {
     /// Owners whose records this caller can see; `None` means all.
     pub fn visible_owners(&self) -> Option<Vec<String>> {
         match self {
+            Principal::Anonymous => Some(Vec::new()),
             Principal::Superuser { .. } => None,
             Principal::User { id, .. } => Some(vec![
                 format!("users/{id}"),
@@ -1370,6 +1381,9 @@ impl Store {
             }
             (Principal::User { .. }, None) => {
                 Some(vec!["*:write".into(), "blobs:write".into(), "schema:read".into()])
+            }
+            (Principal::Anonymous, _) => {
+                return Err(Error::Unauthenticated("authentication required".into()));
             }
         };
 
