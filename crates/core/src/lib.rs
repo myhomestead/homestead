@@ -22,6 +22,7 @@ pub mod grants;
 pub mod groups;
 pub mod hooks;
 pub mod ids;
+pub mod manifest;
 pub mod merge;
 pub mod oauth;
 pub mod oauth_providers;
@@ -65,6 +66,12 @@ pub use hooks::{
     HookTokenMeta, Invocation, InvocationStatus, ListInvocationsParams, OutboxEventContext,
     TokenMode, TransportKind, UpdateActionInput, UpdateHookInput, UpdateWorkerInput, Worker,
     DEFAULT_MAX_TRIGGER_DEPTH, HARD_MAX_TRIGGER_DEPTH,
+};
+pub use manifest::{
+    expand_env_vars, parse_manifest, serialize_manifest_yaml, ApplyBlueprintResult, BlueprintMeta,
+    BlueprintPlan, BlueprintRecord, ConflictKind, DeleteBlueprintResult, ManagedResourceEntry,
+    ManifestV1, MintedCredential, PlanAction, PlanConflict, PlanItem, PlanOptions,
+    SecurityWarning, SiteMount, SiteSpec,
 };
 pub use operations::Operation;
 pub use paths::{

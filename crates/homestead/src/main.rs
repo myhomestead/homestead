@@ -1,4 +1,5 @@
 mod client;
+mod blueprints;
 
 use std::path::PathBuf;
 
@@ -7,8 +8,10 @@ use serde_json::{json, Value};
 
 const HELP: &str = "homestead: single-binary AI-native AEP backend (SQLite + Data UI + OpenAPI + MCP + AI)
 
-Server & Auth:
-  homestead serve [--dir <path>] [--db <path>] [--listen <addr>] [--origin <url>] [--port <n>] [--open]
+Server, Static Hosting & Dev:
+  homestead serve [--dir <path>] [--db <path>] [--listen <addr>] [--origin <url>] [--port <n>] [--public-dir <dir>] [--no-spa-fallback] [--open]
+  homestead dev [--port <n>] [--dir <path>] [--public-dir <dir>] [--typegen <file>] [--open]
+  homestead up [<dir|file|github:owner/repo[@ref]>] [--port <n>] [--dir <path>] [--mount app|root] [--adopt] [--force-conflicts] [--allow-breaking] [--allow-security-changes] [--prune] [--force-delete-data] [--no-serve] [--yes] [--open]
   homestead superuser create --email <email> --password <pw> [--name <display_name>] [--dir <path>] [--db <path>]
   homestead superuser upsert --email <email> --password <pw> [--name <display_name>] [--dir <path>] [--db <path>]
   homestead superuser list [--dir <path>] [--db <path>] [--json]
@@ -16,6 +19,14 @@ Server & Auth:
   homestead status [--json]
   homestead login --hub <url> (--token <token> | --email <email> --password <pw> [--user] | --device [--scopes <s1,s2>] [--name <label>] [--ttl <secs>])
   homestead mcp
+
+Declarative Blueprints (homestead.yaml):
+  homestead apply [-f <path|github:...>] [--dry-run] [--adopt] [--force-conflicts] [--allow-breaking] [--allow-security-changes] [--prune] [--force-delete-data] [--reset-seed] [--mount app|root] [--yes] [--json]
+  homestead export [-o <file>] [--blueprint-id <id>] [--include-seed] [--json]
+  homestead blueprint list [--json]
+  homestead blueprint info <id>
+  homestead blueprint detach <id> <resource>
+  homestead blueprint remove <id> [--prune] [--force-delete-data]
 
 Collections & Data:
   homestead collections [--json]
@@ -159,6 +170,13 @@ async fn main() {
                     | "--status"
                     | "--note"
                     | "--reason"
+                    | "--public-dir"
+                    | "--file"
+                    | "-f"
+                    | "-o"
+                    | "--blueprint-id"
+                    | "--mount"
+                    | "--typegen"
             ) {
                 skip = true;
                 continue;
@@ -199,6 +217,14 @@ async fn main() {
                 .unwrap_or(8787);
             let listen = flag("--listen").unwrap_or_else(|| format!("127.0.0.1:{port}"));
             let origin = flag("--origin").unwrap_or_else(|| format!("http://localhost:{port}"));
+            let public_site = flag("--public-dir").map(|p| {
+                let path = PathBuf::from(&p);
+                if !path.is_dir() {
+                    fail(format!("--public-dir does not exist or is not a directory: {p}"));
+                }
+                homestead_server::StaticSiteConfig::new(path)
+                    .with_spa_fallback(!has("--no-spa-fallback"))
+            });
 
             let listener = tokio::net::TcpListener::bind(&listen)
                 .await
@@ -215,12 +241,20 @@ async fn main() {
                     println!("Superuser ready: {} ({})", su.email, su.path);
                 }
             }
-            let running = homestead_server::serve::start_homestead(&db, listener, &origin)
-                .await
-                .unwrap_or_else(|e| fail(e));
+            let running = homestead_server::serve::start_homestead_with_site(
+                &db,
+                listener,
+                &origin,
+                public_site.clone(),
+            )
+            .await
+            .unwrap_or_else(|e| fail(e));
 
             let console_url = running.console_url();
             println!("Homestead is running!");
+            if let Some(site) = &public_site {
+                println!("  App UI:   {}/ (from {})", running.local, site.dir.display());
+            }
             println!("  Data UI:  {console_url}");
             println!("  AEP API:  {}/v1/", running.local);
             println!("  OpenAPI:  {}/v1/openapi.json", running.local);
@@ -230,7 +264,11 @@ async fn main() {
                 println!("  Setup code: {code}");
             }
             if has("--open") {
-                open_browser(&console_url);
+                if public_site.is_some() {
+                    open_browser(&running.local);
+                } else {
+                    open_browser(&console_url);
+                }
             }
             println!("\nPress Ctrl-C to stop.");
             let _ = tokio::signal::ctrl_c().await;
@@ -1133,6 +1171,520 @@ async fn main() {
                     println!("{}", serde_json::to_string_pretty(&res).unwrap_or_default());
                 }
                 Some(other) => fail(format!("unknown backup subcommand \"{other}\"")),
+            }
+        }
+        "up" => {
+            let target = positional.get(1).map(|s| s.as_str()).unwrap_or(".");
+            let dir = flag("--dir").map(PathBuf::from).unwrap_or_else(default_dir);
+            let data_dir = dir.join("data");
+            let blueprints_cache = dir.join("blueprints");
+            std::fs::create_dir_all(&data_dir).unwrap_or_else(|e| fail(e));
+            std::fs::create_dir_all(&blueprints_cache).unwrap_or_else(|e| fail(e));
+            let db = flag("--db").unwrap_or_else(|| {
+                data_dir
+                    .join("homestead.db")
+                    .to_string_lossy()
+                    .into_owned()
+            });
+
+            let loaded = blueprints::load_blueprint(target, &blueprints_cache).unwrap_or_else(|e| fail(e));
+            let mount_override = flag("--mount")
+                .map(|m| homestead_core::SiteMount::parse(&m).unwrap_or_else(|e| fail(e)));
+            let opts = homestead_core::PlanOptions {
+                adopt: has("--adopt"),
+                force_conflicts: has("--force-conflicts"),
+                allow_breaking: has("--allow-breaking"),
+                allow_security_changes: has("--allow-security-changes"),
+                prune: has("--prune"),
+                force_delete_data: has("--force-delete-data"),
+                reset_seed: has("--reset-seed"),
+                mount_override,
+                source: loaded.source.clone(),
+                resolved_site_dir: loaded
+                    .resolved_site_dir
+                    .as_ref()
+                    .map(|p| p.to_string_lossy().into_owned()),
+            };
+
+            let store = homestead_core::Store::open(&db).unwrap_or_else(|e| fail(e));
+            let plan = store
+                .plan_blueprint(&loaded.manifest, &opts)
+                .unwrap_or_else(|e| fail(e));
+            blueprints::print_plan(&plan);
+
+            if plan.has_blocking_conflicts() {
+                fail(format!(
+                    "{} conflict(s) detected; no changes were written",
+                    plan.conflicts.len()
+                ));
+            }
+
+            let needs_confirm = loaded.is_remote
+                || !plan.external_webhooks.is_empty()
+                || !plan.security_warnings.is_empty()
+                || has("--force-delete-data");
+            if needs_confirm
+                && !has("--yes")
+                && !blueprints::confirm_prompt(&format!("Apply blueprint \"{}\"?", loaded.manifest.blueprint.id))
+            {
+                println!("Cancelled.");
+                return;
+            }
+
+            let applied = store
+                .apply_blueprint(&loaded.manifest, &opts, "cli")
+                .unwrap_or_else(|e| fail(e));
+            blueprints::print_minted_credentials(&applied.minted_credentials);
+            drop(store);
+
+            if has("--no-serve") {
+                println!(
+                    "\nBlueprint \"{}\" applied to {db}.",
+                    applied.blueprint.id
+                );
+                return;
+            }
+
+            let port: u16 = flag("--port")
+                .and_then(|p| p.parse().ok())
+                .unwrap_or(8787);
+            let listen = flag("--listen").unwrap_or_else(|| format!("127.0.0.1:{port}"));
+            let origin = flag("--origin").unwrap_or_else(|| format!("http://localhost:{port}"));
+            let root_site = if applied.blueprint.site_mount == "root" {
+                applied.blueprint.site_dir.as_ref().map(|d| {
+                    homestead_server::StaticSiteConfig::new(d)
+                        .with_spa_fallback(applied.blueprint.site_spa_fallback)
+                        .with_blueprint_id(applied.blueprint.id.clone())
+                })
+            } else {
+                None
+            };
+
+            let listener = tokio::net::TcpListener::bind(&listen)
+                .await
+                .unwrap_or_else(|e| fail(format!("could not listen on {listen}: {e}")));
+            let running = homestead_server::serve::start_homestead_with_site(
+                &db,
+                listener,
+                &origin,
+                root_site.clone(),
+            )
+            .await
+            .unwrap_or_else(|e| fail(e));
+
+            let console_url = running.console_url();
+            println!("\nHomestead is running with blueprint \"{}\"!", applied.blueprint.id);
+            let mut primary_url = console_url.clone();
+            if root_site.is_some() {
+                primary_url = format!("{}/", running.local);
+                println!("  App UI:   {primary_url}");
+            } else if applied.blueprint.site_dir.is_some() {
+                let sub_url = format!(
+                    "http://{}.apps.localhost:{}/",
+                    applied.blueprint.id,
+                    running.addr.port()
+                );
+                primary_url = sub_url.clone();
+                println!("  App UI:   {sub_url} (or {}/apps/{}/)", running.local, applied.blueprint.id);
+            }
+            println!("  Data UI:  {console_url}");
+            println!("  AEP API:  {}/v1/", running.local);
+            println!("  OpenAPI:  {}/v1/openapi.json", running.local);
+            println!("  MCP:      {}/mcp", running.local);
+            println!("  Database: {db}");
+            if let Some(code) = &running.setup_code {
+                println!("  Setup code: {code}");
+            }
+            if has("--open") {
+                open_browser(&primary_url);
+            }
+            println!("\nPress Ctrl-C to stop.");
+            let _ = tokio::signal::ctrl_c().await;
+        }
+        "dev" => {
+            let dir = flag("--dir")
+                .map(PathBuf::from)
+                .unwrap_or_else(|| PathBuf::from(".homestead"));
+            let data_dir = dir.join("data");
+            std::fs::create_dir_all(&data_dir).unwrap_or_else(|e| fail(e));
+            let db = flag("--db").unwrap_or_else(|| {
+                data_dir
+                    .join("homestead.db")
+                    .to_string_lossy()
+                    .into_owned()
+            });
+
+            // Auto-bootstrap a local dev superuser so first-run requires zero copy-pasting.
+            {
+                let store = homestead_core::Store::open(&db).unwrap_or_else(|e| fail(e));
+                if store.needs_setup().unwrap_or(true) {
+                    let su = store
+                        .upsert_superuser(
+                            "dev@localhost",
+                            "homestead-dev-local",
+                            Some("Local Dev"),
+                            "dev",
+                        )
+                        .unwrap_or_else(|e| fail(format!("dev superuser bootstrap failed: {e}")));
+                    println!(
+                        "Dev superuser ready: {} (password: homestead-dev-local)",
+                        su.email
+                    );
+                }
+            }
+
+            let mut public_site = flag("--public-dir").map(|p| {
+                let path = PathBuf::from(&p);
+                if !path.is_dir() {
+                    fail(format!("--public-dir is not a directory: {p}"));
+                }
+                homestead_server::StaticSiteConfig::new(path)
+                    .with_spa_fallback(!has("--no-spa-fallback"))
+            });
+
+            // Auto-apply ./homestead.yaml (or .yml/.json) if present in cwd.
+            let manifest_file = blueprints::find_manifest_file(std::path::Path::new(".")).ok();
+            let mut active_blueprint_id: Option<String> = None;
+            let mut active_blueprint_mount: Option<String> = None;
+            if let Some(mpath) = &manifest_file {
+                let loaded = blueprints::load_blueprint(
+                    &mpath.to_string_lossy(),
+                    &dir.join("blueprints"),
+                )
+                .unwrap_or_else(|e| fail(e));
+                let opts = homestead_core::PlanOptions {
+                    adopt: true,
+                    force_conflicts: true,
+                    allow_security_changes: true,
+                    source: loaded.source.clone(),
+                    resolved_site_dir: loaded
+                        .resolved_site_dir
+                        .as_ref()
+                        .map(|p| p.to_string_lossy().into_owned()),
+                    ..Default::default()
+                };
+                let store = homestead_core::Store::open(&db).unwrap_or_else(|e| fail(e));
+                let applied = store
+                    .apply_blueprint(&loaded.manifest, &opts, "dev")
+                    .unwrap_or_else(|e| fail(e));
+                blueprints::print_plan(&applied.plan);
+                blueprints::print_minted_credentials(&applied.minted_credentials);
+                active_blueprint_id = Some(applied.blueprint.id.clone());
+                active_blueprint_mount = Some(applied.blueprint.site_mount.clone());
+                if public_site.is_none() && applied.blueprint.site_mount == "root" {
+                    if let Some(d) = &applied.blueprint.site_dir {
+                        public_site = Some(
+                            homestead_server::StaticSiteConfig::new(d)
+                                .with_spa_fallback(applied.blueprint.site_spa_fallback)
+                                .with_blueprint_id(applied.blueprint.id.clone()),
+                        );
+                    }
+                }
+            }
+
+            let typegen_out = flag("--typegen").map(PathBuf::from);
+            let write_types = |db_path: &str, out_path: &PathBuf| {
+                if let Ok(st) = homestead_core::Store::open(db_path) {
+                    if let Ok(colls) = st.collections() {
+                        let dts = homestead_server::console::sdk_typescript(&colls);
+                        if let Some(parent) = out_path.parent() {
+                            let _ = std::fs::create_dir_all(parent);
+                        }
+                        if let Err(e) = std::fs::write(out_path, dts) {
+                            eprintln!("typegen warning: {e}");
+                        }
+                    }
+                }
+            };
+            if let Some(out) = &typegen_out {
+                write_types(&db, out);
+                println!("Generated TypeScript types -> {}", out.display());
+            }
+
+            let port: u16 = flag("--port")
+                .and_then(|p| p.parse().ok())
+                .unwrap_or(8787);
+            let listen = flag("--listen").unwrap_or_else(|| format!("127.0.0.1:{port}"));
+            let origin = flag("--origin").unwrap_or_else(|| format!("http://localhost:{port}"));
+
+            let listener = tokio::net::TcpListener::bind(&listen)
+                .await
+                .unwrap_or_else(|e| fail(format!("could not listen on {listen}: {e}")));
+            let running = homestead_server::serve::start_homestead_with_site(
+                &db,
+                listener,
+                &origin,
+                public_site.clone(),
+            )
+            .await
+            .unwrap_or_else(|e| fail(e));
+
+            // Hot-reload homestead.yaml on file changes (non-destructive for non-empty collections).
+            if let Some(watch_path) = manifest_file {
+                let db_clone = db.clone();
+                let cache_clone = dir.join("blueprints");
+                let tg_clone = typegen_out.clone();
+                tokio::spawn(async move {
+                    let mut last_mtime = std::fs::metadata(&watch_path)
+                        .and_then(|m| m.modified())
+                        .ok();
+                    loop {
+                        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+                        let cur_mtime = std::fs::metadata(&watch_path)
+                            .and_then(|m| m.modified())
+                            .ok();
+                        if cur_mtime.is_some() && cur_mtime != last_mtime {
+                            last_mtime = cur_mtime;
+                            match blueprints::load_blueprint(&watch_path.to_string_lossy(), &cache_clone) {
+                                Ok(loaded) => {
+                                    let opts = homestead_core::PlanOptions {
+                                        adopt: true,
+                                        force_conflicts: true,
+                                        allow_security_changes: true,
+                                        source: loaded.source.clone(),
+                                        resolved_site_dir: loaded
+                                            .resolved_site_dir
+                                            .as_ref()
+                                            .map(|p| p.to_string_lossy().into_owned()),
+                                        ..Default::default()
+                                    };
+                                    match homestead_core::Store::open(&db_clone)
+                                        .and_then(|st| st.apply_blueprint(&loaded.manifest, &opts, "dev"))
+                                    {
+                                        Ok(applied) => {
+                                            println!(
+                                                "\n[dev] Hot-applied {}",
+                                                watch_path.display()
+                                            );
+                                            blueprints::print_plan(&applied.plan);
+                                            if let Some(out) = &tg_clone {
+                                                if let Ok(st) =
+                                                    homestead_core::Store::open(&db_clone)
+                                                {
+                                                    if let Ok(colls) = st.collections() {
+                                                        let dts = homestead_server::console::sdk_typescript(&colls);
+                                                        let _ = std::fs::write(out, dts);
+                                                    }
+                                                }
+                                            }
+                                        }
+                                        Err(e) => eprintln!("[dev] Reload blocked: {e}"),
+                                    }
+                                }
+                                Err(e) => eprintln!("[dev] Invalid manifest: {e}"),
+                            }
+                        }
+                    }
+                });
+            }
+
+            let console_url = running.console_url();
+            println!("\nHomestead dev server running!");
+            let mut primary_url = console_url.clone();
+            if public_site.is_some() {
+                primary_url = format!("{}/", running.local);
+                println!("  App UI:   {primary_url}");
+            } else if let (Some(pid), Some(mount)) = (&active_blueprint_id, &active_blueprint_mount) {
+                if mount == "app" {
+                    let sub_url =
+                        format!("http://{pid}.apps.localhost:{}/", running.addr.port());
+                    primary_url = sub_url.clone();
+                    println!("  App UI:   {sub_url} (or {}/apps/{pid}/)", running.local);
+                }
+            }
+            println!("  Data UI:  {console_url}");
+            println!("  AEP API:  {}/v1/", running.local);
+            println!("  MCP:      {}/mcp", running.local);
+            println!("  Database: {db}");
+            if has("--open") {
+                open_browser(&primary_url);
+            }
+            println!("\nWatching for changes. Press Ctrl-C to stop.");
+            let _ = tokio::signal::ctrl_c().await;
+        }
+        "apply" => {
+            let c = client();
+            let target = flag("-f")
+                .or_else(|| flag("--file"))
+                .or_else(|| positional.get(1).map(|s| (*s).clone()))
+                .unwrap_or_else(|| ".".to_string());
+            let cache_dir = default_dir().join("blueprints");
+            std::fs::create_dir_all(&cache_dir).unwrap_or_else(|e| fail(e));
+            let loaded = blueprints::load_blueprint(&target, &cache_dir).unwrap_or_else(|e| fail(e));
+            let mount_override = flag("--mount")
+                .map(|m| homestead_core::SiteMount::parse(&m).unwrap_or_else(|e| fail(e)));
+            let opts = homestead_core::PlanOptions {
+                adopt: has("--adopt"),
+                force_conflicts: has("--force-conflicts"),
+                allow_breaking: has("--allow-breaking"),
+                allow_security_changes: has("--allow-security-changes"),
+                prune: has("--prune"),
+                force_delete_data: has("--force-delete-data"),
+                reset_seed: has("--reset-seed"),
+                mount_override,
+                source: loaded.source.clone(),
+                resolved_site_dir: loaded
+                    .resolved_site_dir
+                    .as_ref()
+                    .map(|p| p.to_string_lossy().into_owned()),
+            };
+
+            let req_body = json!({
+                "manifest": loaded.raw_manifest,
+                "options": opts,
+            });
+            let plan_val = c
+                .call("POST", "v1/blueprints:plan", Some(&req_body))
+                .unwrap_or_else(|e| fail(e));
+            let plan: homestead_core::BlueprintPlan = serde_json::from_value(plan_val.clone())
+                .unwrap_or_else(|e| fail(format!("invalid plan response: {e}")));
+
+            if has("--dry-run") {
+                if has("--json") {
+                    println!("{}", serde_json::to_string_pretty(&plan_val).unwrap_or_default());
+                } else {
+                    blueprints::print_plan(&plan);
+                }
+                if plan.has_blocking_conflicts() {
+                    std::process::exit(1);
+                }
+                return;
+            }
+
+            if !has("--json") {
+                blueprints::print_plan(&plan);
+            }
+            if plan.has_blocking_conflicts() {
+                if has("--json") {
+                    println!("{}", serde_json::to_string_pretty(&plan_val).unwrap_or_default());
+                }
+                fail(format!(
+                    "{} conflict(s) detected; no changes were written",
+                    plan.conflicts.len()
+                ));
+            }
+
+            let needs_confirm = loaded.is_remote
+                || !plan.external_webhooks.is_empty()
+                || !plan.security_warnings.is_empty()
+                || has("--force-delete-data");
+            if needs_confirm
+                && !has("--yes")
+                && !has("--json")
+                && !blueprints::confirm_prompt(&format!("Apply blueprint \"{}\"?", plan.blueprint_id))
+            {
+                println!("Cancelled.");
+                return;
+            }
+
+            let applied_val = c
+                .call("POST", "v1/blueprints:apply", Some(&req_body))
+                .unwrap_or_else(|e| fail(e));
+            if has("--json") {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&applied_val).unwrap_or_default()
+                );
+            } else {
+                let applied: homestead_core::ApplyBlueprintResult =
+                    serde_json::from_value(applied_val).unwrap_or_else(|e| fail(e.to_string()));
+                blueprints::print_minted_credentials(&applied.minted_credentials);
+                println!("\nApplied blueprint \"{}\".", applied.blueprint.id);
+            }
+        }
+        "export" => {
+            let c = client();
+            let mut q = Vec::new();
+            if let Some(pid) = flag("--blueprint-id") {
+                q.push(format!("blueprint_id={}", client::encode_query_value(&pid)));
+            }
+            if has("--include-seed") {
+                q.push("include_seed=true".to_string());
+            }
+            if has("--json") {
+                q.push("format=json".to_string());
+            }
+            let path = if q.is_empty() {
+                "v1/blueprints:export".to_string()
+            } else {
+                format!("v1/blueprints:export?{}", q.join("&"))
+            };
+            let content = c.call_text("GET", &path).unwrap_or_else(|e| fail(e));
+            if let Some(out) = flag("-o").or_else(|| flag("--out")) {
+                std::fs::write(&out, &content).unwrap_or_else(|e| fail(e));
+                println!("Exported manifest -> {out}");
+            } else {
+                print!("{content}");
+            }
+        }
+        "blueprint" => {
+            let c = client();
+            match positional.get(1).map(|s| s.as_str()) {
+                Some("list") | None => {
+                    let res = c.call("GET", "v1/blueprints", None).unwrap_or_else(|e| fail(e));
+                    if has("--json") {
+                        println!("{}", serde_json::to_string_pretty(&res).unwrap_or_default());
+                    } else {
+                        let list = res["results"].as_array().cloned().unwrap_or_default();
+                        if list.is_empty() {
+                            println!("No blueprints installed.");
+                        }
+                        for p in list {
+                            println!(
+                                "{}\t{}\t{}\t{}",
+                                p["id"].as_str().unwrap_or(""),
+                                p["version"].as_str().unwrap_or(""),
+                                p["site_mount"].as_str().unwrap_or("-"),
+                                p["source"].as_str().unwrap_or(""),
+                            );
+                        }
+                    }
+                }
+                Some("info") => {
+                    let id = positional
+                        .get(2)
+                        .unwrap_or_else(|| fail("usage: homestead blueprint info <id>"));
+                    let res = c
+                        .call("GET", &format!("v1/blueprints/{id}"), None)
+                        .unwrap_or_else(|e| fail(e));
+                    println!("{}", serde_json::to_string_pretty(&res).unwrap_or_default());
+                }
+                Some("detach") => {
+                    let id = positional
+                        .get(2)
+                        .unwrap_or_else(|| fail("usage: homestead blueprint detach <id> <resource>"));
+                    let resource = positional
+                        .get(3)
+                        .unwrap_or_else(|| fail("usage: homestead blueprint detach <id> <resource>"));
+                    let res = c
+                        .call(
+                            "POST",
+                            &format!("v1/blueprints/{id}:detach"),
+                            Some(&json!({ "resource": resource })),
+                        )
+                        .unwrap_or_else(|e| fail(e));
+                    println!("{}", serde_json::to_string_pretty(&res).unwrap_or_default());
+                }
+                Some("remove") | Some("delete") => {
+                    let id = positional
+                        .get(2)
+                        .unwrap_or_else(|| fail("usage: homestead blueprint remove <id> [--prune] [--force-delete-data]"));
+                    let mut q = Vec::new();
+                    if has("--prune") {
+                        q.push("prune=true");
+                    }
+                    if has("--force-delete-data") {
+                        q.push("force_delete_data=true");
+                    }
+                    let path = if q.is_empty() {
+                        format!("v1/blueprints/{id}")
+                    } else {
+                        format!("v1/blueprints/{id}?{}", q.join("&"))
+                    };
+                    let res = c.call("DELETE", &path, None).unwrap_or_else(|e| fail(e));
+                    println!("{}", serde_json::to_string_pretty(&res).unwrap_or_default());
+                }
+                Some(other) => fail(format!("unknown blueprint subcommand \"{other}\"")),
             }
         }
         other => fail(format!("unknown command \"{other}\"; run `homestead --help`")),

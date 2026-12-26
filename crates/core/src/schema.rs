@@ -62,6 +62,7 @@ pub const RESERVED_COLLECTION_NAMES: &[&str] = &[
     "search",
     "capabilities",
     "device-authorizations",
+    "blueprints",
 ];
 
 /// Subcollection leaf segments that collide with built-in per-record subroutes.

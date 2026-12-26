@@ -297,6 +297,7 @@ pub(crate) fn ensure_schema(conn: &Connection) -> Result<()> {
     conn.execute_batch(crate::groups::SCHEMA)?;
     conn.execute_batch(crate::grants::SCHEMA)?;
     conn.execute_batch(crate::hooks::SCHEMA)?;
+    conn.execute_batch(crate::manifest::SCHEMA)?;
     migrate_records_for_nesting(conn)?;
     for (table, column, decl) in [
         ("records", "created_by", "TEXT"),

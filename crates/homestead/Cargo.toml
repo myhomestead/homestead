@@ -20,6 +20,8 @@ homestead-server = { version = "0.1.0", path = "../server" }
 serde.workspace = true
 serde_json.workspace = true
 ureq.workspace = true
+flate2.workspace = true
+tar.workspace = true
 tokio = { workspace = true, features = ["rt-multi-thread", "macros", "net", "signal"] }
 
 [dev-dependencies]

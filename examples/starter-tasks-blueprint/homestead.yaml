@@ -1,0 +1,55 @@
+api_version: homestead/v1
+
+blueprint:
+  id: starter-tasks
+  name: Starter Tasks Blueprint
+  version: 0.1.0
+  description: Single-command full-stack task tracker with hosted static UI, MCP agent access, secret field redaction, and approval-gated deletes.
+  license: MIT
+
+site:
+  dir: ./public
+  spa_fallback: true
+  mount: root
+
+collections:
+  tasks:
+    type_name: task
+    prefix: tk
+    description: Tasks shared between your web UI and connected AI agents
+    fields:
+      - { name: title, kind: string, required: true, description: Short task title }
+      - { name: status, kind: enum, values: [todo, doing, done], description: Workflow status }
+      - { name: priority, kind: enum, values: [low, medium, high], description: Task priority }
+      - { name: private_note, kind: string, description: Human-only note automatically redacted from AI agents }
+    policy:
+      default_posture: owner_and_grants
+      delete:
+        require_proposal: "actor.is_agent"
+      fields:
+        private_note:
+          read: "!actor.is_agent"
+          write: "!actor.is_agent"
+
+agents:
+  task-assistant:
+    display_name: Task Assistant
+    scopes:
+      - tasks:write
+
+seed:
+  tasks:
+    - id: tk-welcome
+      title: Explore Homestead Admin Console at /_/
+      status: todo
+      priority: high
+      private_note: "Hidden from AI agents via !actor.is_agent policy"
+    - id: tk-connect-mcp
+      title: Connect Claude Code or Cursor to /mcp
+      status: doing
+      priority: medium
+      private_note: "Agents can create and update tasks, while deletes pause for human approval"
+    - id: tk-ship-app
+      title: Deploy your single-binary full-stack app
+      status: done
+      priority: low

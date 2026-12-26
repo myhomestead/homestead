@@ -31,11 +31,13 @@ pub mod mcp;
 pub mod oauth;
 pub mod openapi;
 pub mod ops;
+pub mod blueprints_api;
 pub mod permissions;
 pub mod preprocess;
 pub mod proposals;
 pub mod search;
 pub mod serve;
+pub mod static_site;
 pub mod sync;
 
 use std::sync::Arc;
@@ -57,6 +59,7 @@ pub use library::{
     LocalActionHandler, LocalActionSpec, LocalAfterChangeHook, LocalBeforeHook, LocalHookContext,
     McpExtension, RecordEvent,
 };
+pub use static_site::StaticSiteConfig;
 
 pub type AppState = Arc<Hub>;
 
@@ -197,6 +200,16 @@ pub fn router_shared(hub: Arc<Hub>) -> Router {
         .route(
             "/v1/invocations/{id}",
             get(hooks_api::get_invocation).post(hooks_api::invocation_method),
+        )
+        .route("/v1/blueprints", get(blueprints_api::list_blueprints))
+        .route("/v1/blueprints:plan", post(blueprints_api::plan_blueprint))
+        .route("/v1/blueprints:apply", post(blueprints_api::apply_blueprint))
+        .route("/v1/blueprints:export", get(blueprints_api::export_blueprint))
+        .route(
+            "/v1/blueprints/{id}",
+            get(blueprints_api::get_blueprint)
+                .delete(blueprints_api::delete_blueprint)
+                .post(blueprints_api::blueprint_method),
         )
         .route(
             "/v1/links",
@@ -462,7 +475,15 @@ fn cors_allowed_origin(hub: &Hub, path: &str, origin: &str) -> Option<HeaderValu
     let allowed = if is_oauth_public {
         homestead_core::oauth::is_loopback_origin(&norm) || norm.starts_with("https://")
     } else if path.starts_with("/v1/") {
+        let is_blueprint_origin = url::Url::parse(&norm)
+            .ok()
+            .and_then(|u| u.host_str().map(str::to_string))
+            .is_some_and(|h| match crate::hosts::classify(&h) {
+                crate::hosts::Host::App(slug) => hub.blueprint_site(slug).is_some(),
+                _ => false,
+            });
         homestead_core::oauth::is_loopback_origin(&norm)
+            || is_blueprint_origin
             || hub
                 .store
                 .has_approved_oauth_origin(&norm)

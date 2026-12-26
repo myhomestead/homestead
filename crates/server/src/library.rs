@@ -840,6 +840,8 @@ pub struct HomesteadBuilder {
     app_method_handlers: Vec<AppMethodHandler>,
     host_fallback: Option<RouterFactory>,
     startup_hooks: Vec<StartupFactory>,
+    public_site: Option<crate::StaticSiteConfig>,
+    blueprint_sites: Vec<(String, crate::StaticSiteConfig)>,
 }
 
 impl HomesteadBuilder {
@@ -971,6 +973,23 @@ impl HomesteadBuilder {
         self
     }
 
+    /// Mounts a root static frontend directory (`/` with optional SPA fallback), placing
+    /// the embedded Admin Console at `/_/`.
+    pub fn with_public_dir(mut self, dir: impl Into<PathBuf>, spa_fallback: bool) -> Self {
+        self.public_site = Some(crate::StaticSiteConfig::new(dir).with_spa_fallback(spa_fallback));
+        self
+    }
+
+    /// Mounts an isolated Blueprint static frontend (`{blueprint_id}.apps.<host>` and sandboxed `/apps/{blueprint_id}/`).
+    pub fn with_blueprint_site(
+        mut self,
+        blueprint_id: impl Into<String>,
+        site: crate::StaticSiteConfig,
+    ) -> Self {
+        self.blueprint_sites.push((blueprint_id.into(), site));
+        self
+    }
+
     /// Constructs the [`Homestead`] instance, applying all presets and wiring extensions.
     pub fn build(self) -> std::result::Result<Homestead, String> {
         let store = match &self.config.db {
@@ -1010,6 +1029,12 @@ impl HomesteadBuilder {
         )?;
         if let Some(allow) = self.config.allow_local_hook_urls {
             hub.hooks.set_allow_local_http_urls(allow);
+        }
+        if let Some(site) = self.public_site {
+            hub.set_public_site(Some(site));
+        }
+        for (id, site) in self.blueprint_sites {
+            hub.set_blueprint_site(id, site);
         }
 
         for (k, v) in self.capabilities {
@@ -1080,6 +1105,8 @@ impl Homestead {
             app_method_handlers: Vec::new(),
             host_fallback: None,
             startup_hooks: Vec::new(),
+            public_site: None,
+            blueprint_sites: Vec::new(),
         }
     }
 

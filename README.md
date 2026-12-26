@@ -88,6 +88,7 @@ See [`examples/expense-approval-agent/`](examples/expense-approval-agent/README.
 | Guide | What's inside |
 | --- | --- |
 | [Flagship Example](examples/expense-approval-agent/README.md) | Runnable end-to-end demo: repeatable setup, MCP reads, proposals, approval rechecks, retry-safe Pull Worker, and activity trail |
+| [Blueprints & Static Hosting](docs/blueprints-and-static-hosting.md) | Declarative `homestead.yaml` Blueprints (`homestead up`, `apply`, `export`, `dev`), conflict safety rules, and `--public-dir` static app hosting |
 | [Getting Started](docs/getting-started.md) | Installing, bootstrapping a superuser, CLI login, SDK setup, and deployment behind HTTPS |
 | [Architecture](docs/architecture.md) | Single-binary Rust architecture: SQLite store, AEP API, real-time SSE, MCP, and AI broker |
 | [Rust Library API](docs/library-api.md) | Embedding Homestead in Rust with `Homestead::builder`, `HomesteadHandle`, local hooks, and local actions |

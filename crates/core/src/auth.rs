@@ -1168,6 +1168,36 @@ impl Store {
         })
     }
 
+    /// Updates an existing app's display_name and granted scopes.
+    pub fn update_app(
+        &self,
+        id: &str,
+        display_name: &str,
+        scopes: Vec<String>,
+    ) -> Result<App> {
+        if display_name.trim().is_empty() {
+            return Err(Error::invalid("an app needs a display_name"));
+        }
+        if !scopes.is_empty() {
+            validate_scopes(&scopes)?;
+        }
+        let existing = self.app(id)?;
+        let conn = self.conn();
+        conn.execute(
+            "UPDATE apps SET display_name = ?2, scopes = ?3 WHERE id = ?1 AND delete_time IS NULL",
+            params![
+                existing.id,
+                display_name.trim(),
+                serde_json::to_string(&scopes).expect("json"),
+            ],
+        )?;
+        Ok(App {
+            display_name: display_name.trim().to_string(),
+            scopes,
+            ..existing
+        })
+    }
+
     pub fn apps(&self) -> Result<Vec<App>> {
         let conn = self.conn();
         let mut stmt = conn.prepare(
