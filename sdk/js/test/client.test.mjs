@@ -80,6 +80,52 @@ test("createClient requires url and prefixes all requests & blob URLs", async ()
   assert.equal(fetch.calls[2].url, "http://localhost:8787/v1/openapi.json");
 });
 
+test("createClient defaults url from browser location and supports cookie-mode writes", async () => {
+  // Same-origin hosted app (`--public-dir` at `/`)
+  const fetch = fakeFetch([
+    [200, { results: [{ path: "posts/p1", title: "Hello" }] }],
+    [200, { path: "waitlist/w1", email: "fan@example.com" }],
+  ]);
+  const sameOrigin = createClient({
+    location: { protocol: "http:", host: "localhost:8787", origin: "http://localhost:8787" },
+    fetch,
+  });
+  assert.equal(sameOrigin.hub, "http://localhost:8787");
+
+  const page = await sameOrigin.collection("posts").list();
+  assert.equal(page.results.length, 1);
+  assert.equal(fetch.calls[0].url, "http://localhost:8787/v1/posts");
+  assert.equal(fetch.calls[0].headers.authorization, undefined);
+
+  await sameOrigin.collection("waitlist").create({ email: "fan@example.com" });
+  assert.equal(fetch.calls[1].url, "http://localhost:8787/v1/waitlist");
+  assert.equal(fetch.calls[1].headers["x-homestead-request"], "1");
+
+  // Subdomain-isolated Blueprint app (`{slug}.apps.localhost` & `{slug}--domain`)
+  const bpLocal = createClient({
+    location: {
+      protocol: "http:",
+      host: "tasks.apps.localhost:8787",
+      origin: "http://tasks.apps.localhost:8787",
+    },
+    fetch,
+  });
+  assert.equal(bpLocal.hub, "http://localhost:8787");
+
+  const bpProd = createClient({
+    location: {
+      protocol: "https:",
+      host: "tasks--myhomestead.example.com",
+      origin: "https://tasks--myhomestead.example.com",
+    },
+    fetch,
+  });
+  assert.equal(bpProd.hub, "https://myhomestead.example.com");
+
+  // Opaque / non-HTTP origin still throws TypeError
+  assert.throws(() => createClient({ location: { origin: "null" }, fetch }), TypeError);
+});
+
 test("collection.iterate streams across AEP-158 page_token pages and honors limit", async () => {
   const fetch = fakeFetch([
     [200, { results: [{ path: "recipes/rp1" }, { path: "recipes/rp2" }], next_page_token: "p2" }],

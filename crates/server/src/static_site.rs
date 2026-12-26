@@ -5,12 +5,14 @@
 //!   so static frontends never need to hardcode `http://localhost:8787` at build time.
 //! - Subdomain-isolated Blueprint apps (`{blueprint}.apps.localhost:8787` or `{blueprint}--domain` via
 //!   [`crate::hosts`]) run on their own browser origin and never receive the Hub's
-//!   `__Host-hs_session` superuser cookie.
+//!   `__Host-hs_admin` superuser cookie.
 //! - Path-mounted Blueprint fallbacks (`/apps/{blueprint}/...`) run with an opaque-origin CSP
 //!   (`sandbox allow-scripts allow-forms allow-popups allow-downloads`) so they also
 //!   cannot access Hub cookies.
 //! - Root `--public-dir` serves the operator's own single-app frontend at `/` while the
-//!   embedded Admin Console remains mounted at `/_/`.
+//!   embedded Admin Console remains mounted at `/_/`. Superuser Console sessions use
+//!   `hs_admin` / `__Host-hs_admin` (paired with `X-Homestead-Console: 1`), isolated from
+//!   the end-user `hs_session` / `__Host-hs_session` cookie used by apps at `/`.
 
 use std::path::{Component, Path, PathBuf};
 use std::time::UNIX_EPOCH;

@@ -27,7 +27,7 @@ fn check_app_scope(who: &Principal, collection: &str, verb: RecordVerb) -> Resul
             }
             Ok(())
         }
-        Principal::Superuser { .. } | Principal::User { .. } => Ok(()),
+        Principal::Anonymous | Principal::Superuser { .. } | Principal::User { .. } => Ok(()),
     }
 }
 
@@ -280,7 +280,7 @@ pub fn note(hub: &Hub, who: &Principal, collection: &str, write: bool) {
             ..
         } => format!("apps/{id} for {}", u.path),
         Principal::App { id, .. } => format!("apps/{id}"),
-        Principal::Superuser { .. } | Principal::User { .. } => return,
+        Principal::Anonymous | Principal::Superuser { .. } | Principal::User { .. } => return,
     };
     let _ = hub.store.log_access(&name, collection, write);
 }

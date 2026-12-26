@@ -28,6 +28,8 @@ const MAX_REF_TRAVERSAL_DEPTH: usize = 2;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ActorKind {
+    /// Unauthenticated public caller (`anonymous`).
+    Anonymous,
     /// Isolated server/Console operator (`superusers/{id}`).
     Superuser,
     /// Built-in application end-user (`users/{id}`).
@@ -45,6 +47,7 @@ pub enum ActorKind {
 impl ActorKind {
     pub fn as_str(self) -> &'static str {
         match self {
+            Self::Anonymous => "anonymous",
             Self::Superuser => "superuser",
             Self::User => "user",
             Self::Person => "person",
@@ -53,6 +56,10 @@ impl ActorKind {
             Self::Share => "share",
         }
     }
+}
+
+fn default_true() -> bool {
+    true
 }
 
 /// Client kind stored on the `apps` table for tokens/clients.
@@ -106,6 +113,8 @@ pub struct ActorContext {
     /// Optional CEL attenuation constraint carried on the caller's token.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub token_constraint: Option<String>,
+    #[serde(default = "default_true")]
+    pub is_authenticated: bool,
     pub is_human: bool,
     pub is_agent: bool,
     #[serde(default)]
@@ -122,6 +131,26 @@ impl ActorContext {
     /// Builds an [`ActorContext`] from a [`Principal`] and server-side agent classification.
     pub fn from_principal(who: &Principal, client_is_agent: bool) -> Self {
         match who {
+            Principal::Anonymous => Self {
+                kind: ActorKind::Anonymous,
+                id: String::new(),
+                path: "anonymous".into(),
+                user: None,
+                client: None,
+                principal: "anonymous".into(),
+                person: None,
+                role: None,
+                groups: Vec::new(),
+                client_groups: Vec::new(),
+                scopes: Vec::new(),
+                token_constraint: None,
+                is_authenticated: false,
+                is_human: false,
+                is_agent: false,
+                is_superuser: false,
+                origin_hook: None,
+                trigger_depth: 0,
+            },
             Principal::Superuser { id, .. } => {
                 let p = format!("superusers/{id}");
                 Self {
@@ -141,6 +170,7 @@ impl ActorContext {
                     client_groups: Vec::new(),
                     scopes: Vec::new(),
                     token_constraint: None,
+                    is_authenticated: true,
                     is_human: true,
                     is_agent: false,
                     is_superuser: true,
@@ -163,6 +193,7 @@ impl ActorContext {
                     client_groups: Vec::new(),
                     scopes: Vec::new(),
                     token_constraint: None,
+                    is_authenticated: true,
                     is_human: true,
                     is_agent: false,
                     is_superuser: false,
@@ -209,6 +240,7 @@ impl ActorContext {
                     client_groups: Vec::new(),
                     scopes: scopes.clone(),
                     token_constraint: cel_constraint.clone(),
+                    is_authenticated: true,
                     is_human: false,
                     is_agent: client_is_agent,
                     is_superuser: false,
@@ -312,7 +344,7 @@ impl ActorContext {
             "role": self.role,
             "groups": self.groups,
             "client_groups": self.client_groups,
-            "is_authenticated": true,
+            "is_authenticated": self.is_authenticated,
             "is_human": self.is_human,
             "is_agent": self.is_agent,
             "is_superuser": self.is_superuser,
@@ -953,6 +985,9 @@ fn eval_default_posture(
     verb: RecordVerb,
     ctx: &PolicyEvalContext<'_>,
 ) -> bool {
+    if !ctx.actor.is_authenticated {
+        return false;
+    }
     let check_owner_or_grant = |target: Option<&Value>| -> bool {
         let Some(obj) = target else {
             return false;
@@ -1894,6 +1929,7 @@ mod tests {
             client_groups: vec!["groups/mcp-bots".into()],
             scopes: vec!["receipts:write".into()],
             token_constraint: None,
+            is_authenticated: true,
             is_human: false,
             is_agent: true,
             is_superuser: false,
@@ -1916,6 +1952,7 @@ mod tests {
             client_groups: vec![],
             scopes: vec![],
             token_constraint: None,
+            is_authenticated: true,
             is_human: true,
             is_agent: false,
             is_superuser: false,

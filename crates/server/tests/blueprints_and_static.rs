@@ -322,3 +322,457 @@ seed:
 
     std::fs::remove_dir_all(&site_dir).ok();
 }
+
+fn extract_cookie_pair(headers: &axum::http::HeaderMap, cookie_name: &str) -> Option<String> {
+    let prefix = format!("{cookie_name}=");
+    for val in headers.get_all(header::SET_COOKIE) {
+        if let Ok(s) = val.to_str() {
+            if let Some(first) = s.split(';').next() {
+                if first.starts_with(&prefix) {
+                    return Some(first.to_string());
+                }
+            }
+        }
+    }
+    None
+}
+
+#[tokio::test]
+async fn admin_console_and_app_user_cookies_are_isolated() {
+    let store = Store::open_in_memory().unwrap();
+    let hub = Hub::new(
+        store,
+        Config {
+            origin: "http://localhost:8787".into(),
+            setup_code: None,
+            sandbox: None,
+            local_key: None,
+        },
+    )
+    .unwrap();
+    let app = router(hub);
+
+    // 1. Bootstrap superuser with set_cookie: true -> sets hs_admin (NOT hs_session)
+    let (st_boot, hdrs_boot, _) = send(
+        &app,
+        "POST",
+        "/v1/superusers:bootstrap",
+        None,
+        &[("x-homestead-console", "1")],
+        Some(json!({
+            "email": "admin@example.com",
+            "password": "admin-password-123",
+            "display_name": "Admin",
+            "set_cookie": true
+        })),
+    )
+    .await;
+    assert_eq!(st_boot, StatusCode::OK);
+    let admin_cookie =
+        extract_cookie_pair(&hdrs_boot, "hs_admin").expect("expected hs_admin Set-Cookie");
+    assert!(
+        extract_cookie_pair(&hdrs_boot, "hs_session").is_none(),
+        "superuser bootstrap must not set end-user hs_session cookie"
+    );
+
+    // 2. Superuser hs_admin cookie does NOT authenticate app requests (without X-Homestead-Console: 1)
+    let (st_app_unauth, _, _) = send(
+        &app,
+        "GET",
+        "/v1/auth/me",
+        None,
+        &[("cookie", &admin_cookie)],
+        None,
+    )
+    .await;
+    assert_eq!(st_app_unauth, StatusCode::UNAUTHORIZED);
+
+    // 3. Superuser hs_admin cookie DOES authenticate Console requests (with X-Homestead-Console: 1)
+    let (st_console_ok, _, body_console) = send(
+        &app,
+        "GET",
+        "/v1/auth/me",
+        None,
+        &[("cookie", &admin_cookie), ("x-homestead-console", "1")],
+        None,
+    )
+    .await;
+    assert_eq!(st_console_ok, StatusCode::OK);
+    let me_console: Value = serde_json::from_slice(&body_console).unwrap();
+    assert_eq!(me_console["is_superuser"], true);
+
+    // 4. Enable open signup from Console using hs_admin cookie, then sign up an end-user
+    let (st_cfg, _, _) = send(
+        &app,
+        "PATCH",
+        "/v1/auth/settings",
+        None,
+        &[
+            ("cookie", &admin_cookie),
+            ("x-homestead-console", "1"),
+            ("x-homestead-request", "1"),
+        ],
+        Some(json!({ "signup_mode": "open" })),
+    )
+    .await;
+    assert_eq!(st_cfg, StatusCode::OK);
+
+    let (st_up, hdrs_up, _) = send(
+        &app,
+        "POST",
+        "/v1/auth:signUp",
+        None,
+        &[],
+        Some(json!({
+            "email": "alice@example.com",
+            "password": "alice-password-123",
+            "display_name": "Alice",
+            "set_cookie": true
+        })),
+    )
+    .await;
+    assert_eq!(st_up, StatusCode::OK);
+    let user_cookie =
+        extract_cookie_pair(&hdrs_up, "hs_session").expect("expected hs_session Set-Cookie");
+    assert!(extract_cookie_pair(&hdrs_up, "hs_admin").is_none());
+
+    // 5. With BOTH cookies present in the browser:
+    //    - `/` sees Alice (`users/...`, not superuser)
+    //    - `/_/` (`X-Homestead-Console: 1`) sees Admin (`superusers/...`, is_superuser=true)
+    let both_cookies = format!("{admin_cookie}; {user_cookie}");
+    let (st_app_me, _, body_app_me) = send(
+        &app,
+        "GET",
+        "/v1/auth/me",
+        None,
+        &[("cookie", &both_cookies)],
+        None,
+    )
+    .await;
+    assert_eq!(st_app_me, StatusCode::OK);
+    let me_app: Value = serde_json::from_slice(&body_app_me).unwrap();
+    assert_eq!(me_app["is_superuser"], false);
+    assert!(me_app["principal"]
+        .as_str()
+        .unwrap()
+        .starts_with("users/"));
+
+    let (st_con_me, _, body_con_me) = send(
+        &app,
+        "GET",
+        "/v1/auth/me",
+        None,
+        &[("cookie", &both_cookies), ("x-homestead-console", "1")],
+        None,
+    )
+    .await;
+    assert_eq!(st_con_me, StatusCode::OK);
+    let me_con: Value = serde_json::from_slice(&body_con_me).unwrap();
+    assert_eq!(me_con["is_superuser"], true);
+
+    // 6. Signing out from the hosted app (`/`) clears hs_session ONLY; Console stays signed in!
+    let (st_so_app, hdrs_so_app, _) = send(
+        &app,
+        "POST",
+        "/v1/auth:signOut",
+        None,
+        &[("cookie", &both_cookies), ("x-homestead-request", "1")],
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(st_so_app, StatusCode::OK);
+    assert!(extract_cookie_pair(&hdrs_so_app, "hs_session").is_some());
+    assert!(extract_cookie_pair(&hdrs_so_app, "hs_admin").is_none());
+
+    let (st_still_admin, _, _) = send(
+        &app,
+        "GET",
+        "/v1/auth/me",
+        None,
+        &[("cookie", &admin_cookie), ("x-homestead-console", "1")],
+        None,
+    )
+    .await;
+    assert_eq!(st_still_admin, StatusCode::OK);
+
+    // 7. Signing out from Console (`/_/`) clears hs_admin and revokes the admin token.
+    let (st_so_con, hdrs_so_con, _) = send(
+        &app,
+        "POST",
+        "/v1/auth:signOut",
+        None,
+        &[
+            ("cookie", &admin_cookie),
+            ("x-homestead-request", "1"),
+            ("x-homestead-console", "1"),
+        ],
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(st_so_con, StatusCode::OK);
+    assert!(extract_cookie_pair(&hdrs_so_con, "hs_admin").is_some());
+
+    let (st_revoked, _, _) = send(
+        &app,
+        "GET",
+        "/v1/auth/me",
+        None,
+        &[("cookie", &admin_cookie), ("x-homestead-console", "1")],
+        None,
+    )
+    .await;
+    assert_eq!(st_revoked, StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
+async fn anonymous_public_cel_policies_are_strictly_opt_in() {
+    let (hub, admin_tok) = setup_admin_hub();
+    let app = router(hub);
+
+    // 1. Create a private collection (default: no anonymous access)
+    let (st, _, _) = send(
+        &app,
+        "POST",
+        "/v1/types",
+        Some(&admin_tok),
+        &[],
+        Some(json!({
+            "name": "private_notes",
+            "fields": [{ "name": "body", "kind": "string", "required": true }]
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    // Even a wildcard "*" grant must NEVER grant access to unauthenticated callers!
+    let (st, _, _) = send(
+        &app,
+        "POST",
+        "/v1/grants",
+        Some(&admin_tok),
+        &[],
+        Some(json!({
+            "subject": "*",
+            "resource": "private_notes",
+            "verbs": ["read", "create"],
+            "effect": "allow"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    let (st, _, _) = send(
+        &app,
+        "POST",
+        "/v1/private_notes?id=n1",
+        Some(&admin_tok),
+        &[],
+        Some(json!({ "body": "top secret" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    // 2. Create a public blog collection with row-level & field-level CEL rules
+    let (st, _, _) = send(
+        &app,
+        "POST",
+        "/v1/types",
+        Some(&admin_tok),
+        &[],
+        Some(json!({
+            "name": "posts",
+            "fields": [
+                { "name": "title", "kind": "string", "required": true },
+                { "name": "published", "kind": "bool", "default": false },
+                { "name": "internal_notes", "kind": "string" }
+            ],
+            "policy": {
+                "read": { "allow": "record.published == true || actor.is_authenticated" },
+                "fields": {
+                    "internal_notes": { "read": "actor.is_authenticated" }
+                }
+            }
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    let (st, _, _) = send(
+        &app,
+        "POST",
+        "/v1/posts?id=p1",
+        Some(&admin_tok),
+        &[],
+        Some(json!({
+            "title": "Hello Public World",
+            "published": true,
+            "internal_notes": "editor-only note"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    let (st, _, _) = send(
+        &app,
+        "POST",
+        "/v1/posts?id=p2",
+        Some(&admin_tok),
+        &[],
+        Some(json!({
+            "title": "Unpublished Draft",
+            "published": false,
+            "internal_notes": "draft secret"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    // 3. Create a public waitlist collection (anonymous create only, private read/update/delete)
+    let (st, _, _) = send(
+        &app,
+        "POST",
+        "/v1/types",
+        Some(&admin_tok),
+        &[],
+        Some(json!({
+            "name": "waitlist",
+            "fields": [{ "name": "email", "kind": "string", "required": true }],
+            "policy": {
+                "create": { "allow": "true" }
+            }
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    // 4. Create a moderated public intake form (anonymous create -> Proposal)
+    let (st, _, _) = send(
+        &app,
+        "POST",
+        "/v1/types",
+        Some(&admin_tok),
+        &[],
+        Some(json!({
+            "name": "submissions",
+            "fields": [{ "name": "message", "kind": "string", "required": true }],
+            "policy": {
+                "create": { "allow": "true", "require_proposal": "true" }
+            }
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    // --- Verify private collections & users stay 401 ---
+    for path in [
+        "/v1/private_notes",
+        "/v1/private_notes/n1",
+        "/v1/users",
+        "/v1/posts/p1/revisions",
+        "/v1/posts/p1/grants",
+        "/v1/waitlist",
+    ] {
+        let (st, _, _) = send(&app, "GET", path, None, &[], None).await;
+        assert_eq!(
+            st,
+            StatusCode::UNAUTHORIZED,
+            "expected 401 on anonymous GET {path}"
+        );
+    }
+
+    // Invalid bearer token must NOT silently degrade to anonymous even on a public collection!
+    let (st_bad_tok, _, _) = send(&app, "GET", "/v1/posts", Some("hsx_invalid_token"), &[], None).await;
+    assert_eq!(st_bad_tok, StatusCode::UNAUTHORIZED);
+
+    // --- Verify public read with row filter + field redaction ---
+    let (st_list, _, body_list) = send(&app, "GET", "/v1/posts", None, &[], None).await;
+    assert_eq!(st_list, StatusCode::OK);
+    let list_json: Value = serde_json::from_slice(&body_list).unwrap();
+    let results = list_json["results"].as_array().unwrap();
+    assert_eq!(results.len(), 1);
+    assert_eq!(results[0]["id"], "p1");
+    assert_eq!(results[0]["title"], "Hello Public World");
+    assert!(
+        results[0].get("internal_notes").is_none(),
+        "internal_notes must be redacted for anonymous readers"
+    );
+
+    let (st_get_pub, _, body_pub) = send(&app, "GET", "/v1/posts/p1", None, &[], None).await;
+    assert_eq!(st_get_pub, StatusCode::OK);
+    let pub_json: Value = serde_json::from_slice(&body_pub).unwrap();
+    assert!(pub_json.get("internal_notes").is_none());
+
+    let (st_get_draft, _, _) = send(&app, "GET", "/v1/posts/p2", None, &[], None).await;
+    assert_eq!(st_get_draft, StatusCode::NOT_FOUND);
+
+    // --- Verify anonymous write (waitlist) + blocked update/delete ---
+    let (st_wl, _, body_wl) = send(
+        &app,
+        "POST",
+        "/v1/waitlist?id=wl1",
+        None,
+        &[],
+        Some(json!({ "email": "fan@example.com" })),
+    )
+    .await;
+    assert_eq!(st_wl, StatusCode::OK);
+    let wl_json: Value = serde_json::from_slice(&body_wl).unwrap();
+    assert_eq!(wl_json["email"], "fan@example.com");
+    assert_eq!(wl_json["owner"], "household");
+
+    let (st_wl_patch, _, _) = send(
+        &app,
+        "PATCH",
+        "/v1/waitlist/wl1",
+        None,
+        &[],
+        Some(json!({ "email": "hacked@example.com" })),
+    )
+    .await;
+    assert_eq!(st_wl_patch, StatusCode::UNAUTHORIZED);
+
+    let (st_wl_del, _, _) = send(&app, "DELETE", "/v1/waitlist/wl1", None, &[], None).await;
+    assert_eq!(st_wl_del, StatusCode::UNAUTHORIZED);
+
+    // --- Verify anonymous submission -> Proposal (`202 Accepted`) ---
+    let (st_sub, _, body_sub) = send(
+        &app,
+        "POST",
+        "/v1/submissions",
+        None,
+        &[],
+        Some(json!({ "message": "Please review my public submission" })),
+    )
+    .await;
+    assert_eq!(st_sub, StatusCode::ACCEPTED);
+    let sub_json: Value = serde_json::from_slice(&body_sub).unwrap();
+    assert_eq!(sub_json["done"], false);
+
+    // Operator sees the anonymous proposal in the inbox
+    let (st_props, _, body_props) =
+        send(&app, "GET", "/v1/proposals", Some(&admin_tok), &[], None).await;
+    assert_eq!(st_props, StatusCode::OK);
+    let props_json: Value = serde_json::from_slice(&body_props).unwrap();
+    let props = props_json["results"].as_array().unwrap();
+    assert!(props.iter().any(|p| p["proposed_by"] == "anonymous"));
+
+    // --- Verify policy simulator supports actor="anonymous" ---
+    let (st_exp, _, body_exp) = send(
+        &app,
+        "POST",
+        "/v1/policies:explain",
+        Some(&admin_tok),
+        &[],
+        Some(json!({
+            "actor": "anonymous",
+            "verb": "read",
+            "resource": "posts/p1"
+        })),
+    )
+    .await;
+    assert_eq!(st_exp, StatusCode::OK);
+    let exp_json: Value = serde_json::from_slice(&body_exp).unwrap();
+    assert_eq!(exp_json["decision"], "allow");
+    assert_eq!(exp_json["redacted_fields"], json!(["internal_notes"]));
+}
+

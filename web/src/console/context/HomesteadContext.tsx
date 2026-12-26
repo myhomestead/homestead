@@ -204,7 +204,7 @@ export function HomesteadProvider({ children }: { children: ReactNode }) {
       try {
         const init = await fetch("/v1/changes", {
           credentials: "same-origin",
-          headers: { "X-Homestead-Request": "1" },
+          headers: { "X-Homestead-Request": "1", "X-Homestead-Console": "1" },
           signal: ctrl.signal,
         });
         if (init.ok) {
@@ -223,7 +223,7 @@ export function HomesteadProvider({ children }: { children: ReactNode }) {
         try {
           const res = await fetch(`/v1/changes?since=${encodeURIComponent(cursor)}&wait=25`, {
             credentials: "same-origin",
-            headers: { "X-Homestead-Request": "1" },
+            headers: { "X-Homestead-Request": "1", "X-Homestead-Console": "1" },
             signal: ctrl.signal,
           });
           if (!res.ok) {

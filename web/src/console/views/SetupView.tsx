@@ -79,6 +79,7 @@ export function SetupView({
             "X-Setup-Code": code.trim(),
             "X-Recovery-Key": recoveryKey.trim(),
             "X-Homestead-Request": "1",
+            "X-Homestead-Console": "1",
           },
           body: JSON.stringify({ folder: folderPath.trim() }),
         });
@@ -91,6 +92,7 @@ export function SetupView({
             "X-Setup-Code": code.trim(),
             "X-Recovery-Key": recoveryKey.trim(),
             "X-Homestead-Request": "1",
+            "X-Homestead-Console": "1",
           },
           body: file,
         });

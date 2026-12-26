@@ -346,7 +346,7 @@ pub(crate) fn recover(hub: &Hub, client_ip: &str, body: &Value) -> ApiResult {
         .log_auth(&person, "session.start_recovery", &person)?;
     if body.get("set_cookie").and_then(Value::as_bool) == Some(true) {
         let token = session.token.clone();
-        return crate::auth::with_cookie(
+        return crate::auth::with_admin_cookie(
             hub,
             &session,
             Some(&token),
@@ -446,10 +446,11 @@ impl std::io::Write for ChannelWriter {
 
 pub async fn download(
     State(hub): State<AppState>,
-    Auth(who): Auth,
+    headers: HeaderMap,
     Path(name_method): Path<String>,
     Query(q): Query<DownloadQuery>,
 ) -> Result<Response, ApiError> {
+    let who = crate::auth::require_admin_read(&hub, &headers)?;
     who.require_admin()?;
     let name = name_method
         .strip_suffix(":download")

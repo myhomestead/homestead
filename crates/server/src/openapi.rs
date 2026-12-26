@@ -12,7 +12,6 @@ use axum::response::IntoResponse;
 use homestead_core::{Action, ActionScope, Collection, ExecutionMode, Field, Hook, Kind, Principal};
 use serde_json::{json, Map, Number, Value};
 
-use crate::auth::Auth;
 use crate::{oauth, ApiResult, AppState};
 
 fn to_pascal_case(raw: &str) -> String {
@@ -2152,9 +2151,9 @@ pub fn build_openapi_with_automation(
 
 pub async fn get_spec(
     State(hub): State<AppState>,
-    Auth(who): Auth,
     headers: HeaderMap,
 ) -> ApiResult {
+    let who = crate::auth::require_read_or_admin_nav(&hub, &headers)?;
     let collections = match &who {
         Principal::App { .. } => hub
             .collections()?

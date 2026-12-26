@@ -329,6 +329,7 @@ fn auto_title(changes: &[ProposalChange]) -> String {
 
 fn can_view_proposal_parts(who: &Principal, target_owner: &str, proposed_by: &str) -> bool {
     match who {
+        Principal::Anonymous => false,
         Principal::Superuser { id, .. } => {
             let my_path = format!("superusers/{id}");
             !target_owner.starts_with("users/")
@@ -374,6 +375,9 @@ fn require_approval_authority_conn(
 ) -> Result<String> {
     let target_owner = proposal.target_owner.as_str();
     match who {
+        Principal::Anonymous => Err(Error::PermissionDenied(
+            "authentication required to decide proposals".into(),
+        )),
         Principal::Superuser { id, .. } => {
             let my_path = format!("superusers/{id}");
             if target_owner.starts_with("users/") {

@@ -189,6 +189,7 @@ fn row_to_operation(r: &rusqlite::Row<'_>) -> rusqlite::Result<OperationRow> {
 
 fn can_view_operation(who: &Principal, op_actor: &str) -> bool {
     match who {
+        Principal::Anonymous => false,
         Principal::Superuser { .. } => true,
         _ => who.path() == op_actor,
     }

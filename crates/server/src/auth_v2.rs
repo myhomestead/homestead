@@ -35,7 +35,10 @@ use homestead_core::{
 use serde::Deserialize;
 use serde_json::{json, Value};
 
-use crate::auth::{raw_token, redirect, require, with_cookie, Auth};
+use crate::auth::{
+    admin_cookie, is_console_request, raw_token, redirect, require, with_admin_cookie, with_cookie,
+    Auth,
+};
 use crate::{ok_json, ApiError, ApiResult, AppState, Hub};
 
 const AUTH_RATE_WINDOW: Duration = Duration::from_secs(600);
@@ -109,8 +112,7 @@ pub async fn update_settings(
 }
 
 /// `GET /v1/auth/me` — Current authenticated principal, groups, and account snapshot.
-pub async fn me(State(hub): State<AppState>, headers: HeaderMap) -> ApiResult {
-    let who = require(&hub, &headers)?;
+pub async fn me(State(hub): State<AppState>, Auth(who): Auth) -> ApiResult {
     let actor = hub.store.actor_context(&who)?;
     let mut body = json!({
         "kind": actor.kind.as_str(),
@@ -120,6 +122,9 @@ pub async fn me(State(hub): State<AppState>, headers: HeaderMap) -> ApiResult {
         "groups": actor.groups,
     });
     match &who {
+        Principal::Anonymous => {
+            return Err(ApiError(Error::Unauthenticated("sign in first".into())));
+        }
         Principal::Superuser { id, .. } => {
             let su = hub.store.get_superuser(id)?;
             body["superuser"] = serde_json::to_value(&su).unwrap_or(Value::Null);
@@ -194,13 +199,17 @@ pub async fn sign_in_with_password(
     }
 }
 
-/// `POST /v1/auth:signOut` — Revokes the active session token and clears the session cookie.
+/// `POST /v1/auth:signOut` — Revokes the active session token and clears the matching session cookie.
 pub async fn sign_out(State(hub): State<AppState>, headers: HeaderMap) -> ApiResult {
-    let _who = require(&hub, &headers)?;
+    let who = require(&hub, &headers)?;
     if let Some(tok) = raw_token(&headers) {
         hub.store.revoke_token(tok)?;
     }
-    with_cookie(&hub, &json!({ "signed_out": true }), None, 0)
+    if is_console_request(&headers) && (admin_cookie(&headers).is_some() || who.is_superuser()) {
+        with_admin_cookie(&hub, &json!({ "signed_out": true }), None, 0)
+    } else {
+        with_cookie(&hub, &json!({ "signed_out": true }), None, 0)
+    }
 }
 
 /// `POST /v1/auth:changePassword` — Changes password for the signed-in user or superuser (`!is_agent`).
@@ -351,7 +360,7 @@ pub async fn bootstrap_superuser(
         "superuser": su,
     });
     if wants_cookie(&body) {
-        with_cookie(&hub, &payload, Some(&issued.token), SESSION_SECONDS)
+        with_admin_cookie(&hub, &payload, Some(&issued.token), SESSION_SECONDS)
     } else {
         ok_json(payload)
     }
@@ -376,7 +385,7 @@ pub async fn sign_in_superuser(
         "superuser": su,
     });
     if wants_cookie(&body) {
-        with_cookie(&hub, &payload, Some(&issued.token), SESSION_SECONDS)
+        with_admin_cookie(&hub, &payload, Some(&issued.token), SESSION_SECONDS)
     } else {
         ok_json(payload)
     }
