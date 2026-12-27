@@ -16,8 +16,9 @@ use std::time::Duration;
 use axum::extract::{Path, Query, State};
 use axum::http::HeaderMap;
 use homestead_core::{
-    CreateHookInput, CreateWorkerInput, Error, ExecutionMode, HookEvent, Invocation,
-    InvocationStatus, ListInvocationsParams, Principal, UpdateHookInput, UpdateWorkerInput, Worker,
+    CreateHookInput, CreateScheduleInput, CreateWorkerInput, Error, ExecutionMode, HookEvent,
+    Invocation, InvocationStatus, ListInvocationsParams, Principal, UpdateHookInput,
+    UpdateScheduleInput, UpdateWorkerInput, Worker,
 };
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -509,3 +510,93 @@ pub async fn invocation_method(
         )))),
     }
 }
+
+// ── Schedules ───────────────────────────────────────────────────────────────
+
+pub async fn list_schedules(State(hub): State<AppState>, Auth(who): Auth) -> ApiResult {
+    require_hook_admin(&hub, &who)?;
+    let results = hub.store.list_schedules()?;
+    ok_json(json!({ "results": results }))
+}
+
+pub async fn create_schedule(
+    State(hub): State<AppState>,
+    Auth(who): Auth,
+    body: axum::body::Bytes,
+) -> ApiResult {
+    require_hook_admin(&hub, &who)?;
+    let val = parse_json(&body)?;
+    let input: CreateScheduleInput = serde_json::from_value(val)
+        .map_err(|e| ApiError(Error::invalid(format!("invalid schedule body: {e}"))))?;
+    let sched = hub.store.create_schedule(input)?;
+    let _ = hub
+        .store
+        .log_auth(&who.path(), "schedule.create", &sched.path);
+    ok_json(sched)
+}
+
+pub async fn get_schedule(
+    State(hub): State<AppState>,
+    Auth(who): Auth,
+    Path(id): Path<String>,
+) -> ApiResult {
+    require_hook_admin(&hub, &who)?;
+    ok_json(hub.store.get_schedule(&id)?)
+}
+
+pub async fn update_schedule(
+    State(hub): State<AppState>,
+    Auth(who): Auth,
+    Path(id): Path<String>,
+    body: axum::body::Bytes,
+) -> ApiResult {
+    require_hook_admin(&hub, &who)?;
+    let val = parse_json(&body)?;
+    let patch: UpdateScheduleInput = serde_json::from_value(val)
+        .map_err(|e| ApiError(Error::invalid(format!("invalid schedule update: {e}"))))?;
+    let sched = hub.store.update_schedule(&id, patch)?;
+    let _ = hub
+        .store
+        .log_auth(&who.path(), "schedule.update", &sched.path);
+    ok_json(sched)
+}
+
+pub async fn delete_schedule(
+    State(hub): State<AppState>,
+    Auth(who): Auth,
+    Path(id): Path<String>,
+) -> ApiResult {
+    require_hook_admin(&hub, &who)?;
+    hub.store.delete_schedule(&id)?;
+    let _ = hub
+        .store
+        .log_auth(&who.path(), "schedule.delete", &format!("schedules/{id}"));
+    ok_json(json!({ "deleted": true }))
+}
+
+/// Handles `POST /v1/schedules/{id}:trigger` (manually fires a schedule immediately).
+pub async fn schedule_method(
+    State(hub): State<AppState>,
+    Path(id_method): Path<String>,
+    headers: HeaderMap,
+) -> ApiResult {
+    let Some((id, method)) = id_method.split_once(':') else {
+        return Err(ApiError(Error::invalid(format!(
+            "POST /v1/schedules/{id_method} needs a method, such as :trigger"
+        ))));
+    };
+    if method != "trigger" {
+        return Err(ApiError(Error::NotFound(format!(
+            "no method named \"{method}\" on schedules"
+        ))));
+    }
+    let who = require(&hub, &headers)?;
+    require_hook_admin(&hub, &who)?;
+    let actor = hub.store.actor_context(&who)?;
+    let inv = hub.store.trigger_schedule(id, &actor)?;
+    let _ = hub
+        .store
+        .log_auth(&who.path(), "schedule.trigger", &format!("schedules/{id}"));
+    ok_json(inv)
+}
+

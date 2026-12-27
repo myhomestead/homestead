@@ -316,6 +316,8 @@ pub(crate) fn ensure_schema(conn: &Connection) -> Result<()> {
         ("collections", "parent", "TEXT"),
         ("collections", "policy", "TEXT"),
         ("apps", "client_kind", "TEXT NOT NULL DEFAULT 'app'"),
+        ("hooks", "ai_config_json", "TEXT"),
+        ("actions", "ai_config_json", "TEXT"),
     ] {
         add_column(conn, table, column, decl)?;
     }

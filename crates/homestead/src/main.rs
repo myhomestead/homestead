@@ -51,13 +51,16 @@ Lifecycle Hooks, Actions & Workers:
   homestead worker list [--json]
   homestead worker rotate-token <id>
   homestead worker delete <id>
-  homestead hook create --collection <name> --event <ev> (--worker <id> | --url <url>) [--id <id>] [--priority <n>] [--secret <sec>] [--filter-cel <cel>] [--failure-policy fail_closed|fail_open] [--token-mode none|scoped|delegated_actor] [--scopes <s1,s2>]
+  homestead hook create --collection <name> --event <ev> (--worker <id> | --url <url> | --ai-prompt <text>) [--id <id>] [--priority <n>] [--secret <sec>] [--filter-cel <cel>] [--failure-policy fail_closed|fail_open] [--token-mode none|scoped|delegated_actor] [--scopes <s1,s2>] [--ai-tier fast|smart|vision] [--ai-mode output|mutate|propose|record_create] [--ai-target-collection <col>] [--ai-schema <json>]
   homestead hook list [--collection <name>] [--event <ev>] [--json]
   homestead hook enable <id> | disable <id> | delete <id>
-  homestead action create --name <name> --scope collection|record|global [--collection <name>] (--worker <id> | --url <url>) [--id <id>] [--mode sync|async] [--allow-cel <cel>] [--require-proposal-cel <cel>] [--input-schema <json>] [--description <text>]
+  homestead action create --name <name> --scope collection|record|global [--collection <name>] (--worker <id> | --url <url> | --ai-prompt <text>) [--id <id>] [--mode sync|async] [--allow-cel <cel>] [--require-proposal-cel <cel>] [--input-schema <json>] [--description <text>] [--ai-tier fast|smart|vision] [--ai-schema <json>]
   homestead action list [--collection <name>] [--json]
   homestead action invoke (<id> | <collection>:<name> | <collection>/<id>:<name>) [--input <json>]
   homestead action delete <id>
+  homestead schedule create --cron <expr> (--action <id> | --worker <id> | --url <url> | --ai-prompt <text>) [--id <id>] [--name <display_name>] [--description <text>] [--input <json>] [--secret <sec>] [--ai-tier fast|smart|vision] [--ai-mode output|propose|record_create] [--ai-target-collection <col>] [--ai-schema <json>]
+  homestead schedule list [--json]
+  homestead schedule enable <id> | disable <id> | trigger <id> | delete <id>
   homestead invocation list [--status <st>] [--worker <id>] [--collection <name>] [--limit <n>] [--json]
   homestead invocation get <id>
   homestead invocation replay <id>
@@ -897,12 +900,15 @@ async fn main() {
                     let event = flag("--event").unwrap_or_else(|| fail("--event is required"));
                     let worker_id = flag("--worker");
                     let http_url = flag("--url");
+                    let ai_prompt = flag("--ai-prompt");
                     let transport = if worker_id.is_some() {
                         "pull"
                     } else if http_url.is_some() {
                         "http"
+                    } else if ai_prompt.is_some() {
+                        "ai"
                     } else {
-                        fail("either --worker <id> or --url <url> is required")
+                        fail("one of --worker <id>, --url <url>, or --ai-prompt <text> is required")
                     };
                     let mut body = json!({
                         "collection": collection,
@@ -917,6 +923,22 @@ async fn main() {
                     }
                     if let Some(u) = http_url {
                         body["http_url"] = json!(u);
+                    }
+                    if let Some(prompt) = ai_prompt {
+                        let mut ai_cfg = json!({
+                            "prompt": prompt,
+                            "tier": flag("--ai-tier").unwrap_or_else(|| "fast".into()),
+                            "mode": flag("--ai-mode").unwrap_or_else(|| "output".into()),
+                        });
+                        if let Some(tc) = flag("--ai-target-collection") {
+                            ai_cfg["target_collection"] = json!(tc);
+                        }
+                        if let Some(raw_schema) = flag("--ai-schema") {
+                            let parsed: Value = serde_json::from_str(&raw_schema)
+                                .unwrap_or_else(|e| fail(format!("invalid --ai-schema JSON: {e}")));
+                            ai_cfg["output_schema"] = parsed;
+                        }
+                        body["ai_config"] = ai_cfg;
                     }
                     if let Some(s) = flag("--secret") {
                         body["http_secret"] = json!(s);
@@ -1004,12 +1026,15 @@ async fn main() {
                     let scope = flag("--scope").unwrap_or_else(|| "collection".into());
                     let worker_id = flag("--worker");
                     let http_url = flag("--url");
+                    let ai_prompt = flag("--ai-prompt");
                     let transport = if worker_id.is_some() {
                         "pull"
                     } else if http_url.is_some() {
                         "http"
+                    } else if ai_prompt.is_some() {
+                        "ai"
                     } else {
-                        fail("either --worker <id> or --url <url> is required")
+                        fail("one of --worker <id>, --url <url>, or --ai-prompt <text> is required")
                     };
                     let mut body = json!({
                         "name": name,
@@ -1029,6 +1054,19 @@ async fn main() {
                     }
                     if let Some(u) = http_url {
                         body["http_url"] = json!(u);
+                    }
+                    if let Some(prompt) = ai_prompt {
+                        let mut ai_cfg = json!({
+                            "prompt": prompt,
+                            "tier": flag("--ai-tier").unwrap_or_else(|| "fast".into()),
+                            "mode": "output",
+                        });
+                        if let Some(raw_schema) = flag("--ai-schema") {
+                            let parsed: Value = serde_json::from_str(&raw_schema)
+                                .unwrap_or_else(|e| fail(format!("invalid --ai-schema JSON: {e}")));
+                            ai_cfg["output_schema"] = parsed;
+                        }
+                        body["ai_config"] = ai_cfg;
                     }
                     if let Some(s) = flag("--secret") {
                         body["http_secret"] = json!(s);
@@ -1094,6 +1132,123 @@ async fn main() {
                     println!("{}", serde_json::to_string_pretty(&res).unwrap_or_default());
                 }
                 Some(other) => fail(format!("unknown action subcommand \"{other}\"")),
+            }
+        }
+        "schedule" => {
+            let c = client();
+            match positional.get(1).map(|s| s.as_str()) {
+                Some("create") => {
+                    let cron = flag("--cron").unwrap_or_else(|| fail("--cron is required"));
+                    let action_id = flag("--action");
+                    let worker_id = flag("--worker");
+                    let http_url = flag("--url");
+                    let ai_prompt = flag("--ai-prompt");
+                    let target_kind = if action_id.is_some() {
+                        "action"
+                    } else if worker_id.is_some() {
+                        "worker"
+                    } else if http_url.is_some() {
+                        "http"
+                    } else if ai_prompt.is_some() {
+                        "ai"
+                    } else {
+                        fail("one of --action <id>, --worker <id>, --url <url>, or --ai-prompt <text> is required")
+                    };
+                    let mut body = json!({
+                        "cron_expr": cron,
+                        "target_kind": target_kind,
+                    });
+                    if let Some(id) = flag("--id") {
+                        body["id"] = json!(id);
+                    }
+                    if let Some(name) = flag("--name") {
+                        body["display_name"] = json!(name);
+                    }
+                    if let Some(desc) = flag("--description") {
+                        body["description"] = json!(desc);
+                    }
+                    if let Some(a) = action_id {
+                        body["action_id"] = json!(a);
+                    }
+                    if let Some(w) = worker_id {
+                        body["worker_id"] = json!(w);
+                    }
+                    if let Some(u) = http_url {
+                        body["http_url"] = json!(u);
+                    }
+                    if let Some(sec) = flag("--secret") {
+                        body["http_secret"] = json!(sec);
+                    }
+                    if let Some(raw_input) = flag("--input") {
+                        let parsed: Value = serde_json::from_str(&raw_input)
+                            .unwrap_or_else(|e| fail(format!("invalid --input JSON: {e}")));
+                        body["input"] = parsed;
+                    }
+                    if let Some(prompt) = ai_prompt {
+                        let mut ai_cfg = json!({
+                            "prompt": prompt,
+                            "tier": flag("--ai-tier").unwrap_or_else(|| "fast".into()),
+                            "mode": flag("--ai-mode").unwrap_or_else(|| "output".into()),
+                        });
+                        if let Some(tc) = flag("--ai-target-collection") {
+                            ai_cfg["target_collection"] = json!(tc);
+                        }
+                        if let Some(raw_schema) = flag("--ai-schema") {
+                            let parsed: Value = serde_json::from_str(&raw_schema)
+                                .unwrap_or_else(|e| fail(format!("invalid --ai-schema JSON: {e}")));
+                            ai_cfg["output_schema"] = parsed;
+                        }
+                        body["ai_config"] = ai_cfg;
+                    }
+                    let res = c.call("POST", "v1/schedules", Some(&body)).unwrap_or_else(|e| fail(e));
+                    println!("{}", serde_json::to_string_pretty(&res).unwrap_or_default());
+                }
+                Some("list") | None => {
+                    let res = c.call("GET", "v1/schedules", None).unwrap_or_else(|e| fail(e));
+                    if has("--json") {
+                        println!("{}", serde_json::to_string_pretty(&res).unwrap_or_default());
+                    } else {
+                        for s in res["results"].as_array().cloned().unwrap_or_default() {
+                            println!(
+                                "{}\t{}\t{}\tenabled={}\tnext={}",
+                                s["id"].as_str().unwrap_or(""),
+                                s["cron_expr"].as_str().unwrap_or(""),
+                                s["target_kind"].as_str().unwrap_or(""),
+                                s["enabled"].as_bool().unwrap_or(true),
+                                s["next_run_time"].as_str().unwrap_or("-")
+                            );
+                        }
+                    }
+                }
+                Some("enable") | Some("disable") => {
+                    let enabled = positional.get(1).map(|s| s.as_str()) == Some("enable");
+                    let id = positional
+                        .get(2)
+                        .unwrap_or_else(|| fail("usage: homestead schedule <enable|disable> <id>"));
+                    let res = c
+                        .call("PATCH", &format!("v1/schedules/{id}"), Some(&json!({ "enabled": enabled })))
+                        .unwrap_or_else(|e| fail(e));
+                    println!("{}", serde_json::to_string_pretty(&res).unwrap_or_default());
+                }
+                Some("trigger") => {
+                    let id = positional
+                        .get(2)
+                        .unwrap_or_else(|| fail("usage: homestead schedule trigger <id>"));
+                    let res = c
+                        .call("POST", &format!("v1/schedules/{id}:trigger"), Some(&json!({})))
+                        .unwrap_or_else(|e| fail(e));
+                    println!("{}", serde_json::to_string_pretty(&res).unwrap_or_default());
+                }
+                Some("delete") => {
+                    let id = positional
+                        .get(2)
+                        .unwrap_or_else(|| fail("usage: homestead schedule delete <id>"));
+                    let res = c
+                        .call("DELETE", &format!("v1/schedules/{id}"), None)
+                        .unwrap_or_else(|e| fail(e));
+                    println!("{}", serde_json::to_string_pretty(&res).unwrap_or_default());
+                }
+                Some(other) => fail(format!("unknown schedule subcommand \"{other}\"")),
             }
         }
         "invocation" => {

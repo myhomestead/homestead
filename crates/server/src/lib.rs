@@ -124,6 +124,11 @@ pub fn router_shared(hub: Arc<Hub>) -> Router {
         .route("/v1/homestead/ai-settings:test", post(ai::test_settings))
         .route("/v1/ai/capabilities", get(ai::get_capabilities))
         .route("/v1/ai:generate", post(ai::post_generate))
+        .route("/v1/ai/openai/v1/models", get(ai::openai_list_models))
+        .route(
+            "/v1/ai/openai/v1/chat/completions",
+            post(ai::openai_chat_completions),
+        )
         .route("/v1/search", get(search_records))
         .route("/v1/search:reindex", post(reindex_search))
         .route("/v1/operations", get(proposals::list_operations))
@@ -195,6 +200,17 @@ pub fn router_shared(hub: Arc<Hub>) -> Router {
                 .patch(actions_api::update_action)
                 .delete(actions_api::delete_action)
                 .post(actions_api::action_method),
+        )
+        .route(
+            "/v1/schedules",
+            get(hooks_api::list_schedules).post(hooks_api::create_schedule),
+        )
+        .route(
+            "/v1/schedules/{id}",
+            get(hooks_api::get_schedule)
+                .patch(hooks_api::update_schedule)
+                .delete(hooks_api::delete_schedule)
+                .post(hooks_api::schedule_method),
         )
         .route("/v1/invocations", get(hooks_api::list_invocations))
         .route(
@@ -460,6 +476,8 @@ async fn capabilities(State(hub): State<AppState>) -> ApiResult {
         "realtime": true,
         "hooks": true,
         "actions": true,
+        "schedules": true,
+        "openai_proxy": true,
     });
     if let Some(map) = features.as_object_mut() {
         for (k, v) in hub.extensions.capabilities_snapshot() {

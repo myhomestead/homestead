@@ -2188,6 +2188,7 @@ pub async fn get_spec(
             http_url: None,
             has_http_secret: false,
             http_headers: Default::default(),
+            ai_config: None,
             timeout_ms: 15_000,
             max_attempts: 1,
             allow_cel: s.allow_cel.clone(),

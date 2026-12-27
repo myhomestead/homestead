@@ -263,6 +263,7 @@ impl Store {
             )));
         }
         let now = timefmt::now();
+        let mut proposal_outbox = Vec::new();
         if let Some(prop_id) = row.proposal_id.as_deref() {
             let changed = tx.execute(
                 "UPDATE proposals
@@ -279,6 +280,15 @@ impl Store {
                     "update",
                     &now,
                 )?;
+                if let Ok(cancelled_prop) = crate::proposals::get_proposal_row_conn(&tx, prop_id) {
+                    let decider_actor = crate::policy::ActorContext::from_principal(who, false);
+                    proposal_outbox.extend(crate::hooks::enqueue_proposal_hooks_on_tx(
+                        &tx,
+                        crate::hooks::HookEvent::AfterProposalDecide,
+                        &cancelled_prop,
+                        &decider_actor,
+                    )?);
+                }
             }
         }
         let err = problem_error(
@@ -290,6 +300,9 @@ impl Store {
         tx.commit()?;
         drop(conn);
         self.notify_latest_change();
+        if !proposal_outbox.is_empty() {
+            self.notify_outbox_invocations(&proposal_outbox);
+        }
         Ok(updated)
     }
 }

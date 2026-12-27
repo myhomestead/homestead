@@ -25,9 +25,10 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
 use crate::hooks::{
-    ActionScope, CreateActionInput, CreateHookInput, CreateWorkerInput, ExecutionMode,
-    FailurePolicy, HookEvent, TokenMode, TransportKind, UpdateActionInput, UpdateHookInput,
-    UpdateWorkerInput,
+    validate_cron_expr, ActionScope, AiHandlerConfig, CreateActionInput, CreateHookInput,
+    CreateScheduleInput, CreateWorkerInput, ExecutionMode, FailurePolicy, HookEvent,
+    ScheduleTargetKind, TokenMode, TransportKind, UpdateActionInput, UpdateHookInput,
+    UpdateScheduleInput, UpdateWorkerInput,
 };
 use crate::policy::{ClientKind, CollectionPolicy};
 use crate::schema::{self, Collection, Field, Kind};
@@ -109,6 +110,8 @@ pub struct ManifestV1 {
     pub hooks: BTreeMap<String, HookManifest>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub actions: BTreeMap<String, ActionManifest>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub schedules: BTreeMap<String, ScheduleManifest>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub mcp_prompts: BTreeMap<String, McpPromptManifest>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -285,6 +288,8 @@ pub struct HookManifest {
     pub http_secret: Option<String>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub http_headers: BTreeMap<String, String>,
+    #[serde(default, alias = "ai_config", skip_serializing_if = "Option::is_none")]
+    pub ai: Option<AiHandlerConfig>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub timeout_ms: Option<i64>,
     #[serde(default)]
@@ -332,6 +337,8 @@ pub struct ActionManifest {
     pub http_secret: Option<String>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub http_headers: BTreeMap<String, String>,
+    #[serde(default, alias = "ai_config", skip_serializing_if = "Option::is_none")]
+    pub ai: Option<AiHandlerConfig>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub timeout_ms: Option<i64>,
     #[serde(default = "default_action_max_attempts")]
@@ -346,6 +353,52 @@ pub struct ActionManifest {
     pub token_mode: TokenMode,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub token_scopes: Vec<String>,
+}
+
+/// Declarative cron schedule entry in `homestead.yaml` (`schedules:`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ScheduleManifest {
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub display_name: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub description: String,
+    #[serde(alias = "cron")]
+    pub cron_expr: String,
+    #[serde(default = "default_utc_tz")]
+    pub timezone: String,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default, alias = "action_id", skip_serializing_if = "Option::is_none")]
+    pub action: Option<String>,
+    #[serde(default, alias = "worker_id", skip_serializing_if = "Option::is_none")]
+    pub worker: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub http_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub http_secret: Option<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub http_headers: BTreeMap<String, String>,
+    #[serde(default, alias = "ai_config", skip_serializing_if = "Option::is_none")]
+    pub ai: Option<AiHandlerConfig>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeout_ms: Option<i64>,
+    #[serde(default = "default_action_max_attempts")]
+    pub max_attempts: i64,
+    #[serde(default = "default_schedule_token_mode")]
+    pub token_mode: TokenMode,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub token_scopes: Vec<String>,
+}
+
+fn default_utc_tz() -> String {
+    "UTC".to_string()
+}
+
+fn default_schedule_token_mode() -> TokenMode {
+    TokenMode::Scoped
 }
 
 /// Stored metadata for one managed resource owned by an installed blueprint.
@@ -567,28 +620,39 @@ fn validate_manifest_structure(m: &ManifestV1) -> Result<()> {
     ids::validate(&m.blueprint.id).map_err(|e| Error::invalid(format!("invalid blueprint.id: {e}")))?;
     for (id, hook) in &m.hooks {
         ids::validate(id).map_err(|e| Error::invalid(format!("invalid hook id \"{id}\": {e}")))?;
-        if hook.worker.is_none() && hook.http_url.is_none() {
+        let count = usize::from(hook.worker.is_some())
+            + usize::from(hook.http_url.is_some())
+            + usize::from(hook.ai.is_some());
+        if count != 1 {
             return Err(Error::invalid(format!(
-                "hooks/{id} must specify either `worker` or `http_url`"
-            )));
-        }
-        if hook.worker.is_some() && hook.http_url.is_some() {
-            return Err(Error::invalid(format!(
-                "hooks/{id} cannot specify both `worker` and `http_url`"
+                "hooks/{id} must specify exactly one of `worker`, `http_url`, or `ai`"
             )));
         }
     }
     for (id, action) in &m.actions {
         ids::validate(id)
             .map_err(|e| Error::invalid(format!("invalid action id \"{id}\": {e}")))?;
-        if action.worker.is_none() && action.http_url.is_none() {
+        let count = usize::from(action.worker.is_some())
+            + usize::from(action.http_url.is_some())
+            + usize::from(action.ai.is_some());
+        if count != 1 {
             return Err(Error::invalid(format!(
-                "actions/{id} must specify either `worker` or `http_url`"
+                "actions/{id} must specify exactly one of `worker`, `http_url`, or `ai`"
             )));
         }
-        if action.worker.is_some() && action.http_url.is_some() {
+    }
+    for (id, sched) in &m.schedules {
+        ids::validate(id)
+            .map_err(|e| Error::invalid(format!("invalid schedule id \"{id}\": {e}")))?;
+        validate_cron_expr(&sched.cron_expr)
+            .map_err(|e| Error::invalid(format!("schedules/{id}: {e}")))?;
+        let count = usize::from(sched.action.is_some())
+            + usize::from(sched.worker.is_some())
+            + usize::from(sched.http_url.is_some())
+            + usize::from(sched.ai.is_some());
+        if count != 1 {
             return Err(Error::invalid(format!(
-                "actions/{id} cannot specify both `worker` and `http_url`"
+                "schedules/{id} must specify exactly one of `action`, `worker`, `http_url`, or `ai`"
             )));
         }
     }
@@ -771,7 +835,13 @@ pub fn render_mcp_prompt(prompt: &McpPrompt, args: &Value) -> Result<Value> {
 }
 
 fn hook_hash(h: &HookManifest) -> String {
-    let transport = if h.worker.is_some() { "pull" } else { "http" };
+    let transport = if h.worker.is_some() {
+        "pull"
+    } else if h.ai.is_some() {
+        "ai"
+    } else {
+        "http"
+    };
     canonical_hash(&json!({
         "display_name": h.display_name.trim(),
         "description": h.description.trim(),
@@ -784,6 +854,7 @@ fn hook_hash(h: &HookManifest) -> String {
         "worker": h.worker,
         "http_url": h.http_url,
         "http_headers": h.http_headers,
+        "ai": h.ai,
         "timeout_ms": h.timeout_ms,
         "failure_policy": h.failure_policy.as_str(),
         "max_attempts": h.max_attempts,
@@ -811,6 +882,7 @@ fn live_hook_hash(h: &crate::Hook) -> String {
         "worker": h.worker_id,
         "http_url": h.http_url,
         "http_headers": h.http_headers,
+        "ai": h.ai_config,
         "timeout_ms": Some(h.timeout_ms),
         "failure_policy": h.failure_policy.as_str(),
         "max_attempts": h.max_attempts,
@@ -824,7 +896,13 @@ fn live_hook_hash(h: &crate::Hook) -> String {
 }
 
 fn action_hash(a: &ActionManifest) -> String {
-    let transport = if a.worker.is_some() { "pull" } else { "http" };
+    let transport = if a.worker.is_some() {
+        "pull"
+    } else if a.ai.is_some() {
+        "ai"
+    } else {
+        "http"
+    };
     canonical_hash(&json!({
         "name": a.name,
         "scope": a.scope.as_str(),
@@ -839,6 +917,7 @@ fn action_hash(a: &ActionManifest) -> String {
         "worker": a.worker,
         "http_url": a.http_url,
         "http_headers": a.http_headers,
+        "ai": a.ai,
         "timeout_ms": a.timeout_ms,
         "max_attempts": a.max_attempts,
         "allow_cel": a.allow_cel,
@@ -864,6 +943,7 @@ fn live_action_hash(a: &crate::Action) -> String {
         "worker": a.worker_id,
         "http_url": a.http_url,
         "http_headers": a.http_headers,
+        "ai": a.ai_config,
         "timeout_ms": Some(a.timeout_ms),
         "max_attempts": a.max_attempts,
         "allow_cel": a.allow_cel,
@@ -871,6 +951,60 @@ fn live_action_hash(a: &crate::Action) -> String {
         "expose_mcp": a.expose_mcp,
         "token_mode": a.token_mode.as_str(),
         "token_scopes": a.token_scopes,
+    }))
+}
+
+fn schedule_target_kind(s: &ScheduleManifest) -> ScheduleTargetKind {
+    if s.action.is_some() {
+        ScheduleTargetKind::Action
+    } else if s.worker.is_some() {
+        ScheduleTargetKind::Worker
+    } else if s.ai.is_some() {
+        ScheduleTargetKind::Ai
+    } else {
+        ScheduleTargetKind::Http
+    }
+}
+
+fn schedule_hash(s: &ScheduleManifest) -> String {
+    canonical_hash(&json!({
+        "display_name": s.display_name.trim(),
+        "description": s.description.trim(),
+        "cron_expr": s.cron_expr.trim(),
+        "timezone": s.timezone.trim(),
+        "enabled": s.enabled,
+        "target_kind": schedule_target_kind(s).as_str(),
+        "action": s.action.as_deref().map(|a| a.strip_prefix("actions/").unwrap_or(a)),
+        "worker": s.worker.as_deref().map(|w| w.strip_prefix("workers/").unwrap_or(w)),
+        "http_url": s.http_url,
+        "http_headers": s.http_headers,
+        "ai": s.ai,
+        "input": s.input.clone().unwrap_or_else(|| json!({})),
+        "timeout_ms": s.timeout_ms.unwrap_or(crate::hooks::DEFAULT_AFTER_TIMEOUT_MS),
+        "max_attempts": s.max_attempts,
+        "token_mode": s.token_mode.as_str(),
+        "token_scopes": s.token_scopes,
+    }))
+}
+
+fn live_schedule_hash(s: &crate::Schedule) -> String {
+    canonical_hash(&json!({
+        "display_name": s.display_name.trim(),
+        "description": s.description.trim(),
+        "cron_expr": s.cron_expr.trim(),
+        "timezone": s.timezone.trim(),
+        "enabled": s.enabled,
+        "target_kind": s.target_kind.as_str(),
+        "action": s.action_id,
+        "worker": s.worker_id,
+        "http_url": s.http_url,
+        "http_headers": s.http_headers,
+        "ai": s.ai_config,
+        "input": s.input,
+        "timeout_ms": s.timeout_ms,
+        "max_attempts": s.max_attempts,
+        "token_mode": s.token_mode.as_str(),
+        "token_scopes": s.token_scopes,
     }))
 }
 
@@ -1678,7 +1812,12 @@ impl Store {
 
         // 5. Hooks
         for (id, spec) in &manifest.hooks {
-            if spec.collection != "*" && !planned_collection_names.contains(&spec.collection) {
+            let allow_proposals_coll =
+                spec.event.is_proposal_event() && spec.collection == "proposals";
+            if spec.collection != "*"
+                && !allow_proposals_coll
+                && !planned_collection_names.contains(&spec.collection)
+            {
                 return Err(Error::invalid(format!(
                     "hooks/{id} references unknown collection \"{}\"",
                     spec.collection
@@ -1753,7 +1892,13 @@ impl Store {
         }
 
         // 6. Actions
+        let mut planned_actions: HashSet<String> = self
+            .list_actions(None)?
+            .into_iter()
+            .map(|a| a.id)
+            .collect();
         for (id, spec) in &manifest.actions {
+            planned_actions.insert(id.clone());
             if let Some(coll) = &spec.collection {
                 if !planned_collection_names.contains(coll) {
                     return Err(Error::invalid(format!(
@@ -1895,6 +2040,84 @@ impl Store {
                             resource: key,
                             action: PlanAction::Update,
                             detail: format!("update MCP prompt \"{name}\""),
+                        });
+                    }
+                }
+                Err(e) => return Err(e),
+            }
+        }
+
+        // 6c. Schedules
+        for (id, spec) in &manifest.schedules {
+            if let Some(a) = &spec.action {
+                let clean_a = a.strip_prefix("actions/").unwrap_or(a);
+                if !planned_actions.contains(clean_a) {
+                    return Err(Error::invalid(format!(
+                        "schedules/{id} references unknown action \"{clean_a}\""
+                    )));
+                }
+            }
+            if let Some(w) = &spec.worker {
+                let clean_w = w.strip_prefix("workers/").unwrap_or(w);
+                if !planned_workers.contains(clean_w) {
+                    return Err(Error::invalid(format!(
+                        "schedules/{id} references unknown worker \"{clean_w}\""
+                    )));
+                }
+            }
+            if let Some(url) = &spec.http_url {
+                external_webhooks.push(format!("schedules/{id} -> {url}"));
+            }
+            let key = format!("schedules/{id}");
+            desired_keys.insert(key.clone());
+            if let Some(other) = owned_by_other.get(&key) {
+                conflicts.push(PlanConflict {
+                    kind: ConflictKind::OwnershipCollision,
+                    resource: key,
+                    message: format!("already owned by blueprint \"{other}\""),
+                    resolution: "use a distinct schedule id".into(),
+                });
+                continue;
+            }
+            let desired_h = schedule_hash(spec);
+            match self.get_schedule(id) {
+                Err(Error::NotFound(_)) => items.push(PlanItem {
+                    resource: key,
+                    action: PlanAction::Create,
+                    detail: format!("create schedule ({})", spec.cron_expr),
+                }),
+                Ok(live) => {
+                    if !prev_managed.contains_key(&key) && !opts.adopt {
+                        conflicts.push(PlanConflict {
+                            kind: ConflictKind::OwnershipCollision,
+                            resource: key,
+                            message: "schedule already exists and is not managed by this blueprint".into(),
+                            resolution: "pass --adopt to manage existing schedule".into(),
+                        });
+                        continue;
+                    }
+                    let live_h = live_schedule_hash(&live);
+                    if live_h == desired_h {
+                        items.push(PlanItem {
+                            resource: key,
+                            action: PlanAction::Unchanged,
+                            detail: "unchanged".into(),
+                        });
+                    } else {
+                        if let Some(prev) = prev_managed.get(&key) {
+                            if live_h != prev.last_applied_hash && !opts.force_conflicts {
+                                conflicts.push(PlanConflict {
+                                    kind: ConflictKind::ManualDrift,
+                                    resource: key.clone(),
+                                    message: "schedule modified since last blueprint apply".into(),
+                                    resolution: "pass --force-conflicts to overwrite".into(),
+                                });
+                            }
+                        }
+                        items.push(PlanItem {
+                            resource: key,
+                            action: PlanAction::Update,
+                            detail: format!("update schedule ({})", spec.cron_expr),
                         });
                     }
                 }
@@ -2383,6 +2606,8 @@ impl Store {
             let key = format!("hooks/{id}");
             let transport = if spec.worker.is_some() {
                 TransportKind::Pull
+            } else if spec.ai.is_some() {
+                TransportKind::Ai
             } else {
                 TransportKind::Http
             };
@@ -2405,6 +2630,7 @@ impl Store {
                     http_url: spec.http_url.clone(),
                     http_secret: spec.http_secret.clone(),
                     http_headers: spec.http_headers.clone(),
+                    ai_config: spec.ai.clone(),
                     timeout_ms: spec.timeout_ms,
                     failure_policy: spec.failure_policy,
                     max_attempts: spec.max_attempts,
@@ -2428,6 +2654,7 @@ impl Store {
                         http_url: Some(spec.http_url.clone()),
                         http_secret: spec.http_secret.clone().map(Some),
                         http_headers: Some(spec.http_headers.clone()),
+                        ai_config: Some(spec.ai.clone()),
                         timeout_ms: spec.timeout_ms,
                         failure_policy: Some(spec.failure_policy),
                         max_attempts: Some(spec.max_attempts),
@@ -2455,6 +2682,8 @@ impl Store {
             let key = format!("actions/{id}");
             let transport = if spec.worker.is_some() {
                 TransportKind::Pull
+            } else if spec.ai.is_some() {
+                TransportKind::Ai
             } else {
                 TransportKind::Http
             };
@@ -2479,6 +2708,7 @@ impl Store {
                     http_url: spec.http_url.clone(),
                     http_secret: spec.http_secret.clone(),
                     http_headers: spec.http_headers.clone(),
+                    ai_config: spec.ai.clone(),
                     timeout_ms: spec.timeout_ms,
                     max_attempts: spec.max_attempts,
                     allow_cel: spec.allow_cel.clone(),
@@ -2501,6 +2731,7 @@ impl Store {
                         http_url: Some(spec.http_url.clone()),
                         http_secret: spec.http_secret.clone().map(Some),
                         http_headers: Some(spec.http_headers.clone()),
+                        ai_config: Some(spec.ai.clone()),
                         timeout_ms: spec.timeout_ms,
                         max_attempts: Some(spec.max_attempts),
                         allow_cel: Some(spec.allow_cel.clone()),
@@ -2538,6 +2769,72 @@ impl Store {
                         arguments: saved.arguments,
                         template: saved.template,
                     }),
+                    orphaned: false,
+                },
+            );
+        }
+
+        // 6c. Schedules
+        for (id, spec) in &manifest.schedules {
+            let key = format!("schedules/{id}");
+            let target_kind = schedule_target_kind(spec);
+            let action_id = spec
+                .action
+                .as_deref()
+                .map(|a| a.strip_prefix("actions/").unwrap_or(a).to_string());
+            let worker_id = spec
+                .worker
+                .as_deref()
+                .map(|w| w.strip_prefix("workers/").unwrap_or(w).to_string());
+            let final_sched = match self.get_schedule(id) {
+                Err(Error::NotFound(_)) => self.create_schedule(CreateScheduleInput {
+                    id: Some(id.clone()),
+                    display_name: spec.display_name.clone(),
+                    description: spec.description.clone(),
+                    cron_expr: spec.cron_expr.clone(),
+                    timezone: spec.timezone.clone(),
+                    enabled: spec.enabled,
+                    target_kind,
+                    action_id,
+                    worker_id,
+                    http_url: spec.http_url.clone(),
+                    http_secret: spec.http_secret.clone(),
+                    http_headers: spec.http_headers.clone(),
+                    ai_config: spec.ai.clone(),
+                    input: spec.input.clone(),
+                    timeout_ms: spec.timeout_ms,
+                    max_attempts: spec.max_attempts,
+                    token_mode: spec.token_mode,
+                    token_scopes: spec.token_scopes.clone(),
+                })?,
+                Ok(_) => self.update_schedule(
+                    id,
+                    UpdateScheduleInput {
+                        display_name: Some(spec.display_name.clone()),
+                        description: Some(spec.description.clone()),
+                        cron_expr: Some(spec.cron_expr.clone()),
+                        timezone: Some(spec.timezone.clone()),
+                        enabled: Some(spec.enabled),
+                        target_kind: Some(target_kind),
+                        action_id: Some(action_id),
+                        worker_id: Some(worker_id),
+                        http_url: Some(spec.http_url.clone()),
+                        http_secret: spec.http_secret.clone().map(Some),
+                        http_headers: Some(spec.http_headers.clone()),
+                        ai_config: Some(spec.ai.clone()),
+                        input: spec.input.clone(),
+                        timeout_ms: spec.timeout_ms,
+                        max_attempts: Some(spec.max_attempts),
+                        token_mode: Some(spec.token_mode),
+                        token_scopes: Some(spec.token_scopes.clone()),
+                    },
+                )?,
+                Err(e) => return Err(e),
+            };
+            next_managed.insert(
+                key,
+                ManagedResourceEntry {
+                    last_applied_hash: live_schedule_hash(&final_sched),
                     orphaned: false,
                 },
             );
@@ -2583,8 +2880,8 @@ impl Store {
             }
         }
 
-        // 8. Prune or retain removed resources (actions/hooks/prompts first, then workers/apps/groups,
-        //    then collections deepest-first).
+        // 8. Prune or retain removed resources (schedules/prompts/hooks/actions first, then
+        //    workers/apps/groups, then collections deepest-first).
         let removed: Vec<(String, ManagedResourceEntry)> = prev_managed
             .into_iter()
             .filter(|(k, _)| !next_managed.contains_key(k))
@@ -2596,6 +2893,7 @@ impl Store {
                 next_managed.insert(k, entry);
             }
         } else {
+            let mut removed_schedules = Vec::new();
             let mut removed_prompts = Vec::new();
             let mut removed_hooks = Vec::new();
             let mut removed_actions = Vec::new();
@@ -2605,7 +2903,9 @@ impl Store {
             let mut removed_colls = Vec::new();
 
             for (k, _) in removed {
-                if let Some(name) = k.strip_prefix("mcp_prompts/") {
+                if let Some(id) = k.strip_prefix("schedules/") {
+                    removed_schedules.push(id.to_string());
+                } else if let Some(name) = k.strip_prefix("mcp_prompts/") {
                     removed_prompts.push(name.to_string());
                 } else if let Some(id) = k.strip_prefix("hooks/") {
                     removed_hooks.push(id.to_string());
@@ -2624,6 +2924,9 @@ impl Store {
                 }
             }
 
+            for id in removed_schedules {
+                let _ = self.delete_schedule(&id);
+            }
             for name in removed_prompts {
                 let _ = self.delete_mcp_prompt(&name);
             }
@@ -2772,6 +3075,7 @@ impl Store {
                 agents: BTreeMap::new(),
                 hooks: BTreeMap::new(),
                 actions: BTreeMap::new(),
+                schedules: BTreeMap::new(),
                 mcp_prompts: BTreeMap::new(),
                 seed: BTreeMap::new(),
             };
@@ -2799,7 +3103,7 @@ impl Store {
     }
 
     /// Exports current database schemas, policies, groups, workers, agents, hooks, actions,
-    /// and MCP prompts as a canonical [`ManifestV1`].
+    /// schedules, and MCP prompts as a canonical [`ManifestV1`].
     pub fn export_manifest(
         &self,
         blueprint_id: Option<&str>,
@@ -2895,6 +3199,7 @@ impl Store {
                     http_url: h.http_url,
                     http_secret: None, // Never export plaintext secrets
                     http_headers: h.http_headers,
+                    ai: h.ai_config,
                     timeout_ms: Some(h.timeout_ms),
                     failure_policy: h.failure_policy,
                     max_attempts: h.max_attempts,
@@ -2926,6 +3231,7 @@ impl Store {
                     http_url: a.http_url,
                     http_secret: None,
                     http_headers: a.http_headers,
+                    ai: a.ai_config,
                     timeout_ms: Some(a.timeout_ms),
                     max_attempts: a.max_attempts,
                     allow_cel: a.allow_cel,
@@ -2933,6 +3239,36 @@ impl Store {
                     expose_mcp: a.expose_mcp,
                     token_mode: a.token_mode,
                     token_scopes: a.token_scopes,
+                },
+            );
+        }
+
+        let mut schedules = BTreeMap::new();
+        for s in self.list_schedules()? {
+            let input_opt = if s.input == json!({}) {
+                None
+            } else {
+                Some(s.input)
+            };
+            schedules.insert(
+                s.id,
+                ScheduleManifest {
+                    display_name: s.display_name,
+                    description: s.description,
+                    cron_expr: s.cron_expr,
+                    timezone: s.timezone,
+                    enabled: s.enabled,
+                    action: s.action_id,
+                    worker: s.worker_id,
+                    http_url: s.http_url,
+                    http_secret: None,
+                    http_headers: s.http_headers,
+                    ai: s.ai_config,
+                    input: input_opt,
+                    timeout_ms: Some(s.timeout_ms),
+                    max_attempts: s.max_attempts,
+                    token_mode: s.token_mode,
+                    token_scopes: s.token_scopes,
                 },
             );
         }
@@ -2993,6 +3329,7 @@ impl Store {
             agents,
             hooks,
             actions,
+            schedules,
             mcp_prompts,
             seed,
         })

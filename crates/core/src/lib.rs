@@ -61,18 +61,20 @@ pub use error::{Error, Result};
 pub use grants::{CreateGrantInput, Grant, GrantEffect};
 pub use groups::{AddGroupMemberInput, CreateGroupInput, Group, GroupMember};
 pub use hooks::{
-    Action, ActionScope, ActionSummary, BeforeHookDecision, CreateActionInput, CreateHookInput,
+    next_cron_time, validate_cron_expr, Action, ActionScope, ActionSummary, AiHandlerConfig,
+    AiHandlerMode, BeforeHookDecision, CreateActionInput, CreateHookInput, CreateScheduleInput,
     CreateWorkerInput, CreatedWorker, ExecutionMode, FailurePolicy, Hook, HookEvent, HookSummary,
     HookTokenMeta, Invocation, InvocationStatus, ListInvocationsParams, OutboxEventContext,
-    TokenMode, TransportKind, UpdateActionInput, UpdateHookInput, UpdateWorkerInput, Worker,
-    DEFAULT_MAX_TRIGGER_DEPTH, HARD_MAX_TRIGGER_DEPTH,
+    Schedule, ScheduleTargetKind, TokenMode, TransportKind, UpdateActionInput, UpdateHookInput,
+    UpdateScheduleInput, UpdateWorkerInput, Worker, DEFAULT_MAX_TRIGGER_DEPTH,
+    HARD_MAX_TRIGGER_DEPTH,
 };
 pub use manifest::{
     expand_env_vars, parse_manifest, render_mcp_prompt, serialize_manifest_yaml,
     ApplyBlueprintResult, BlueprintMeta, BlueprintPlan, BlueprintRecord, ConflictKind,
     DeleteBlueprintResult, ManagedResourceEntry, ManifestV1, McpPrompt, McpPromptArg,
     McpPromptManifest, MintedCredential, PlanAction, PlanConflict, PlanItem, PlanOptions,
-    SecurityWarning, SiteMount, SiteSpec,
+    ScheduleManifest, SecurityWarning, SiteMount, SiteSpec,
 };
 pub use operations::Operation;
 pub use paths::{
