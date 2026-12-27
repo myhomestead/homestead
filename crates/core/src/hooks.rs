@@ -5,6 +5,7 @@
 
 use std::collections::BTreeMap;
 
+use chrono::{DateTime, Datelike, Duration as ChronoDuration, TimeZone, Timelike, Utc};
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -13,6 +14,7 @@ use crate::access::RecordVerb;
 use crate::auth::{hash_secret, issue_hook_invocation_token_conn, issue_with_constraints, Principal};
 use crate::operations::{complete_operation_on_tx, insert_operation_on_tx, Operation};
 use crate::policy::{eval_policy_condition, validate_policy_expr, ActorContext, PolicyEvalContext};
+use crate::proposals::Proposal;
 use crate::store::{Resource, Store};
 use crate::{ids, timefmt, Error, Result};
 
@@ -58,6 +60,7 @@ CREATE TABLE IF NOT EXISTS hooks (
     worker_id            TEXT,
     http_url             TEXT,
     http_headers_json    TEXT NOT NULL DEFAULT '{}',
+    ai_config_json       TEXT,
     timeout_ms           INTEGER NOT NULL DEFAULT 5000,
     failure_policy       TEXT NOT NULL DEFAULT 'fail_closed',
     max_attempts         INTEGER NOT NULL DEFAULT 5,
@@ -98,6 +101,7 @@ CREATE TABLE IF NOT EXISTS actions (
     worker_id            TEXT,
     http_url             TEXT,
     http_headers_json    TEXT NOT NULL DEFAULT '{}',
+    ai_config_json       TEXT,
     timeout_ms           INTEGER NOT NULL DEFAULT 15000,
     max_attempts         INTEGER NOT NULL DEFAULT 3,
     allow_cel            TEXT NOT NULL DEFAULT 'false',
@@ -111,6 +115,33 @@ CREATE TABLE IF NOT EXISTS actions (
 );
 CREATE INDEX IF NOT EXISTS actions_by_collection ON actions (collection, enabled);
 CREATE INDEX IF NOT EXISTS actions_by_worker ON actions (worker_id);
+
+CREATE TABLE IF NOT EXISTS schedules (
+    id                TEXT PRIMARY KEY,
+    display_name      TEXT NOT NULL DEFAULT '',
+    description       TEXT NOT NULL DEFAULT '',
+    cron_expr         TEXT NOT NULL,
+    timezone          TEXT NOT NULL DEFAULT 'UTC',
+    enabled           INTEGER NOT NULL DEFAULT 1,
+    target_kind       TEXT NOT NULL,
+    action_id         TEXT,
+    worker_id         TEXT,
+    http_url          TEXT,
+    http_headers_json TEXT NOT NULL DEFAULT '{}',
+    ai_config_json    TEXT,
+    input_json        TEXT NOT NULL DEFAULT '{}',
+    timeout_ms        INTEGER NOT NULL DEFAULT 30000,
+    max_attempts      INTEGER NOT NULL DEFAULT 3,
+    token_mode        TEXT NOT NULL DEFAULT 'scoped',
+    token_scopes_json TEXT NOT NULL DEFAULT '[]',
+    last_run_time     TEXT,
+    next_run_time     TEXT,
+    create_time       TEXT NOT NULL,
+    update_time       TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS schedules_due
+    ON schedules (enabled, next_run_time)
+    WHERE enabled = 1;
 
 CREATE TABLE IF NOT EXISTS invocations (
     id                TEXT PRIMARY KEY,
@@ -146,6 +177,9 @@ CREATE INDEX IF NOT EXISTS invocations_pull_queue
 CREATE INDEX IF NOT EXISTS invocations_http_queue
     ON invocations (status, next_attempt_time, create_time)
     WHERE transport = 'http' AND mode = 'async' AND status IN ('pending', 'leased');
+CREATE INDEX IF NOT EXISTS invocations_ai_queue
+    ON invocations (status, next_attempt_time, create_time)
+    WHERE transport = 'ai' AND mode = 'async' AND status IN ('pending', 'leased');
 CREATE INDEX IF NOT EXISTS invocations_by_target
     ON invocations (target_kind, target_id, create_time DESC);
 "#;
@@ -169,6 +203,8 @@ pub enum HookEvent {
     AfterCreate,
     AfterUpdate,
     AfterDelete,
+    AfterProposalCreate,
+    AfterProposalDecide,
 }
 
 impl HookEvent {
@@ -180,6 +216,8 @@ impl HookEvent {
             Self::AfterCreate => "after_create",
             Self::AfterUpdate => "after_update",
             Self::AfterDelete => "after_delete",
+            Self::AfterProposalCreate => "after_proposal_create",
+            Self::AfterProposalDecide => "after_proposal_decide",
         }
     }
 
@@ -191,8 +229,10 @@ impl HookEvent {
             "after_create" => Ok(Self::AfterCreate),
             "after_update" => Ok(Self::AfterUpdate),
             "after_delete" => Ok(Self::AfterDelete),
+            "after_proposal_create" => Ok(Self::AfterProposalCreate),
+            "after_proposal_decide" => Ok(Self::AfterProposalDecide),
             other => Err(Error::invalid(format!(
-                "invalid hook event \"{other}\": expected before_create, before_update, before_delete, after_create, after_update, or after_delete"
+                "invalid hook event \"{other}\": expected before_create, before_update, before_delete, after_create, after_update, after_delete, after_proposal_create, or after_proposal_decide"
             ))),
         }
     }
@@ -208,10 +248,18 @@ impl HookEvent {
         !self.is_before()
     }
 
+    pub fn is_proposal_event(self) -> bool {
+        matches!(self, Self::AfterProposalCreate | Self::AfterProposalDecide)
+    }
+
     pub fn record_verb(self) -> RecordVerb {
         match self {
-            Self::BeforeCreate | Self::AfterCreate => RecordVerb::Create,
-            Self::BeforeUpdate | Self::AfterUpdate => RecordVerb::Update,
+            Self::BeforeCreate | Self::AfterCreate | Self::AfterProposalCreate => {
+                RecordVerb::Create
+            }
+            Self::BeforeUpdate | Self::AfterUpdate | Self::AfterProposalDecide => {
+                RecordVerb::Update
+            }
             Self::BeforeDelete | Self::AfterDelete => RecordVerb::Delete,
         }
     }
@@ -223,6 +271,7 @@ impl HookEvent {
 pub enum TransportKind {
     Pull,
     Http,
+    Ai,
 }
 
 impl TransportKind {
@@ -230,6 +279,7 @@ impl TransportKind {
         match self {
             Self::Pull => "pull",
             Self::Http => "http",
+            Self::Ai => "ai",
         }
     }
 
@@ -237,11 +287,422 @@ impl TransportKind {
         match raw.trim().to_ascii_lowercase().as_str() {
             "pull" => Ok(Self::Pull),
             "http" => Ok(Self::Http),
+            "ai" => Ok(Self::Ai),
             other => Err(Error::invalid(format!(
-                "invalid transport \"{other}\": expected \"pull\" or \"http\""
+                "invalid transport \"{other}\": expected \"pull\", \"http\", or \"ai\""
             ))),
         }
     }
+}
+
+/// Output behavior for a declarative `transport: "ai"` hook, action, or schedule.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AiHandlerMode {
+    /// Return the raw/structured AI output directly (or pass through a decision object on `before_*`).
+    #[default]
+    Output,
+    /// On `before_*` hooks, merge the structured AI JSON output into the pending record mutation.
+    Mutate,
+    /// On `before_*` hooks, escalate to a Proposal (with optional patch). On `after_*` hooks and
+    /// schedules, stage a `record_create` Proposal in `target_collection` from the structured JSON output.
+    Propose,
+    /// On `after_*` hooks and schedules, create a record directly in `target_collection` from the JSON output.
+    RecordCreate,
+}
+
+/// Declarative zero-worker AI handler configuration for `transport: "ai"`.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct AiHandlerConfig {
+    /// Prompt template supporting `{{path.to.field}}` substitution against the invocation payload.
+    pub prompt: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub system: Option<String>,
+    /// `"fast" | "smart" | "vision"`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tier: Option<String>,
+    /// Optional JSON Schema enforcing structured JSON output from the brokered AI service.
+    #[serde(default, alias = "schema", skip_serializing_if = "Option::is_none")]
+    pub output_schema: Option<Value>,
+    #[serde(default)]
+    pub mode: AiHandlerMode,
+    /// Target collection for `mode: "propose"` or `mode: "record_create"` on async hooks/schedules.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_collection: Option<String>,
+    /// Record/input field names containing `blobs/{id}` references to attach for vision/PDF models.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub blob_fields: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proposal_title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proposal_reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_tokens: Option<u32>,
+}
+
+/// Target kind for a cron schedule (`schedules/{id}`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ScheduleTargetKind {
+    Action,
+    Worker,
+    Http,
+    Ai,
+}
+
+impl ScheduleTargetKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Action => "action",
+            Self::Worker => "worker",
+            Self::Http => "http",
+            Self::Ai => "ai",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Result<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "action" => Ok(Self::Action),
+            "worker" => Ok(Self::Worker),
+            "http" => Ok(Self::Http),
+            "ai" => Ok(Self::Ai),
+            other => Err(Error::invalid(format!(
+                "invalid schedule target_kind \"{other}\": expected \"action\", \"worker\", \"http\", or \"ai\""
+            ))),
+        }
+    }
+}
+
+/// Durable cron schedule resource (`schedules/{id}`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Schedule {
+    pub path: String,
+    pub id: String,
+    pub display_name: String,
+    pub description: String,
+    pub cron_expr: String,
+    pub timezone: String,
+    pub enabled: bool,
+    pub target_kind: ScheduleTargetKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub action_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worker_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub http_url: Option<String>,
+    pub has_http_secret: bool,
+    pub http_headers: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ai_config: Option<AiHandlerConfig>,
+    pub input: Value,
+    pub timeout_ms: i64,
+    pub max_attempts: i64,
+    pub token_mode: TokenMode,
+    pub token_scopes: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_run_time: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_run_time: Option<String>,
+    pub create_time: String,
+    pub update_time: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct CreateScheduleInput {
+    #[serde(default)]
+    pub id: Option<String>,
+    #[serde(default)]
+    pub display_name: String,
+    #[serde(default)]
+    pub description: String,
+    #[serde(alias = "cron")]
+    pub cron_expr: String,
+    #[serde(default = "default_utc_tz")]
+    pub timezone: String,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    pub target_kind: ScheduleTargetKind,
+    #[serde(default)]
+    pub action_id: Option<String>,
+    #[serde(default)]
+    pub worker_id: Option<String>,
+    #[serde(default)]
+    pub http_url: Option<String>,
+    #[serde(default)]
+    pub http_secret: Option<String>,
+    #[serde(default)]
+    pub http_headers: BTreeMap<String, String>,
+    #[serde(default, alias = "ai")]
+    pub ai_config: Option<AiHandlerConfig>,
+    #[serde(default)]
+    pub input: Option<Value>,
+    #[serde(default)]
+    pub timeout_ms: Option<i64>,
+    #[serde(default = "default_action_max_attempts")]
+    pub max_attempts: i64,
+    #[serde(default = "default_schedule_token_mode")]
+    pub token_mode: TokenMode,
+    #[serde(default)]
+    pub token_scopes: Vec<String>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct UpdateScheduleInput {
+    #[serde(default)]
+    pub display_name: Option<String>,
+    #[serde(default)]
+    pub description: Option<String>,
+    #[serde(default, alias = "cron")]
+    pub cron_expr: Option<String>,
+    #[serde(default)]
+    pub timezone: Option<String>,
+    #[serde(default)]
+    pub enabled: Option<bool>,
+    #[serde(default)]
+    pub target_kind: Option<ScheduleTargetKind>,
+    #[serde(default)]
+    pub action_id: Option<Option<String>>,
+    #[serde(default)]
+    pub worker_id: Option<Option<String>>,
+    #[serde(default)]
+    pub http_url: Option<Option<String>>,
+    #[serde(default)]
+    pub http_secret: Option<Option<String>>,
+    #[serde(default)]
+    pub http_headers: Option<BTreeMap<String, String>>,
+    #[serde(default, alias = "ai")]
+    pub ai_config: Option<Option<AiHandlerConfig>>,
+    #[serde(default)]
+    pub input: Option<Value>,
+    #[serde(default)]
+    pub timeout_ms: Option<i64>,
+    #[serde(default)]
+    pub max_attempts: Option<i64>,
+    #[serde(default)]
+    pub token_mode: Option<TokenMode>,
+    #[serde(default)]
+    pub token_scopes: Option<Vec<String>>,
+}
+
+fn default_utc_tz() -> String {
+    "UTC".to_string()
+}
+
+fn default_schedule_token_mode() -> TokenMode {
+    TokenMode::Scoped
+}
+
+// ── Lightweight 5-field Cron Parser ─────────────────────────────────────────
+
+#[derive(Debug, Clone)]
+pub struct CronSpec {
+    minutes: [bool; 60],
+    hours: [bool; 24],
+    dom: [bool; 32],
+    months: [bool; 13],
+    dow: [bool; 7],
+    dom_wildcard: bool,
+    dow_wildcard: bool,
+}
+
+fn parse_cron_field(raw: &str, min: u32, max: u32, allow_seven_as_zero: bool) -> Result<(Vec<u32>, bool)> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(Error::invalid("empty cron field"));
+    }
+    let wildcard = trimmed == "*";
+    let mut vals = Vec::new();
+    for part in trimmed.split(',') {
+        let part = part.trim();
+        if part.is_empty() {
+            return Err(Error::invalid(format!("invalid cron list \"{raw}\"")));
+        }
+        let (range_part, step) = if let Some((l, r)) = part.split_once('/') {
+            let st: u32 = r
+                .trim()
+                .parse()
+                .map_err(|_| Error::invalid(format!("invalid cron step \"{part}\"")))?;
+            if st == 0 {
+                return Err(Error::invalid("cron step must be >= 1"));
+            }
+            (l.trim(), st)
+        } else {
+            (part, 1)
+        };
+        let (start, end) = if range_part == "*" {
+            (min, max)
+        } else if let Some((a, b)) = range_part.split_once('-') {
+            let s: u32 = a
+                .trim()
+                .parse()
+                .map_err(|_| Error::invalid(format!("invalid cron range start \"{part}\"")))?;
+            let e: u32 = b
+                .trim()
+                .parse()
+                .map_err(|_| Error::invalid(format!("invalid cron range end \"{part}\"")))?;
+            if s > e {
+                return Err(Error::invalid(format!("cron range start > end in \"{part}\"")));
+            }
+            (s, e)
+        } else {
+            let v: u32 = range_part
+                .parse()
+                .map_err(|_| Error::invalid(format!("invalid cron value \"{part}\"")))?;
+            if part.contains('/') {
+                (v, max)
+            } else {
+                (v, v)
+            }
+        };
+        let upper_bound = if allow_seven_as_zero { 7 } else { max };
+        if start < min || end > upper_bound {
+            return Err(Error::invalid(format!(
+                "cron value \"{part}\" out of range ({min}..={upper_bound})"
+            )));
+        }
+        let mut cur = start;
+        while cur <= end {
+            let normalized = if allow_seven_as_zero && cur == 7 { 0 } else { cur };
+            vals.push(normalized);
+            match cur.checked_add(step) {
+                Some(n) => cur = n,
+                None => break,
+            }
+        }
+    }
+    if vals.is_empty() {
+        return Err(Error::invalid(format!("cron field \"{raw}\" matched no values")));
+    }
+    Ok((vals, wildcard))
+}
+
+/// Validates and parses a 5-field cron expression (`min hour dom month dow`) or preset
+/// (`@hourly`, `@daily`, `@weekly`, `@monthly`).
+pub fn validate_cron_expr(raw: &str) -> Result<CronSpec> {
+    let trimmed = raw.trim();
+    let expanded = match trimmed.to_ascii_lowercase().as_str() {
+        "@hourly" => "0 * * * *",
+        "@daily" | "@midnight" => "0 0 * * *",
+        "@weekly" => "0 0 * * 0",
+        "@monthly" => "0 0 1 * *",
+        _ => trimmed,
+    };
+    let parts: Vec<&str> = expanded.split_whitespace().collect();
+    if parts.len() != 5 {
+        return Err(Error::invalid(format!(
+            "invalid cron_expr \"{raw}\": expected 5 fields (minute hour day-of-month month day-of-week) or @hourly/@daily/@weekly/@monthly"
+        )));
+    }
+    let (mins, _) = parse_cron_field(parts[0], 0, 59, false)?;
+    let (hrs, _) = parse_cron_field(parts[1], 0, 23, false)?;
+    let (doms, dom_wildcard) = parse_cron_field(parts[2], 1, 31, false)?;
+    let (mons, _) = parse_cron_field(parts[3], 1, 12, false)?;
+    let (dows, dow_wildcard) = parse_cron_field(parts[4], 0, 6, true)?;
+
+    let mut spec = CronSpec {
+        minutes: [false; 60],
+        hours: [false; 24],
+        dom: [false; 32],
+        months: [false; 13],
+        dow: [false; 7],
+        dom_wildcard,
+        dow_wildcard,
+    };
+    for m in mins {
+        spec.minutes[m as usize] = true;
+    }
+    for h in hrs {
+        spec.hours[h as usize] = true;
+    }
+    for d in doms {
+        spec.dom[d as usize] = true;
+    }
+    for mo in mons {
+        spec.months[mo as usize] = true;
+    }
+    for w in dows {
+        spec.dow[w as usize] = true;
+    }
+    Ok(spec)
+}
+
+impl CronSpec {
+    fn day_matches(&self, day: u32, weekday_sun0: u32) -> bool {
+        let dom_ok = self.dom[day as usize];
+        let dow_ok = self.dow[weekday_sun0 as usize];
+        if self.dom_wildcard && self.dow_wildcard {
+            true
+        } else if self.dom_wildcard {
+            dow_ok
+        } else if self.dow_wildcard {
+            dom_ok
+        } else {
+            dom_ok || dow_ok
+        }
+    }
+
+    /// Computes the next UTC fire time strictly after `after` (rounded up to the next minute).
+    pub fn next_after(&self, after: DateTime<Utc>) -> Result<DateTime<Utc>> {
+        let mut dt = Utc
+            .with_ymd_and_hms(
+                after.year(),
+                after.month(),
+                after.day(),
+                after.hour(),
+                after.minute(),
+                0,
+            )
+            .single()
+            .ok_or_else(|| Error::Internal("failed to construct UTC timestamp".into()))?
+            + ChronoDuration::minutes(1);
+
+        let limit = dt + ChronoDuration::days(366 * 5);
+        while dt <= limit {
+            if !self.months[dt.month() as usize] {
+                let (ny, nm) = if dt.month() == 12 {
+                    (dt.year() + 1, 1)
+                } else {
+                    (dt.year(), dt.month() + 1)
+                };
+                dt = Utc
+                    .with_ymd_and_hms(ny, nm, 1, 0, 0, 0)
+                    .single()
+                    .ok_or_else(|| Error::Internal("invalid cron next month".into()))?;
+                continue;
+            }
+            let dow_sun0 = dt.weekday().num_days_from_sunday();
+            if !self.day_matches(dt.day(), dow_sun0) {
+                let next_day = dt.date_naive().succ_opt().ok_or_else(|| {
+                    Error::Internal("cron date overflow".into())
+                })?;
+                dt = Utc.from_utc_datetime(&next_day.and_hms_opt(0, 0, 0).unwrap());
+                continue;
+            }
+            if !self.hours[dt.hour() as usize] {
+                dt = dt
+                    .with_minute(0)
+                    .and_then(|d| d.with_second(0))
+                    .unwrap_or(dt)
+                    + ChronoDuration::hours(1);
+                continue;
+            }
+            if !self.minutes[dt.minute() as usize] {
+                dt += ChronoDuration::minutes(1);
+                continue;
+            }
+            return Ok(dt);
+        }
+        Err(Error::invalid(
+            "cron_expr has no matching run time within the next 5 years",
+        ))
+    }
+}
+
+/// Computes the next RFC 3339 UTC timestamp matching `cron_expr` strictly after `after`.
+pub fn next_cron_time(cron_expr: &str, after: DateTime<Utc>) -> Result<String> {
+    let spec = validate_cron_expr(cron_expr)?;
+    let next = spec.next_after(after)?;
+    Ok(next.format("%Y-%m-%dT%H:%M:%SZ").to_string())
 }
 
 /// Behavior when a synchronous `before_*` hook fails, times out, or has no online worker.
@@ -496,6 +957,8 @@ pub struct Hook {
     pub http_url: Option<String>,
     pub has_http_secret: bool,
     pub http_headers: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ai_config: Option<AiHandlerConfig>,
     pub timeout_ms: i64,
     pub failure_policy: FailurePolicy,
     pub max_attempts: i64,
@@ -565,6 +1028,8 @@ pub struct CreateHookInput {
     pub http_secret: Option<String>,
     #[serde(default)]
     pub http_headers: BTreeMap<String, String>,
+    #[serde(default, alias = "ai")]
+    pub ai_config: Option<AiHandlerConfig>,
     #[serde(default)]
     pub timeout_ms: Option<i64>,
     #[serde(default)]
@@ -607,6 +1072,8 @@ pub struct UpdateHookInput {
     pub http_secret: Option<Option<String>>,
     #[serde(default)]
     pub http_headers: Option<BTreeMap<String, String>>,
+    #[serde(default, alias = "ai")]
+    pub ai_config: Option<Option<AiHandlerConfig>>,
     #[serde(default)]
     pub timeout_ms: Option<i64>,
     #[serde(default)]
@@ -649,6 +1116,8 @@ pub struct Action {
     pub http_url: Option<String>,
     pub has_http_secret: bool,
     pub http_headers: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ai_config: Option<AiHandlerConfig>,
     pub timeout_ms: i64,
     pub max_attempts: i64,
     pub allow_cel: String,
@@ -720,6 +1189,8 @@ pub struct CreateActionInput {
     pub http_secret: Option<String>,
     #[serde(default)]
     pub http_headers: BTreeMap<String, String>,
+    #[serde(default, alias = "ai")]
+    pub ai_config: Option<AiHandlerConfig>,
     #[serde(default)]
     pub timeout_ms: Option<i64>,
     #[serde(default = "default_action_max_attempts")]
@@ -760,6 +1231,8 @@ pub struct UpdateActionInput {
     pub http_secret: Option<Option<String>>,
     #[serde(default)]
     pub http_headers: Option<BTreeMap<String, String>>,
+    #[serde(default, alias = "ai")]
+    pub ai_config: Option<Option<AiHandlerConfig>>,
     #[serde(default)]
     pub timeout_ms: Option<i64>,
     #[serde(default)]
@@ -901,12 +1374,65 @@ fn validate_automation_collection(collection: &str) -> Result<()> {
     }
 }
 
+fn validate_ai_config(cfg: &AiHandlerConfig) -> Result<AiHandlerConfig> {
+    let prompt = cfg.prompt.trim().to_string();
+    if prompt.is_empty() && cfg.blob_fields.is_empty() {
+        return Err(Error::invalid(
+            "ai_config.prompt (or ai_config.blob_fields) must not be empty",
+        ));
+    }
+    if let Some(ref tier) = cfg.tier {
+        let t = tier.trim();
+        if !t.is_empty() && !matches!(t, "fast" | "smart" | "vision") {
+            return Err(Error::invalid(format!(
+                "ai_config.tier must be \"fast\", \"smart\", or \"vision\" (got \"{t}\")"
+            )));
+        }
+    }
+    if let Some(ref sch) = cfg.output_schema {
+        validate_schema_object(sch, "ai_config.output_schema")?;
+    }
+    if let Some(ref coll) = cfg.target_collection {
+        let trimmed = coll.trim();
+        if !trimmed.is_empty() {
+            validate_automation_collection(trimmed)?;
+        }
+    }
+    if cfg.max_tokens == Some(0) {
+        return Err(Error::invalid("ai_config.max_tokens must be >= 1"));
+    }
+    let mut normalized = cfg.clone();
+    normalized.prompt = prompt;
+    normalized.system = normalized
+        .system
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    normalized.tier = normalized
+        .tier
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    normalized.target_collection = normalized
+        .target_collection
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    normalized.proposal_title = normalized
+        .proposal_title
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    normalized.proposal_reason = normalized
+        .proposal_reason
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    Ok(normalized)
+}
+
 fn validate_transport_fields(
     conn: &Connection,
     transport: TransportKind,
     worker_id: Option<&str>,
     http_url: Option<&str>,
-) -> Result<(Option<String>, Option<String>)> {
+    ai_config: Option<&AiHandlerConfig>,
+) -> Result<(Option<String>, Option<String>, Option<AiHandlerConfig>)> {
     match transport {
         TransportKind::Pull => {
             let wid = worker_id
@@ -923,14 +1449,20 @@ fn validate_transport_fields(
             if exists.is_none() {
                 return Err(Error::NotFound(format!("workers/{wid} not found")));
             }
-            Ok((Some(wid), None))
+            Ok((Some(wid), None, None))
         }
         TransportKind::Http => {
             let url = http_url
                 .map(validate_http_url)
                 .transpose()?
                 .ok_or_else(|| Error::invalid("http_url is required for transport \"http\""))?;
-            Ok((None, Some(url)))
+            Ok((None, Some(url), None))
+        }
+        TransportKind::Ai => {
+            let cfg = ai_config
+                .ok_or_else(|| Error::invalid("ai_config is required for transport \"ai\""))?;
+            let validated = validate_ai_config(cfg)?;
+            Ok((None, None, Some(validated)))
         }
     }
 }
@@ -997,11 +1529,12 @@ fn hook_from_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Hook> {
     let event_s: String = r.get(4)?;
     let transport_s: String = r.get(8)?;
     let headers_s: String = r.get(11)?;
-    let fp_s: String = r.get(13)?;
-    let tm_s: String = r.get(16)?;
-    let scopes_s: String = r.get(17)?;
-    let mutates_s: String = r.get(19)?;
-    let has_secret: i64 = r.get(23)?;
+    let ai_s: Option<String> = r.get(12)?;
+    let fp_s: String = r.get(14)?;
+    let tm_s: String = r.get(17)?;
+    let scopes_s: String = r.get(18)?;
+    let mutates_s: String = r.get(20)?;
+    let has_secret: i64 = r.get(24)?;
     Ok(Hook {
         path: format!("hooks/{id}"),
         id,
@@ -1017,17 +1550,18 @@ fn hook_from_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Hook> {
         http_url: r.get(10)?,
         has_http_secret: has_secret != 0,
         http_headers: serde_json::from_str(&headers_s).unwrap_or_default(),
-        timeout_ms: r.get(12)?,
+        ai_config: ai_s.and_then(|s| serde_json::from_str(&s).ok()),
+        timeout_ms: r.get(13)?,
         failure_policy: FailurePolicy::parse(&fp_s).unwrap_or(FailurePolicy::FailClosed),
-        max_attempts: r.get(14)?,
-        recheck_on_approval: r.get::<_, i64>(15)? != 0,
+        max_attempts: r.get(15)?,
+        recheck_on_approval: r.get::<_, i64>(16)? != 0,
         token_mode: TokenMode::parse(&tm_s).unwrap_or(TokenMode::None),
         token_scopes: serde_json::from_str(&scopes_s).unwrap_or_default(),
-        allow_self_trigger: r.get::<_, i64>(18)? != 0,
+        allow_self_trigger: r.get::<_, i64>(19)? != 0,
         mutates_fields: serde_json::from_str(&mutates_s).unwrap_or_default(),
-        can_require_proposal: r.get::<_, i64>(20)? != 0,
-        create_time: r.get(21)?,
-        update_time: r.get(22)?,
+        can_require_proposal: r.get::<_, i64>(21)? != 0,
+        create_time: r.get(22)?,
+        update_time: r.get(23)?,
     })
 }
 
@@ -1039,9 +1573,10 @@ fn action_from_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Action> {
     let out_s: String = r.get(9)?;
     let transport_s: String = r.get(10)?;
     let headers_s: String = r.get(13)?;
-    let tm_s: String = r.get(19)?;
-    let scopes_s: String = r.get(20)?;
-    let has_secret: i64 = r.get(23)?;
+    let ai_s: Option<String> = r.get(14)?;
+    let tm_s: String = r.get(20)?;
+    let scopes_s: String = r.get(21)?;
+    let has_secret: i64 = r.get(24)?;
     Ok(Action {
         path: format!("actions/{id}"),
         id,
@@ -1060,15 +1595,52 @@ fn action_from_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Action> {
         http_url: r.get(12)?,
         has_http_secret: has_secret != 0,
         http_headers: serde_json::from_str(&headers_s).unwrap_or_default(),
-        timeout_ms: r.get(14)?,
-        max_attempts: r.get(15)?,
-        allow_cel: r.get(16)?,
-        require_proposal_cel: r.get(17)?,
-        expose_mcp: r.get::<_, i64>(18)? != 0,
+        ai_config: ai_s.and_then(|s| serde_json::from_str(&s).ok()),
+        timeout_ms: r.get(15)?,
+        max_attempts: r.get(16)?,
+        allow_cel: r.get(17)?,
+        require_proposal_cel: r.get(18)?,
+        expose_mcp: r.get::<_, i64>(19)? != 0,
         token_mode: TokenMode::parse(&tm_s).unwrap_or(TokenMode::DelegatedActor),
         token_scopes: serde_json::from_str(&scopes_s).unwrap_or_default(),
-        create_time: r.get(21)?,
-        update_time: r.get(22)?,
+        create_time: r.get(22)?,
+        update_time: r.get(23)?,
+    })
+}
+
+fn schedule_from_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Schedule> {
+    let id: String = r.get(0)?;
+    let tk_s: String = r.get(6)?;
+    let headers_s: String = r.get(10)?;
+    let ai_s: Option<String> = r.get(11)?;
+    let input_s: String = r.get(12)?;
+    let tm_s: String = r.get(15)?;
+    let scopes_s: String = r.get(16)?;
+    let has_secret: i64 = r.get(21)?;
+    Ok(Schedule {
+        path: format!("schedules/{id}"),
+        id,
+        display_name: r.get(1)?,
+        description: r.get(2)?,
+        cron_expr: r.get(3)?,
+        timezone: r.get(4)?,
+        enabled: r.get::<_, i64>(5)? != 0,
+        target_kind: ScheduleTargetKind::parse(&tk_s).unwrap_or(ScheduleTargetKind::Ai),
+        action_id: r.get(7)?,
+        worker_id: r.get(8)?,
+        http_url: r.get(9)?,
+        has_http_secret: has_secret != 0,
+        http_headers: serde_json::from_str(&headers_s).unwrap_or_default(),
+        ai_config: ai_s.and_then(|s| serde_json::from_str(&s).ok()),
+        input: serde_json::from_str(&input_s).unwrap_or_else(|_| json!({})),
+        timeout_ms: r.get(13)?,
+        max_attempts: r.get(14)?,
+        token_mode: TokenMode::parse(&tm_s).unwrap_or(TokenMode::Scoped),
+        token_scopes: serde_json::from_str(&scopes_s).unwrap_or_default(),
+        last_run_time: r.get(17)?,
+        next_run_time: r.get(18)?,
+        create_time: r.get(19)?,
+        update_time: r.get(20)?,
     })
 }
 
@@ -1114,7 +1686,8 @@ fn invocation_from_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Invocation> {
 
 const HOOK_SELECT: &str = "
     SELECT h.id, h.display_name, h.description, h.collection, h.event, h.priority, h.enabled,
-           h.filter_cel, h.transport, h.worker_id, h.http_url, h.http_headers_json, h.timeout_ms,
+           h.filter_cel, h.transport, h.worker_id, h.http_url, h.http_headers_json,
+           h.ai_config_json, h.timeout_ms,
            h.failure_policy, h.max_attempts, h.recheck_on_approval, h.token_mode,
            h.token_scopes_json, h.allow_self_trigger, h.mutates_fields_json,
            h.can_require_proposal, h.create_time, h.update_time,
@@ -1125,11 +1698,20 @@ const HOOK_SELECT: &str = "
 const ACTION_SELECT: &str = "
     SELECT a.id, a.name, a.scope, a.collection, a.display_name, a.description, a.enabled,
            a.execution_mode, a.input_schema_json, a.output_schema_json, a.transport, a.worker_id,
-           a.http_url, a.http_headers_json, a.timeout_ms, a.max_attempts, a.allow_cel,
-           a.require_proposal_cel, a.expose_mcp, a.token_mode, a.token_scopes_json,
+           a.http_url, a.http_headers_json, a.ai_config_json, a.timeout_ms, a.max_attempts,
+           a.allow_cel, a.require_proposal_cel, a.expose_mcp, a.token_mode, a.token_scopes_json,
            a.create_time, a.update_time,
            EXISTS(SELECT 1 FROM hook_secrets s WHERE s.target_kind = 'action' AND s.target_id = a.id)
     FROM actions a
+";
+
+const SCHEDULE_SELECT: &str = "
+    SELECT sc.id, sc.display_name, sc.description, sc.cron_expr, sc.timezone, sc.enabled,
+           sc.target_kind, sc.action_id, sc.worker_id, sc.http_url, sc.http_headers_json,
+           sc.ai_config_json, sc.input_json, sc.timeout_ms, sc.max_attempts, sc.token_mode,
+           sc.token_scopes_json, sc.last_run_time, sc.next_run_time, sc.create_time, sc.update_time,
+           EXISTS(SELECT 1 FROM hook_secrets s WHERE s.target_kind = 'schedule' AND s.target_id = sc.id)
+    FROM schedules sc
 ";
 
 const INVOCATION_SELECT: &str = "
@@ -1165,6 +1747,133 @@ fn set_secret_on_tx(
         }
     }
     Ok(())
+}
+
+/// Atomically enqueues matching `after_proposal_create` or `after_proposal_decide` hooks inside
+/// the caller's SQLite write transaction.
+pub(crate) fn enqueue_proposal_hooks_on_tx(
+    tx: &Connection,
+    event: HookEvent,
+    proposal: &Proposal,
+    actor: &ActorContext,
+) -> Result<Vec<Invocation>> {
+    if !event.is_proposal_event() {
+        return Ok(Vec::new());
+    }
+    let sql = format!(
+        "{HOOK_SELECT}
+         WHERE h.enabled = 1
+           AND h.event = ?1
+           AND (h.collection = 'proposals' OR h.collection = '*')
+         ORDER BY h.priority ASC, h.id ASC"
+    );
+    let hooks: Vec<Hook> = {
+        let mut stmt = tx.prepare(&sql)?;
+        let rows = stmt.query_map(params![event.as_str()], hook_from_row)?;
+        rows.collect::<std::result::Result<_, _>>()?
+    };
+    if hooks.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let prop_json = serde_json::to_value(proposal)
+        .map_err(|e| Error::Internal(format!("can't serialize proposal: {e}")))?;
+    let actor_json = actor.to_cel_value();
+    let now = timefmt::now();
+    let mut created = Vec::new();
+
+    for hook in hooks {
+        let hook_path = format!("hooks/{}", hook.id);
+        if !hook.allow_self_trigger
+            && actor.origin_hook.as_deref().is_some_and(|o| o == hook_path)
+        {
+            continue;
+        }
+        if let Some(ref cel) = hook.filter_cel {
+            let eval_ctx = PolicyEvalContext {
+                actor,
+                record: Some(&prop_json),
+                next: Some(&prop_json),
+                input: Some(&prop_json),
+                changed_fields: &[],
+                ref_resolver: None,
+                grant_checker: None,
+            };
+            if !eval_policy_condition(cel, &eval_ctx).unwrap_or(false) {
+                continue;
+            }
+        }
+        let inv_id = ids::generate("inv");
+        let payload = json!({
+            "invocation_id": inv_id,
+            "kind": event.as_str(),
+            "hook": hook_path,
+            "collection": "proposals",
+            "path": proposal.path,
+            "record_id": proposal.id,
+            "proposal": prop_json,
+            "record": prop_json,
+            "next": prop_json,
+            "actor": actor_json,
+            "trigger_depth": actor.trigger_depth,
+            "origin_hook": actor.origin_hook,
+        });
+        let payload_s = serde_json::to_string(&payload)
+            .map_err(|e| Error::Internal(format!("can't serialize proposal hook payload: {e}")))?;
+
+        let (status, err_json, complete_time) = if actor.trigger_depth >= DEFAULT_MAX_TRIGGER_DEPTH
+        {
+            let err = json!({
+                "type": "about:blank",
+                "title": "Trigger recursion limit exceeded",
+                "status": 422,
+                "detail": format!(
+                    "hook trigger depth limit ({DEFAULT_MAX_TRIGGER_DEPTH}) exceeded for {hook_path}"
+                ),
+            });
+            (
+                InvocationStatus::Failed.as_str(),
+                Some(serde_json::to_string(&err).unwrap_or_default()),
+                Some(now.clone()),
+            )
+        } else {
+            (InvocationStatus::Pending.as_str(), None, None)
+        };
+
+        tx.execute(
+            "INSERT INTO invocations (
+                id, kind, mode, target_kind, target_id, transport, worker_id, operation_id,
+                status, attempt, max_attempts, next_attempt_time, lease_token, lease_expire_time,
+                collection, record_id, actor_path, trigger_depth, origin_hook, payload_json,
+                result_json, error_json, duration_ms, create_time, update_time, complete_time
+             ) VALUES (
+                ?1, ?2, 'async', 'hook', ?3, ?4, ?5, NULL,
+                ?6, 0, ?7, ?8, NULL, NULL,
+                'proposals', ?9, ?10, ?11, ?12, ?13,
+                NULL, ?14, NULL, ?8, ?8, ?15
+             )",
+            params![
+                inv_id,
+                event.as_str(),
+                hook.id,
+                hook.transport.as_str(),
+                hook.worker_id,
+                status,
+                hook.max_attempts,
+                now,
+                proposal.id,
+                actor.path,
+                actor.trigger_depth as i64,
+                actor.origin_hook,
+                payload_s,
+                err_json,
+                complete_time,
+            ],
+        )?;
+        created.push(get_invocation_conn(tx, &inv_id)?);
+    }
+
+    Ok(created)
 }
 
 /// Atomically enqueues matching `after_*` hooks inside the caller's SQLite write transaction.
@@ -1404,6 +2113,182 @@ fn get_action_conn(conn: &Connection, id: &str) -> Result<Action> {
         .ok_or_else(|| Error::NotFound(format!("actions/{id} not found")))
 }
 
+fn get_schedule_conn(conn: &Connection, id: &str) -> Result<Schedule> {
+    let sql = format!("{SCHEDULE_SELECT} WHERE sc.id = ?1");
+    conn.query_row(&sql, params![id], schedule_from_row)
+        .optional()?
+        .ok_or_else(|| Error::NotFound(format!("schedules/{id} not found")))
+}
+
+#[allow(clippy::type_complexity)]
+fn validate_schedule_target(
+    conn: &Connection,
+    target_kind: ScheduleTargetKind,
+    action_id: Option<&str>,
+    worker_id: Option<&str>,
+    http_url: Option<&str>,
+    ai_config: Option<&AiHandlerConfig>,
+) -> Result<(
+    Option<String>,
+    Option<String>,
+    Option<String>,
+    Option<AiHandlerConfig>,
+)> {
+    match target_kind {
+        ScheduleTargetKind::Action => {
+            let aid = action_id
+                .map(|s| s.trim().strip_prefix("actions/").unwrap_or(s.trim()))
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| {
+                    Error::invalid("action_id is required for schedule target_kind \"action\"")
+                })?;
+            ids::validate(aid)?;
+            let action = get_action_conn(conn, aid)?;
+            if action.scope == ActionScope::Record {
+                return Err(Error::invalid(
+                    "schedules cannot directly target record-scoped actions; use a collection or global action",
+                ));
+            }
+            Ok((Some(action.id), None, None, None))
+        }
+        ScheduleTargetKind::Worker => {
+            let (wid, _, _) =
+                validate_transport_fields(conn, TransportKind::Pull, worker_id, None, None)?;
+            Ok((None, wid, None, None))
+        }
+        ScheduleTargetKind::Http => {
+            let (_, url, _) =
+                validate_transport_fields(conn, TransportKind::Http, None, http_url, None)?;
+            Ok((None, None, url, None))
+        }
+        ScheduleTargetKind::Ai => {
+            let (_, _, cfg) =
+                validate_transport_fields(conn, TransportKind::Ai, None, None, ai_config)?;
+            Ok((None, None, None, cfg))
+        }
+    }
+}
+
+fn enqueue_schedule_invocation_on_tx(
+    tx: &Connection,
+    sched: &Schedule,
+    actor: &ActorContext,
+    now: &str,
+    manual: bool,
+) -> Result<Invocation> {
+    let inv_id = ids::generate("inv");
+    match sched.target_kind {
+        ScheduleTargetKind::Action => {
+            let aid = sched.action_id.as_deref().ok_or_else(|| {
+                Error::Internal(format!("{} missing action_id", sched.path))
+            })?;
+            let action = get_action_conn(tx, aid)?;
+            if !action.enabled {
+                return Err(Error::FailedPrecondition(format!(
+                    "{} is disabled",
+                    action.path
+                )));
+            }
+            let payload = json!({
+                "invocation_id": inv_id,
+                "kind": "action",
+                "schedule": sched.path,
+                "cron_expr": sched.cron_expr,
+                "manual_trigger": manual,
+                "scheduled_time": now,
+                "action": action.path,
+                "action_name": action.name,
+                "scope": action.scope.as_str(),
+                "collection": action.collection,
+                "record_id": Value::Null,
+                "record": Value::Null,
+                "input": sched.input,
+                "actor": actor.to_cel_value(),
+                "trigger_depth": actor.trigger_depth,
+                "origin_hook": sched.path,
+            });
+            let payload_s = serde_json::to_string(&payload)
+                .map_err(|e| Error::Internal(format!("can't serialize schedule payload: {e}")))?;
+            tx.execute(
+                "INSERT INTO invocations (
+                    id, kind, mode, target_kind, target_id, transport, worker_id, operation_id,
+                    status, attempt, max_attempts, next_attempt_time, lease_token, lease_expire_time,
+                    collection, record_id, actor_path, trigger_depth, origin_hook, payload_json,
+                    result_json, error_json, duration_ms, create_time, update_time, complete_time
+                 ) VALUES (
+                    ?1, 'schedule', 'async', 'action', ?2, ?3, ?4, NULL,
+                    'pending', 0, ?5, ?6, NULL, NULL,
+                    ?7, NULL, ?8, ?9, ?10, ?11,
+                    NULL, NULL, NULL, ?6, ?6, NULL
+                 )",
+                params![
+                    inv_id,
+                    action.id,
+                    action.transport.as_str(),
+                    action.worker_id,
+                    action.max_attempts.max(sched.max_attempts),
+                    now,
+                    action.collection,
+                    actor.path,
+                    actor.trigger_depth as i64,
+                    sched.path,
+                    payload_s,
+                ],
+            )?;
+            get_invocation_conn(tx, &inv_id)
+        }
+        ScheduleTargetKind::Worker | ScheduleTargetKind::Http | ScheduleTargetKind::Ai => {
+            let transport = match sched.target_kind {
+                ScheduleTargetKind::Worker => TransportKind::Pull,
+                ScheduleTargetKind::Http => TransportKind::Http,
+                ScheduleTargetKind::Ai => TransportKind::Ai,
+                ScheduleTargetKind::Action => unreachable!(),
+            };
+            let payload = json!({
+                "invocation_id": inv_id,
+                "kind": "schedule",
+                "schedule": sched.path,
+                "schedule_id": sched.id,
+                "cron_expr": sched.cron_expr,
+                "manual_trigger": manual,
+                "scheduled_time": now,
+                "input": sched.input,
+                "actor": actor.to_cel_value(),
+                "trigger_depth": actor.trigger_depth,
+                "origin_hook": sched.path,
+            });
+            let payload_s = serde_json::to_string(&payload)
+                .map_err(|e| Error::Internal(format!("can't serialize schedule payload: {e}")))?;
+            tx.execute(
+                "INSERT INTO invocations (
+                    id, kind, mode, target_kind, target_id, transport, worker_id, operation_id,
+                    status, attempt, max_attempts, next_attempt_time, lease_token, lease_expire_time,
+                    collection, record_id, actor_path, trigger_depth, origin_hook, payload_json,
+                    result_json, error_json, duration_ms, create_time, update_time, complete_time
+                 ) VALUES (
+                    ?1, 'schedule', 'async', 'schedule', ?2, ?3, ?4, NULL,
+                    'pending', 0, ?5, ?6, NULL, NULL,
+                    NULL, NULL, ?7, ?8, ?9, ?10,
+                    NULL, NULL, NULL, ?6, ?6, NULL
+                 )",
+                params![
+                    inv_id,
+                    sched.id,
+                    transport.as_str(),
+                    sched.worker_id,
+                    sched.max_attempts,
+                    now,
+                    actor.path,
+                    actor.trigger_depth as i64,
+                    sched.path,
+                    payload_s,
+                ],
+            )?;
+            get_invocation_conn(tx, &inv_id)
+        }
+    }
+}
+
 impl Store {
     // ── Workers ─────────────────────────────────────────────────────────────
 
@@ -1540,9 +2425,14 @@ impl Store {
             params![id],
             |r| r.get(0),
         )?;
-        if hook_refs > 0 || action_refs > 0 {
+        let schedule_refs: i64 = tx.query_row(
+            "SELECT COUNT(*) FROM schedules WHERE worker_id = ?1",
+            params![id],
+            |r| r.get(0),
+        )?;
+        if hook_refs > 0 || action_refs > 0 || schedule_refs > 0 {
             return Err(Error::FailedPrecondition(format!(
-                "workers/{id} is still referenced by {hook_refs} hook(s) and {action_refs} action(s)"
+                "workers/{id} is still referenced by {hook_refs} hook(s), {action_refs} action(s), and {schedule_refs} schedule(s)"
             )));
         }
         let n = tx.execute("DELETE FROM workers WHERE id = ?1", params![id])?;
@@ -1677,7 +2567,14 @@ impl Store {
             _ => ids::generate("hk"),
         };
         let collection = input.collection.trim().to_string();
-        if collection == "*" {
+        if input.event.is_proposal_event() {
+            if collection != "proposals" && collection != "*" {
+                return Err(Error::invalid(format!(
+                    "{} hooks must target collection \"proposals\" or \"*\"",
+                    input.event.as_str()
+                )));
+            }
+        } else if collection == "*" {
             if input.event.is_before() {
                 return Err(Error::invalid(
                     "wildcard collection \"*\" is only supported on after_* hooks",
@@ -1714,12 +2611,18 @@ impl Store {
         if exists.is_some() {
             return Err(Error::AlreadyExists(format!("hooks/{id} already exists")));
         }
-        let (worker_id, http_url) = validate_transport_fields(
+        let (worker_id, http_url, ai_config) = validate_transport_fields(
             &tx,
             input.transport,
             input.worker_id.as_deref(),
             input.http_url.as_deref(),
+            input.ai_config.as_ref(),
         )?;
+        let ai_config_json = ai_config
+            .as_ref()
+            .map(serde_json::to_string)
+            .transpose()
+            .map_err(|e| Error::Internal(format!("can't serialize ai_config: {e}")))?;
         let filter_cel = input
             .filter_cel
             .map(|s| s.trim().to_string())
@@ -1728,14 +2631,14 @@ impl Store {
         tx.execute(
             "INSERT INTO hooks (
                 id, display_name, description, collection, event, priority, enabled, filter_cel,
-                transport, worker_id, http_url, http_headers_json, timeout_ms, failure_policy,
-                max_attempts, recheck_on_approval, token_mode, token_scopes_json,
+                transport, worker_id, http_url, http_headers_json, ai_config_json, timeout_ms,
+                failure_policy, max_attempts, recheck_on_approval, token_mode, token_scopes_json,
                 allow_self_trigger, mutates_fields_json, can_require_proposal, create_time, update_time
              ) VALUES (
                 ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8,
                 ?9, ?10, ?11, ?12, ?13, ?14,
-                ?15, ?16, ?17, ?18,
-                ?19, ?20, ?21, ?22, ?22
+                ?15, ?16, ?17, ?18, ?19,
+                ?20, ?21, ?22, ?23, ?23
              )",
             params![
                 id,
@@ -1750,6 +2653,7 @@ impl Store {
                 worker_id,
                 http_url,
                 serde_json::to_string(&input.http_headers).unwrap_or_else(|_| "{}".into()),
+                ai_config_json,
                 timeout_ms,
                 input.failure_policy.as_str(),
                 max_attempts,
@@ -1834,14 +2738,19 @@ impl Store {
         if let Some(u) = patch.http_url {
             cur.http_url = u;
         }
-        let (worker_id, http_url) = validate_transport_fields(
+        if let Some(ai) = patch.ai_config {
+            cur.ai_config = ai;
+        }
+        let (worker_id, http_url, ai_config) = validate_transport_fields(
             &tx,
             cur.transport,
             cur.worker_id.as_deref(),
             cur.http_url.as_deref(),
+            cur.ai_config.as_ref(),
         )?;
         cur.worker_id = worker_id;
         cur.http_url = http_url;
+        cur.ai_config = ai_config;
 
         if let Some(h) = patch.http_headers {
             cur.http_headers = h;
@@ -1874,15 +2783,22 @@ impl Store {
             cur.can_require_proposal = crp;
         }
 
+        let ai_config_json = cur
+            .ai_config
+            .as_ref()
+            .map(serde_json::to_string)
+            .transpose()
+            .map_err(|e| Error::Internal(format!("can't serialize ai_config: {e}")))?;
+
         let now = timefmt::now();
         tx.execute(
             "UPDATE hooks SET
                 display_name = ?2, description = ?3, priority = ?4, enabled = ?5, filter_cel = ?6,
                 transport = ?7, worker_id = ?8, http_url = ?9, http_headers_json = ?10,
-                timeout_ms = ?11, failure_policy = ?12, max_attempts = ?13,
-                recheck_on_approval = ?14, token_mode = ?15, token_scopes_json = ?16,
-                allow_self_trigger = ?17, mutates_fields_json = ?18, can_require_proposal = ?19,
-                update_time = ?20
+                ai_config_json = ?11, timeout_ms = ?12, failure_policy = ?13, max_attempts = ?14,
+                recheck_on_approval = ?15, token_mode = ?16, token_scopes_json = ?17,
+                allow_self_trigger = ?18, mutates_fields_json = ?19, can_require_proposal = ?20,
+                update_time = ?21
              WHERE id = ?1",
             params![
                 id,
@@ -1895,6 +2811,7 @@ impl Store {
                 cur.worker_id,
                 cur.http_url,
                 serde_json::to_string(&cur.http_headers).unwrap_or_else(|_| "{}".into()),
+                ai_config_json,
                 cur.timeout_ms,
                 cur.failure_policy.as_str(),
                 cur.max_attempts,
@@ -2095,24 +3012,30 @@ impl Store {
             )));
         }
 
-        let (worker_id, http_url) = validate_transport_fields(
+        let (worker_id, http_url, ai_config) = validate_transport_fields(
             &tx,
             input.transport,
             input.worker_id.as_deref(),
             input.http_url.as_deref(),
+            input.ai_config.as_ref(),
         )?;
+        let ai_config_json = ai_config
+            .as_ref()
+            .map(serde_json::to_string)
+            .transpose()
+            .map_err(|e| Error::Internal(format!("can't serialize ai_config: {e}")))?;
 
         tx.execute(
             "INSERT INTO actions (
                 id, name, scope, collection, display_name, description, enabled, execution_mode,
                 input_schema_json, output_schema_json, transport, worker_id, http_url,
-                http_headers_json, timeout_ms, max_attempts, allow_cel, require_proposal_cel,
-                expose_mcp, token_mode, token_scopes_json, create_time, update_time
+                http_headers_json, ai_config_json, timeout_ms, max_attempts, allow_cel,
+                require_proposal_cel, expose_mcp, token_mode, token_scopes_json, create_time, update_time
              ) VALUES (
                 ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8,
                 ?9, ?10, ?11, ?12, ?13,
                 ?14, ?15, ?16, ?17, ?18,
-                ?19, ?20, ?21, ?22, ?22
+                ?19, ?20, ?21, ?22, ?23, ?23
              )",
             params![
                 id,
@@ -2129,6 +3052,7 @@ impl Store {
                 worker_id,
                 http_url,
                 serde_json::to_string(&input.http_headers).unwrap_or_else(|_| "{}".into()),
+                ai_config_json,
                 timeout_ms,
                 max_attempts,
                 allow_cel,
@@ -2258,14 +3182,19 @@ impl Store {
         if let Some(u) = patch.http_url {
             cur.http_url = u;
         }
-        let (worker_id, http_url) = validate_transport_fields(
+        if let Some(ai) = patch.ai_config {
+            cur.ai_config = ai;
+        }
+        let (worker_id, http_url, ai_config) = validate_transport_fields(
             &tx,
             cur.transport,
             cur.worker_id.as_deref(),
             cur.http_url.as_deref(),
+            cur.ai_config.as_ref(),
         )?;
         cur.worker_id = worker_id;
         cur.http_url = http_url;
+        cur.ai_config = ai_config;
 
         if let Some(h) = patch.http_headers {
             cur.http_headers = h;
@@ -2301,14 +3230,21 @@ impl Store {
             cur.token_scopes = sc;
         }
 
+        let ai_config_json = cur
+            .ai_config
+            .as_ref()
+            .map(serde_json::to_string)
+            .transpose()
+            .map_err(|e| Error::Internal(format!("can't serialize ai_config: {e}")))?;
+
         let now = timefmt::now();
         tx.execute(
             "UPDATE actions SET
                 display_name = ?2, description = ?3, enabled = ?4, execution_mode = ?5,
                 input_schema_json = ?6, output_schema_json = ?7, transport = ?8, worker_id = ?9,
-                http_url = ?10, http_headers_json = ?11, timeout_ms = ?12, max_attempts = ?13,
-                allow_cel = ?14, require_proposal_cel = ?15, expose_mcp = ?16, token_mode = ?17,
-                token_scopes_json = ?18, update_time = ?19
+                http_url = ?10, http_headers_json = ?11, ai_config_json = ?12, timeout_ms = ?13,
+                max_attempts = ?14, allow_cel = ?15, require_proposal_cel = ?16, expose_mcp = ?17,
+                token_mode = ?18, token_scopes_json = ?19, update_time = ?20
              WHERE id = ?1",
             params![
                 id,
@@ -2322,6 +3258,7 @@ impl Store {
                 cur.worker_id,
                 cur.http_url,
                 serde_json::to_string(&cur.http_headers).unwrap_or_else(|_| "{}".into()),
+                ai_config_json,
                 cur.timeout_ms,
                 cur.max_attempts,
                 cur.allow_cel,
@@ -2344,6 +3281,16 @@ impl Store {
         let id = id.trim().strip_prefix("actions/").unwrap_or(id.trim());
         let mut conn = self.conn();
         let tx = conn.transaction()?;
+        let schedule_refs: i64 = tx.query_row(
+            "SELECT COUNT(*) FROM schedules WHERE action_id = ?1",
+            params![id],
+            |r| r.get(0),
+        )?;
+        if schedule_refs > 0 {
+            return Err(Error::FailedPrecondition(format!(
+                "actions/{id} is still referenced by {schedule_refs} schedule(s)"
+            )));
+        }
         let n = tx.execute("DELETE FROM actions WHERE id = ?1", params![id])?;
         if n == 0 {
             return Err(Error::NotFound(format!("actions/{id} not found")));
@@ -2354,6 +3301,361 @@ impl Store {
         )?;
         tx.commit()?;
         Ok(())
+    }
+
+    // ── Schedules ───────────────────────────────────────────────────────────
+
+    pub fn create_schedule(&self, input: CreateScheduleInput) -> Result<Schedule> {
+        let id = match input.id {
+            Some(ref raw) if !raw.trim().is_empty() => {
+                let s = raw.trim().strip_prefix("schedules/").unwrap_or(raw.trim());
+                ids::validate(s)?;
+                s.to_string()
+            }
+            _ => ids::generate("sc"),
+        };
+        let cron_expr = input.cron_expr.trim().to_string();
+        let next_run = next_cron_time(&cron_expr, Utc::now())?;
+        let timezone = {
+            let tz = input.timezone.trim();
+            if tz.is_empty() {
+                "UTC".to_string()
+            } else {
+                tz.to_string()
+            }
+        };
+        let input_val = input.input.unwrap_or_else(|| json!({}));
+        if !input_val.is_object() {
+            return Err(Error::invalid("schedule input must be a JSON object"));
+        }
+        let timeout_ms = validate_timeout(
+            input.timeout_ms.unwrap_or(DEFAULT_AFTER_TIMEOUT_MS),
+            false,
+        )?;
+        let max_attempts = validate_max_attempts(input.max_attempts)?;
+        let now = timefmt::now();
+
+        let mut conn = self.conn();
+        let tx = conn.transaction()?;
+        let exists: Option<i64> = tx
+            .query_row("SELECT 1 FROM schedules WHERE id = ?1", params![id], |r| {
+                r.get(0)
+            })
+            .optional()?;
+        if exists.is_some() {
+            return Err(Error::AlreadyExists(format!(
+                "schedules/{id} already exists"
+            )));
+        }
+
+        let (action_id, worker_id, http_url, ai_config) = validate_schedule_target(
+            &tx,
+            input.target_kind,
+            input.action_id.as_deref(),
+            input.worker_id.as_deref(),
+            input.http_url.as_deref(),
+            input.ai_config.as_ref(),
+        )?;
+        let ai_config_json = ai_config
+            .as_ref()
+            .map(serde_json::to_string)
+            .transpose()
+            .map_err(|e| Error::Internal(format!("can't serialize ai_config: {e}")))?;
+
+        let next_run_opt = input.enabled.then_some(next_run);
+        tx.execute(
+            "INSERT INTO schedules (
+                id, display_name, description, cron_expr, timezone, enabled,
+                target_kind, action_id, worker_id, http_url, http_headers_json,
+                ai_config_json, input_json, timeout_ms, max_attempts, token_mode,
+                token_scopes_json, last_run_time, next_run_time, create_time, update_time
+             ) VALUES (
+                ?1, ?2, ?3, ?4, ?5, ?6,
+                ?7, ?8, ?9, ?10, ?11,
+                ?12, ?13, ?14, ?15, ?16,
+                ?17, NULL, ?18, ?19, ?19
+             )",
+            params![
+                id,
+                input.display_name.trim(),
+                input.description.trim(),
+                cron_expr,
+                timezone,
+                if input.enabled { 1 } else { 0 },
+                input.target_kind.as_str(),
+                action_id,
+                worker_id,
+                http_url,
+                serde_json::to_string(&input.http_headers).unwrap_or_else(|_| "{}".into()),
+                ai_config_json,
+                input_val.to_string(),
+                timeout_ms,
+                max_attempts,
+                input.token_mode.as_str(),
+                serde_json::to_string(&input.token_scopes).unwrap_or_else(|_| "[]".into()),
+                next_run_opt,
+                now,
+            ],
+        )?;
+        if input.target_kind == ScheduleTargetKind::Http {
+            if let Some(ref secret) = input.http_secret {
+                set_secret_on_tx(&tx, "schedule", &id, Some(secret), &now)?;
+            }
+        }
+        let sched = get_schedule_conn(&tx, &id)?;
+        tx.commit()?;
+        Ok(sched)
+    }
+
+    pub fn get_schedule(&self, id: &str) -> Result<Schedule> {
+        let id = id.trim().strip_prefix("schedules/").unwrap_or(id.trim());
+        get_schedule_conn(&self.conn(), id)
+    }
+
+    pub fn list_schedules(&self) -> Result<Vec<Schedule>> {
+        let conn = self.conn();
+        let sql = format!("{SCHEDULE_SELECT} ORDER BY sc.create_time ASC, sc.id ASC");
+        let mut stmt = conn.prepare(&sql)?;
+        let rows = stmt.query_map([], schedule_from_row)?;
+        Ok(rows.collect::<std::result::Result<_, _>>()?)
+    }
+
+    pub fn update_schedule(&self, id: &str, patch: UpdateScheduleInput) -> Result<Schedule> {
+        let id = id.trim().strip_prefix("schedules/").unwrap_or(id.trim());
+        let mut conn = self.conn();
+        let tx = conn.transaction()?;
+        let mut cur = get_schedule_conn(&tx, id)?;
+
+        if let Some(v) = patch.display_name {
+            cur.display_name = v.trim().to_string();
+        }
+        if let Some(v) = patch.description {
+            cur.description = v.trim().to_string();
+        }
+        let mut recompute_next = false;
+        if let Some(expr) = patch.cron_expr {
+            let trimmed = expr.trim().to_string();
+            validate_cron_expr(&trimmed)?;
+            cur.cron_expr = trimmed;
+            recompute_next = true;
+        }
+        if let Some(tz) = patch.timezone {
+            let trimmed = tz.trim();
+            cur.timezone = if trimmed.is_empty() {
+                "UTC".into()
+            } else {
+                trimmed.to_string()
+            };
+        }
+        if let Some(en) = patch.enabled {
+            if en && !cur.enabled {
+                recompute_next = true;
+            }
+            cur.enabled = en;
+        }
+        if let Some(tk) = patch.target_kind {
+            cur.target_kind = tk;
+        }
+        if let Some(aid) = patch.action_id {
+            cur.action_id = aid;
+        }
+        if let Some(wid) = patch.worker_id {
+            cur.worker_id = wid;
+        }
+        if let Some(u) = patch.http_url {
+            cur.http_url = u;
+        }
+        if let Some(ai) = patch.ai_config {
+            cur.ai_config = ai;
+        }
+        let (action_id, worker_id, http_url, ai_config) = validate_schedule_target(
+            &tx,
+            cur.target_kind,
+            cur.action_id.as_deref(),
+            cur.worker_id.as_deref(),
+            cur.http_url.as_deref(),
+            cur.ai_config.as_ref(),
+        )?;
+        cur.action_id = action_id;
+        cur.worker_id = worker_id;
+        cur.http_url = http_url;
+        cur.ai_config = ai_config;
+
+        if let Some(h) = patch.http_headers {
+            cur.http_headers = h;
+        }
+        if let Some(inp) = patch.input {
+            if !inp.is_object() {
+                return Err(Error::invalid("schedule input must be a JSON object"));
+            }
+            cur.input = inp;
+        }
+        if let Some(t) = patch.timeout_ms {
+            cur.timeout_ms = validate_timeout(t, false)?;
+        }
+        if let Some(m) = patch.max_attempts {
+            cur.max_attempts = validate_max_attempts(m)?;
+        }
+        if let Some(tm) = patch.token_mode {
+            cur.token_mode = tm;
+        }
+        if let Some(sc) = patch.token_scopes {
+            cur.token_scopes = sc;
+        }
+        if !cur.enabled {
+            cur.next_run_time = None;
+        } else if recompute_next || cur.next_run_time.is_none() {
+            cur.next_run_time = Some(next_cron_time(&cur.cron_expr, Utc::now())?);
+        }
+
+        let ai_config_json = cur
+            .ai_config
+            .as_ref()
+            .map(serde_json::to_string)
+            .transpose()
+            .map_err(|e| Error::Internal(format!("can't serialize ai_config: {e}")))?;
+
+        let now = timefmt::now();
+        tx.execute(
+            "UPDATE schedules SET
+                display_name = ?2, description = ?3, cron_expr = ?4, timezone = ?5, enabled = ?6,
+                target_kind = ?7, action_id = ?8, worker_id = ?9, http_url = ?10,
+                http_headers_json = ?11, ai_config_json = ?12, input_json = ?13, timeout_ms = ?14,
+                max_attempts = ?15, token_mode = ?16, token_scopes_json = ?17, next_run_time = ?18,
+                update_time = ?19
+             WHERE id = ?1",
+            params![
+                id,
+                cur.display_name,
+                cur.description,
+                cur.cron_expr,
+                cur.timezone,
+                if cur.enabled { 1 } else { 0 },
+                cur.target_kind.as_str(),
+                cur.action_id,
+                cur.worker_id,
+                cur.http_url,
+                serde_json::to_string(&cur.http_headers).unwrap_or_else(|_| "{}".into()),
+                ai_config_json,
+                cur.input.to_string(),
+                cur.timeout_ms,
+                cur.max_attempts,
+                cur.token_mode.as_str(),
+                serde_json::to_string(&cur.token_scopes).unwrap_or_else(|_| "[]".into()),
+                cur.next_run_time,
+                now,
+            ],
+        )?;
+        if let Some(opt_secret) = patch.http_secret {
+            set_secret_on_tx(&tx, "schedule", id, opt_secret.as_deref(), &now)?;
+        }
+        let updated = get_schedule_conn(&tx, id)?;
+        tx.commit()?;
+        Ok(updated)
+    }
+
+    pub fn delete_schedule(&self, id: &str) -> Result<()> {
+        let id = id.trim().strip_prefix("schedules/").unwrap_or(id.trim());
+        let mut conn = self.conn();
+        let tx = conn.transaction()?;
+        let n = tx.execute("DELETE FROM schedules WHERE id = ?1", params![id])?;
+        if n == 0 {
+            return Err(Error::NotFound(format!("schedules/{id} not found")));
+        }
+        tx.execute(
+            "DELETE FROM hook_secrets WHERE target_kind = 'schedule' AND target_id = ?1",
+            params![id],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Manually fires a schedule immediately and enqueues its outbox invocation.
+    pub fn trigger_schedule(&self, id: &str, actor: &ActorContext) -> Result<Invocation> {
+        let id = id.trim().strip_prefix("schedules/").unwrap_or(id.trim());
+        let now = timefmt::now();
+        let mut conn = self.conn();
+        let tx = conn.transaction()?;
+        let sched = get_schedule_conn(&tx, id)?;
+        let inv = enqueue_schedule_invocation_on_tx(&tx, &sched, actor, &now, true)?;
+        tx.execute(
+            "UPDATE schedules SET last_run_time = ?2, update_time = ?2 WHERE id = ?1",
+            params![sched.id, now],
+        )?;
+        tx.commit()?;
+        drop(conn);
+        self.notify_outbox_invocations(std::slice::from_ref(&inv));
+        Ok(inv)
+    }
+
+    /// Atomically claims up to `limit` enabled schedules whose `next_run_time <= now`, advances
+    /// their `next_run_time`, and enqueues durable outbox invocations.
+    pub fn claim_due_schedules(&self, limit: usize) -> Result<Vec<Invocation>> {
+        let max_items = limit.clamp(1, 32) as i64;
+        let now_dt = Utc::now();
+        let now = now_dt.format("%Y-%m-%dT%H:%M:%SZ").to_string();
+        let mut conn = self.conn();
+        let tx = conn.transaction()?;
+        let due_sql = format!(
+            "{SCHEDULE_SELECT}
+             WHERE sc.enabled = 1
+               AND sc.next_run_time IS NOT NULL
+               AND sc.next_run_time <= ?1
+             ORDER BY sc.next_run_time ASC, sc.id ASC
+             LIMIT ?2"
+        );
+        let due: Vec<Schedule> = {
+            let mut stmt = tx.prepare(&due_sql)?;
+            let rows = stmt.query_map(params![now, max_items], schedule_from_row)?;
+            rows.collect::<std::result::Result<_, _>>()?
+        };
+        if due.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut created = Vec::with_capacity(due.len());
+        for sched in due {
+            let next_run = next_cron_time(&sched.cron_expr, now_dt)?;
+            tx.execute(
+                "UPDATE schedules SET last_run_time = ?2, next_run_time = ?3, update_time = ?2 WHERE id = ?1",
+                params![sched.id, now, next_run],
+            )?;
+            let sched_principal = Principal::App {
+                id: format!("schedule-{}", sched.id),
+                scopes: sched.token_scopes.clone(),
+                extensions: Vec::new(),
+                user: None,
+                granted: Vec::new(),
+                cel_constraint: None,
+            };
+            let mut sys_actor = ActorContext::from_principal(&sched_principal, false)
+                .with_hook_meta(Some(sched.path.clone()), 0);
+            sys_actor.path = sched.path.clone();
+            sys_actor.principal = sched.path.clone();
+            if let Ok(inv) = enqueue_schedule_invocation_on_tx(&tx, &sched, &sys_actor, &now, false)
+            {
+                created.push(inv);
+            }
+        }
+        tx.commit()?;
+        drop(conn);
+        if !created.is_empty() {
+            self.notify_outbox_invocations(&created);
+        }
+        Ok(created)
+    }
+
+    /// Test / admin helper to force a schedule's `next_run_time` (e.g. for deterministic tests).
+    pub fn set_schedule_next_run_time(&self, id: &str, next_run_time: &str) -> Result<Schedule> {
+        let id = id.trim().strip_prefix("schedules/").unwrap_or(id.trim());
+        let conn = self.conn();
+        let n = conn.execute(
+            "UPDATE schedules SET next_run_time = ?2 WHERE id = ?1",
+            params![id, next_run_time],
+        )?;
+        if n == 0 {
+            return Err(Error::NotFound(format!("schedules/{id} not found")));
+        }
+        get_schedule_conn(&conn, id)
     }
 
     // ── Invocation Tokens ───────────────────────────────────────────────────
@@ -2658,6 +3960,24 @@ impl Store {
         max_items: usize,
         lease_seconds: i64,
     ) -> Result<Vec<Invocation>> {
+        self.lease_due_transport_invocations(TransportKind::Http, max_items, lease_seconds)
+    }
+
+    /// Atomically leases up to `max_items` due async `transport: "ai"` invocations for background dispatch.
+    pub fn lease_due_ai_invocations(
+        &self,
+        max_items: usize,
+        lease_seconds: i64,
+    ) -> Result<Vec<Invocation>> {
+        self.lease_due_transport_invocations(TransportKind::Ai, max_items, lease_seconds)
+    }
+
+    fn lease_due_transport_invocations(
+        &self,
+        transport: TransportKind,
+        max_items: usize,
+        lease_seconds: i64,
+    ) -> Result<Vec<Invocation>> {
         let limit = max_items.clamp(1, 32) as i64;
         let now = timefmt::now();
         let mut conn = self.conn();
@@ -2665,36 +3985,44 @@ impl Store {
         let rows_meta: Vec<(String, String, String)> = {
             let mut stmt = tx.prepare(
                 "SELECT id, target_kind, target_id FROM invocations
-                 WHERE transport = 'http'
+                 WHERE transport = ?1
                    AND mode = 'async'
                    AND (
-                     (status = 'pending' AND next_attempt_time <= ?1)
-                     OR (status = 'leased' AND lease_expire_time IS NOT NULL AND lease_expire_time <= ?1 AND attempt < max_attempts)
+                     (status = 'pending' AND next_attempt_time <= ?2)
+                     OR (status = 'leased' AND lease_expire_time IS NOT NULL AND lease_expire_time <= ?2 AND attempt < max_attempts)
                    )
                  ORDER BY create_time ASC, id ASC
-                 LIMIT ?2",
+                 LIMIT ?3",
             )?;
-            let rows = stmt.query_map(params![now, limit], |r| {
+            let rows = stmt.query_map(params![transport.as_str(), now, limit], |r| {
                 Ok((r.get(0)?, r.get(1)?, r.get(2)?))
             })?;
             rows.collect::<std::result::Result<_, _>>()?
         };
         let mut leased = Vec::with_capacity(rows_meta.len());
         for (id, target_kind, target_id) in rows_meta {
-            let target_timeout_ms: Option<i64> = if target_kind == "hook" {
-                tx.query_row(
-                    "SELECT timeout_ms FROM hooks WHERE id = ?1",
-                    params![target_id],
-                    |r| r.get(0),
-                )
-                .optional()?
-            } else {
-                tx.query_row(
-                    "SELECT timeout_ms FROM actions WHERE id = ?1",
-                    params![target_id],
-                    |r| r.get(0),
-                )
-                .optional()?
+            let target_timeout_ms: Option<i64> = match target_kind.as_str() {
+                "hook" => tx
+                    .query_row(
+                        "SELECT timeout_ms FROM hooks WHERE id = ?1",
+                        params![target_id],
+                        |r| r.get(0),
+                    )
+                    .optional()?,
+                "schedule" => tx
+                    .query_row(
+                        "SELECT timeout_ms FROM schedules WHERE id = ?1",
+                        params![target_id],
+                        |r| r.get(0),
+                    )
+                    .optional()?,
+                _ => tx
+                    .query_row(
+                        "SELECT timeout_ms FROM actions WHERE id = ?1",
+                        params![target_id],
+                        |r| r.get(0),
+                    )
+                    .optional()?,
             };
             let timeout_secs = target_timeout_ms
                 .map(|ms| (ms.clamp(100, 300_000) + 999) / 1000)
@@ -3124,6 +4452,7 @@ mod tests {
                 http_url: None,
                 http_secret: None,
                 http_headers: BTreeMap::new(),
+                ai_config: None,
                 timeout_ms: None,
                 failure_policy: FailurePolicy::FailClosed,
                 max_attempts: 5,
@@ -3153,6 +4482,7 @@ mod tests {
                 http_url: Some("https://example.com/hook".into()),
                 http_secret: Some("whsec_super_secret".into()),
                 http_headers: BTreeMap::new(),
+                ai_config: None,
                 timeout_ms: Some(10_000),
                 failure_policy: FailurePolicy::FailClosed,
                 max_attempts: 3,
@@ -3206,6 +4536,7 @@ mod tests {
                 http_url: None,
                 http_secret: None,
                 http_headers: BTreeMap::new(),
+                ai_config: None,
                 timeout_ms: None,
                 failure_policy: FailurePolicy::FailClosed,
                 max_attempts: 3,
@@ -3327,6 +4658,7 @@ mod tests {
                 http_url: None,
                 http_secret: None,
                 http_headers: BTreeMap::new(),
+                ai_config: None,
                 timeout_ms: Some(15_000),
                 max_attempts: 2,
                 allow_cel: "actor.is_authenticated == true".into(),
@@ -3433,6 +4765,7 @@ mod tests {
                 http_url: Some("https://example.invalid/slow".into()),
                 http_secret: None,
                 http_headers: BTreeMap::new(),
+                ai_config: None,
                 timeout_ms: Some(180_000),
                 failure_policy: FailurePolicy::FailClosed,
                 max_attempts: 3,
@@ -3500,6 +4833,7 @@ mod tests {
                     http_url: None,
                     http_secret: None,
                     http_headers: BTreeMap::new(),
+                ai_config: None,
                     timeout_ms: None,
                     failure_policy: FailurePolicy::FailClosed,
                     max_attempts: 3,
@@ -3536,6 +4870,7 @@ mod tests {
                 http_url: None,
                 http_secret: None,
                 http_headers: BTreeMap::new(),
+                ai_config: None,
                 timeout_ms: None,
                 max_attempts: 2,
                 allow_cel: "actor.is_authenticated == true".into(),
@@ -3577,6 +4912,7 @@ mod tests {
                 http_url: None,
                 http_secret: None,
                 http_headers: BTreeMap::new(),
+                ai_config: None,
                 timeout_ms: None,
                 failure_policy: FailurePolicy::FailClosed,
                 max_attempts: 3,

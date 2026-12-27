@@ -509,11 +509,31 @@ export interface AiUsage {
   output_tokens: number;
 }
 
+export interface AiToolCall {
+  id: string;
+  type: "function";
+  function: {
+    name: string;
+    arguments: string;
+  };
+}
+
+export interface AiMessage {
+  role: "system" | "user" | "assistant" | "tool";
+  content?: string | null;
+  name?: string;
+  tool_call_id?: string;
+  tool_calls?: AiToolCall[];
+}
+
 export interface AiGenerateRequest {
-  prompt: string;
+  prompt?: string;
+  messages?: AiMessage[];
   system?: string;
   tier?: "fast" | "smart" | "vision";
   schema?: Record<string, unknown>;
+  tools?: Record<string, unknown>[];
+  tool_choice?: string | Record<string, unknown>;
   blobs?: string[];
   max_tokens?: number;
 }
@@ -521,6 +541,8 @@ export interface AiGenerateRequest {
 export interface AiGenerateResponse<T = Record<string, unknown>> {
   text?: string;
   data?: T;
+  tool_calls?: AiToolCall[];
+  finish_reason?: string;
   tier: string;
   provider_kind: "local" | "cloud" | "sandbox_stub";
   usage: AiUsage;

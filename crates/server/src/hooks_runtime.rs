@@ -9,13 +9,15 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use homestead_core::policy::{eval_policy_condition, PolicyEvalContext};
 use homestead_core::{
-    ActorContext, BeforeHookDecision, Error, FailurePolicy, HookEvent, Invocation, Principal,
-    Result, Store, TokenMode, TransportKind, DEFAULT_MAX_TRIGGER_DEPTH,
+    ActorContext, AiHandlerConfig, AiHandlerMode, BeforeHookDecision, CreateProposalInput, Error,
+    FailurePolicy, HookEvent, Invocation, OutboxEventContext, Principal, ProposalChange, Result,
+    Store, TokenMode, TransportKind, DEFAULT_MAX_TRIGGER_DEPTH,
 };
 use ring::hmac;
 use serde_json::{json, Value};
 use tokio::sync::{oneshot, Notify};
 
+use crate::ai::{AiContext, AiRequest, AiResponse, AiService};
 use crate::Hub;
 
 /// Result delivered by a Pull Worker `:complete` or `:fail` call to a waiting sync request.
@@ -43,7 +45,7 @@ pub struct BeforeHooksOutcome {
     pub require_proposal: Option<(Option<String>, String)>,
 }
 
-/// In-memory coordination state for Pull Workers, sync waiters, and async HTTP delivery.
+/// In-memory coordination state for Pull Workers, sync waiters, and async HTTP/AI delivery.
 pub struct HookRuntime {
     worker_notifies: Mutex<HashMap<String, Arc<Notify>>>,
     active_pollers: Mutex<HashMap<String, usize>>,
@@ -96,14 +98,14 @@ impl HookRuntime {
         notify.notify_waiters();
     }
 
-    /// Wakes the background async Direct HTTP dispatcher.
+    /// Wakes the background async Direct HTTP & AI dispatcher.
     pub fn wake_http_dispatcher(&self) {
         self.http_notify.notify_one();
     }
 
     /// Wakes the right transport(s) after outbox invocations commit.
     pub fn notify_outbox(&self, invocations: &[Invocation]) {
-        let mut wake_http = false;
+        let mut wake_bg = false;
         for inv in invocations {
             match inv.transport {
                 TransportKind::Pull => {
@@ -111,12 +113,12 @@ impl HookRuntime {
                         self.wake_worker(wid);
                     }
                 }
-                TransportKind::Http => {
-                    wake_http = true;
+                TransportKind::Http | TransportKind::Ai => {
+                    wake_bg = true;
                 }
             }
         }
-        if wake_http {
+        if wake_bg {
             self.wake_http_dispatcher();
         }
     }
@@ -579,6 +581,94 @@ pub async fn dispatch_sync_invocation(
                 Err(other) => Err(other),
             }
         }
+        TransportKind::Ai => {
+            let (ai_cfg, fallback_schema) = if target_kind == "hook" {
+                let h = hub.store.get_hook(target_id).map_err(SyncDispatchError::Core)?;
+                (
+                    h.ai_config.ok_or_else(|| {
+                        SyncDispatchError::Unavailable(format!("{origin_target_path} missing ai_config"))
+                    })?,
+                    None,
+                )
+            } else {
+                let a = hub.store.get_action(target_id).map_err(SyncDispatchError::Core)?;
+                let fallback = a
+                    .output_schema
+                    .as_object()
+                    .filter(|o| o.contains_key("properties") || o.contains_key("required"))
+                    .map(|_| a.output_schema.clone());
+                (
+                    a.ai_config.ok_or_else(|| {
+                        SyncDispatchError::Unavailable(format!("{origin_target_path} missing ai_config"))
+                    })?,
+                    fallback,
+                )
+            };
+            let inv = hub
+                .store
+                .create_sync_invocation(
+                    kind,
+                    target_kind,
+                    target_id,
+                    TransportKind::Ai,
+                    None,
+                    collection,
+                    record_id,
+                    actor,
+                    payload.clone(),
+                )
+                .map_err(SyncDispatchError::Core)?;
+            match execute_ai_handler(
+                hub,
+                origin_target_path,
+                &ai_cfg,
+                fallback_schema.as_ref(),
+                &inv.payload,
+                timeout_ms,
+            )
+            .await
+            {
+                Ok(resp) => {
+                    let elapsed = started.elapsed().as_millis() as i64;
+                    let val = if target_kind == "hook" && kind.starts_with("before_") {
+                        ai_response_to_before_hook_value(&ai_cfg, &inv.payload, &resp)
+                    } else {
+                        let out = resp.data.clone().unwrap_or_else(|| {
+                            json!({
+                                "text": resp.text,
+                                "tier": resp.tier,
+                                "provider_kind": resp.provider_kind,
+                            })
+                        });
+                        json!({
+                            "output": out,
+                            "tier": resp.tier,
+                            "provider_kind": resp.provider_kind,
+                            "usage": resp.usage,
+                        })
+                    };
+                    let _ = hub.store.complete_invocation(&inv.id, None, val.clone(), Some(elapsed));
+                    Ok(val)
+                }
+                Err(err) => {
+                    let elapsed = started.elapsed().as_millis() as i64;
+                    let msg = match &err {
+                        SyncDispatchError::Unavailable(m)
+                        | SyncDispatchError::TimedOut(m)
+                        | SyncDispatchError::InvalidResponse(m) => m.clone(),
+                        SyncDispatchError::Core(e) => e.to_string(),
+                    };
+                    let _ = hub.store.fail_invocation(
+                        &inv.id,
+                        None,
+                        false,
+                        json!({"status": 502, "detail": msg}),
+                        Some(elapsed),
+                    );
+                    Err(err)
+                }
+            }
+        }
     };
 
     if let Some(tid) = token_id {
@@ -974,16 +1064,22 @@ async fn run_before_hooks_inner(
     })
 }
 
-/// Mints an ephemeral `hbi_` token for an async invocation (used by both Pull `:poll` and async HTTP).
+/// Mints an ephemeral `hbi_` token for an async invocation (used by Pull `:poll`, async HTTP, and schedules).
 pub fn mint_async_invocation_token(hub: &Hub, inv: &Invocation) -> Option<(String, String)> {
-    let (token_mode, scopes, timeout_ms, target_path) = if inv.target_kind == "hook" {
-        let h = hub.store.get_hook(&inv.target_id).ok()?;
-        (h.token_mode, h.token_scopes, h.timeout_ms, h.path)
-    } else if inv.target_kind == "action" {
-        let a = hub.store.get_action(&inv.target_id).ok()?;
-        (a.token_mode, a.token_scopes, a.timeout_ms, a.path)
-    } else {
-        return None;
+    let (token_mode, scopes, timeout_ms, target_path) = match inv.target_kind.as_str() {
+        "hook" => {
+            let h = hub.store.get_hook(&inv.target_id).ok()?;
+            (h.token_mode, h.token_scopes, h.timeout_ms, h.path)
+        }
+        "action" => {
+            let a = hub.store.get_action(&inv.target_id).ok()?;
+            (a.token_mode, a.token_scopes, a.timeout_ms, a.path)
+        }
+        "schedule" => {
+            let s = hub.store.get_schedule(&inv.target_id).ok()?;
+            (s.token_mode, s.token_scopes, s.timeout_ms, s.path)
+        }
+        _ => return None,
     };
 
     if token_mode == TokenMode::None {
@@ -1020,7 +1116,7 @@ pub fn mint_async_invocation_token(hub: &Hub, inv: &Invocation) -> Option<(Strin
         .flatten()
 }
 
-/// Starts the background outbox dispatcher (expired lease reaper + async Direct HTTP runner).
+/// Starts the background outbox dispatcher (expired lease reaper + cron scheduler + async HTTP & AI runners).
 pub fn start(hub: Arc<Hub>) {
     let weak = Arc::downgrade(&hub);
     let http_notify = hub.hooks.http_notify.clone();
@@ -1036,25 +1132,414 @@ pub fn start(hub: Arc<Hub>) {
                 break;
             };
             let _ = hub.store.reclaim_expired_leases();
-            let leased = match hub.store.lease_due_http_invocations(8, 60) {
-                Ok(v) => v,
-                Err(_) => continue,
-            };
-            for inv in leased {
-                let hub_clone = Arc::clone(&hub);
-                tokio::spawn(async move {
-                    deliver_async_http_invocation(hub_clone, inv).await;
-                });
+            let _ = hub.store.claim_due_schedules(8);
+
+            if let Ok(leased_http) = hub.store.lease_due_http_invocations(8, 60) {
+                for inv in leased_http {
+                    let hub_clone = Arc::clone(&hub);
+                    tokio::spawn(async move {
+                        deliver_async_http_invocation(hub_clone, inv).await;
+                    });
+                }
+            }
+            if let Ok(leased_ai) = hub.store.lease_due_ai_invocations(4, 90) {
+                for inv in leased_ai {
+                    let hub_clone = Arc::clone(&hub);
+                    tokio::spawn(async move {
+                        deliver_async_ai_invocation(hub_clone, inv).await;
+                    });
+                }
             }
         }
     });
 }
 
+// ── Declarative `transport: "ai"` Execution Helpers ─────────────────────────
+
+fn lookup_json_path<'a>(root: &'a Value, path: &str) -> Option<&'a Value> {
+    let mut cur = root;
+    for seg in path.split('.') {
+        let s = seg.trim();
+        if s.is_empty() {
+            return None;
+        }
+        cur = match cur {
+            Value::Object(map) => map.get(s)?,
+            Value::Array(arr) => arr.get(s.parse::<usize>().ok()?)?,
+            _ => return None,
+        };
+    }
+    Some(cur)
+}
+
+/// Renders `{{path.to.field}}` placeholders in an AI prompt template against `payload`.
+pub fn render_ai_template(template: &str, payload: &Value) -> String {
+    let mut out = String::with_capacity(template.len() + 64);
+    let mut rest = template;
+    while let Some(open) = rest.find("{{") {
+        out.push_str(&rest[..open]);
+        let after_open = &rest[open + 2..];
+        let Some(close) = after_open.find("}}") else {
+            out.push_str(&rest[open..]);
+            return out;
+        };
+        let key = after_open[..close].trim();
+        if let Some(val) = lookup_json_path(payload, key) {
+            match val {
+                Value::String(s) => out.push_str(s),
+                Value::Null => {}
+                Value::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
+                Value::Number(n) => out.push_str(&n.to_string()),
+                other => out.push_str(&other.to_string()),
+            }
+        }
+        rest = &after_open[close + 2..];
+    }
+    out.push_str(rest);
+    out
+}
+
+fn extract_blob_refs(blob_fields: &[String], payload: &Value) -> Vec<String> {
+    let mut out = Vec::new();
+    let roots = [
+        payload.get("next"),
+        payload.get("record"),
+        payload.get("input"),
+        Some(payload),
+    ];
+    for field in blob_fields {
+        let f = field.trim();
+        if f.is_empty() {
+            continue;
+        }
+        for root in roots.into_iter().flatten() {
+            if let Some(v) = lookup_json_path(root, f) {
+                match v {
+                    Value::String(s) if s.starts_with("blobs/") => {
+                        if !out.contains(s) {
+                            out.push(s.clone());
+                        }
+                    }
+                    Value::Array(arr) => {
+                        for item in arr {
+                            if let Some(s) = item.as_str().filter(|s| s.starts_with("blobs/")) {
+                                if !out.iter().any(|x| x == s) {
+                                    out.push(s.to_string());
+                                }
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+                break;
+            }
+        }
+    }
+    out
+}
+
+async fn execute_ai_handler(
+    hub: &Hub,
+    origin_target_path: &str,
+    cfg: &AiHandlerConfig,
+    fallback_schema: Option<&Value>,
+    payload: &Value,
+    timeout_ms: i64,
+) -> std::result::Result<AiResponse, SyncDispatchError> {
+    let rendered_prompt = render_ai_template(&cfg.prompt, payload);
+    let rendered_system = cfg
+        .system
+        .as_deref()
+        .map(|s| render_ai_template(s, payload));
+    let blobs = extract_blob_refs(&cfg.blob_fields, payload);
+    let schema = cfg
+        .output_schema
+        .clone()
+        .or_else(|| fallback_schema.cloned());
+    let req = AiRequest {
+        prompt: rendered_prompt,
+        system: rendered_system,
+        tier: cfg.tier.clone(),
+        schema,
+        blobs,
+        max_tokens: cfg.max_tokens,
+        stream: false,
+        ..AiRequest::default()
+    };
+    let timeout = Duration::from_millis(timeout_ms.clamp(100, 300_000) as u64);
+    let hub_clone = hub.shared_arc().ok_or_else(|| {
+        SyncDispatchError::Unavailable("hub unavailable for AI handler execution".into())
+    })?;
+    let actor_label = origin_target_path.to_string();
+
+    tokio::task::spawn_blocking(move || {
+        let synthetic_admin = Principal::Superuser {
+            id: "ai-automation".into(),
+            email: "ai-automation@homestead.local".into(),
+        };
+        let ctx = AiContext {
+            principal: &synthetic_admin,
+            actor_override: Some(&actor_label),
+            enforce_app_policy: false,
+            sandbox_stub: false,
+            timeout: Some(timeout),
+        };
+        let prepared = AiService::prepare_for_hub(&hub_clone, &ctx, &req)
+            .map_err(|e| SyncDispatchError::Unavailable(e.to_string()))?;
+        prepared
+            .execute(&hub_clone.store, None, None)
+            .map_err(|e| SyncDispatchError::Unavailable(e.to_string()))
+    })
+    .await
+    .map_err(|e| SyncDispatchError::Unavailable(format!("AI handler task failed: {e}")))?
+}
+
+fn ai_response_to_before_hook_value(
+    cfg: &AiHandlerConfig,
+    payload: &Value,
+    resp: &AiResponse,
+) -> Value {
+    let parsed_obj = resp.data.as_ref().filter(|v| v.is_object()).cloned().or_else(|| {
+        resp.text
+            .as_deref()
+            .and_then(|t| serde_json::from_str::<Value>(crate::ai::strip_code_fences(t)).ok())
+            .filter(|v| v.is_object())
+    });
+
+    match cfg.mode {
+        AiHandlerMode::Mutate => match parsed_obj {
+            Some(patch) => json!({ "decision": "mutate", "patch": patch }),
+            None => json!({ "decision": "allow" }),
+        },
+        AiHandlerMode::Propose => {
+            let title = cfg
+                .proposal_title
+                .as_deref()
+                .map(|t| render_ai_template(t, payload));
+            let reason = cfg
+                .proposal_reason
+                .as_deref()
+                .map(|r| render_ai_template(r, payload))
+                .unwrap_or_else(|| "AI hook requested review".into());
+            json!({
+                "decision": "require_proposal",
+                "title": title,
+                "reason": reason,
+                "patch": parsed_obj,
+            })
+        }
+        AiHandlerMode::Output | AiHandlerMode::RecordCreate => {
+            if let Some(obj) = parsed_obj {
+                if obj.get("decision").and_then(Value::as_str).is_some() {
+                    return obj;
+                }
+            }
+            json!({ "decision": "allow" })
+        }
+    }
+}
+
+async fn deliver_async_ai_invocation(hub: Arc<Hub>, inv: Invocation) {
+    let started = Instant::now();
+    let lease_token = inv.lease_token.clone();
+    let (ai_cfg, fallback_schema, timeout_ms, target_path) = match inv.target_kind.as_str() {
+        "hook" => match hub.store.get_hook(&inv.target_id) {
+            Ok(h) => (h.ai_config, None, h.timeout_ms, h.path),
+            Err(e) => {
+                let _ = hub.store.fail_invocation(
+                    &inv.id,
+                    lease_token.as_deref(),
+                    false,
+                    json!({"status": 404, "detail": e.to_string()}),
+                    None,
+                );
+                return;
+            }
+        },
+        "schedule" => match hub.store.get_schedule(&inv.target_id) {
+            Ok(s) => (s.ai_config, None, s.timeout_ms, s.path),
+            Err(e) => {
+                let _ = hub.store.fail_invocation(
+                    &inv.id,
+                    lease_token.as_deref(),
+                    false,
+                    json!({"status": 404, "detail": e.to_string()}),
+                    None,
+                );
+                return;
+            }
+        },
+        _ => match hub.store.get_action(&inv.target_id) {
+            Ok(a) => {
+                let fallback = a
+                    .output_schema
+                    .as_object()
+                    .filter(|o| o.contains_key("properties") || o.contains_key("required"))
+                    .map(|_| a.output_schema.clone());
+                (a.ai_config, fallback, a.timeout_ms, a.path)
+            }
+            Err(e) => {
+                let _ = hub.store.fail_invocation(
+                    &inv.id,
+                    lease_token.as_deref(),
+                    false,
+                    json!({"status": 404, "detail": e.to_string()}),
+                    None,
+                );
+                return;
+            }
+        },
+    };
+    let Some(cfg) = ai_cfg else {
+        let _ = hub.store.fail_invocation(
+            &inv.id,
+            lease_token.as_deref(),
+            false,
+            json!({"status": 500, "detail": "missing ai_config on target"}),
+            None,
+        );
+        return;
+    };
+
+    let res = execute_ai_handler(
+        &hub,
+        &target_path,
+        &cfg,
+        fallback_schema.as_ref(),
+        &inv.payload,
+        timeout_ms,
+    )
+    .await;
+    let elapsed = started.elapsed().as_millis() as i64;
+    match res {
+        Ok(resp) => {
+            let mut result_val = json!({
+                "output": resp.data.clone().unwrap_or_else(|| json!({ "text": resp.text })),
+                "text": resp.text,
+                "data": resp.data,
+                "tier": resp.tier,
+                "provider_kind": resp.provider_kind,
+                "usage": resp.usage,
+            });
+
+            // Optional side-effect for async AI hooks & schedules: stage Proposal or create record.
+            if let Some(ref target_coll) = cfg.target_collection {
+                if let Some(body) = resp.data.as_ref().filter(|v| v.is_object()).cloned() {
+                    let next_depth = inv.trigger_depth.saturating_add(1);
+                    let synthetic_principal = Principal::Superuser {
+                        id: "ai-automation".into(),
+                        email: "ai-automation@homestead.local".into(),
+                    };
+                    let mut synthetic_actor =
+                        ActorContext::from_principal(&synthetic_principal, false)
+                            .with_hook_meta(Some(target_path.clone()), next_depth);
+                    synthetic_actor.path = target_path.clone();
+
+                    match cfg.mode {
+                        AiHandlerMode::Propose => {
+                            let title = cfg
+                                .proposal_title
+                                .as_deref()
+                                .map(|t| render_ai_template(t, &inv.payload))
+                                .unwrap_or_else(|| format!("AI proposal from {target_path}"));
+                            let reason = cfg
+                                .proposal_reason
+                                .as_deref()
+                                .map(|r| render_ai_template(r, &inv.payload))
+                                .unwrap_or_else(|| format!("Generated by {target_path}"));
+                            match hub.store.create_proposal(
+                                &synthetic_principal,
+                                &synthetic_actor,
+                                CreateProposalInput {
+                                    title,
+                                    reason,
+                                    policy_reason: format!("declarative AI handler {target_path}"),
+                                    derived_from: inv
+                                        .payload
+                                        .get("path")
+                                        .and_then(Value::as_str)
+                                        .map(|p| vec![p.to_string()])
+                                        .unwrap_or_default(),
+                                    changes: vec![ProposalChange::RecordCreate {
+                                        collection: target_coll.clone(),
+                                        parent: None,
+                                        id: None,
+                                        body,
+                                    }],
+                                    unwrap_single: true,
+                                },
+                            ) {
+                                Ok((prop, op)) => {
+                                    result_val["proposal"] = json!(prop.path);
+                                    result_val["operation"] = json!(op.path);
+                                }
+                                Err(e) => {
+                                    result_val["side_effect_error"] = json!(e.to_string());
+                                }
+                            }
+                        }
+                        AiHandlerMode::RecordCreate => {
+                            let changed: Vec<String> = body
+                                .as_object()
+                                .map(|o| o.keys().cloned().collect())
+                                .unwrap_or_default();
+                            let outbox_ctx = OutboxEventContext::from_actor(synthetic_actor, changed);
+                            match hub.store.create_as_with_outbox(
+                                target_coll,
+                                None,
+                                body,
+                                &target_path,
+                                None,
+                                Some(&outbox_ctx),
+                            ) {
+                                Ok((rec, _)) => {
+                                    result_val["created_record"] = json!(rec.path());
+                                }
+                                Err(e) => {
+                                    result_val["side_effect_error"] = json!(e.to_string());
+                                }
+                            }
+                        }
+                        AiHandlerMode::Output | AiHandlerMode::Mutate => {}
+                    }
+                }
+            }
+
+            let _ = hub.store.complete_invocation(
+                &inv.id,
+                lease_token.as_deref(),
+                result_val,
+                Some(elapsed),
+            );
+        }
+        Err(err) => {
+            let (retryable, detail) = match err {
+                SyncDispatchError::TimedOut(m) => (true, m),
+                SyncDispatchError::Unavailable(m) => (true, m),
+                SyncDispatchError::InvalidResponse(m) => (false, m),
+                SyncDispatchError::Core(e) => (false, e.to_string()),
+            };
+            let _ = hub.store.fail_invocation(
+                &inv.id,
+                lease_token.as_deref(),
+                retryable,
+                json!({
+                    "type": "about:blank",
+                    "title": "AI invocation failed",
+                    "status": 502,
+                    "detail": detail,
+                }),
+                Some(elapsed),
+            );
+        }
+    }
+}
+
 async fn deliver_async_http_invocation(hub: Arc<Hub>, inv: Invocation) {
     let started = Instant::now();
     let lease_token = inv.lease_token.clone();
-    let (http_url, headers, timeout_ms) = if inv.target_kind == "hook" {
-        match hub.store.get_hook(&inv.target_id) {
+    let (http_url, headers, timeout_ms) = match inv.target_kind.as_str() {
+        "hook" => match hub.store.get_hook(&inv.target_id) {
             Ok(h) => (h.http_url, h.http_headers, h.timeout_ms),
             Err(e) => {
                 let _ = hub.store.fail_invocation(
@@ -1066,9 +1551,21 @@ async fn deliver_async_http_invocation(hub: Arc<Hub>, inv: Invocation) {
                 );
                 return;
             }
-        }
-    } else {
-        match hub.store.get_action(&inv.target_id) {
+        },
+        "schedule" => match hub.store.get_schedule(&inv.target_id) {
+            Ok(s) => (s.http_url, s.http_headers, s.timeout_ms),
+            Err(e) => {
+                let _ = hub.store.fail_invocation(
+                    &inv.id,
+                    lease_token.as_deref(),
+                    false,
+                    json!({"status": 404, "detail": e.to_string()}),
+                    None,
+                );
+                return;
+            }
+        },
+        _ => match hub.store.get_action(&inv.target_id) {
             Ok(a) => (a.http_url, a.http_headers, a.timeout_ms),
             Err(e) => {
                 let _ = hub.store.fail_invocation(
@@ -1080,7 +1577,7 @@ async fn deliver_async_http_invocation(hub: Arc<Hub>, inv: Invocation) {
                 );
                 return;
             }
-        }
+        },
     };
     let Some(url) = http_url else {
         let _ = hub.store.fail_invocation(

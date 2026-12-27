@@ -2,6 +2,7 @@ import { useCallback, useEffect, useState } from "react";
 import {
   Activity,
   Check,
+  Clock,
   Copy,
   Play,
   Plus,
@@ -58,6 +59,8 @@ const HOOK_EVENTS = [
   "after_create",
   "after_update",
   "after_delete",
+  "after_proposal_create",
+  "after_proposal_decide",
 ] as const;
 
 const INVOCATION_STATUSES = [
@@ -91,6 +94,7 @@ export function AutomationView() {
   const [workers, setWorkers] = useState<any[]>([]);
   const [hooks, setHooks] = useState<any[]>([]);
   const [actions, setActions] = useState<any[]>([]);
+  const [schedules, setSchedules] = useState<any[]>([]);
   const [invocations, setInvocations] = useState<any[]>([]);
   const [statusFilter, setStatusFilter] = useState<string>("all");
 
@@ -110,10 +114,15 @@ export function AutomationView() {
   const [hookId, setHookId] = useState("");
   const [hookCollection, setHookCollection] = useState("");
   const [hookEvent, setHookEvent] = useState<string>("before_create");
-  const [hookTransport, setHookTransport] = useState<"pull" | "http">("pull");
+  const [hookTransport, setHookTransport] = useState<"pull" | "http" | "ai">("pull");
   const [hookWorkerId, setHookWorkerId] = useState("");
   const [hookUrl, setHookUrl] = useState("");
   const [hookSecret, setHookSecret] = useState("");
+  const [hookAiPrompt, setHookAiPrompt] = useState("");
+  const [hookAiTier, setHookAiTier] = useState<"fast" | "smart" | "vision">("fast");
+  const [hookAiMode, setHookAiMode] = useState<"output" | "mutate" | "propose" | "record_create">("output");
+  const [hookAiTargetCol, setHookAiTargetCol] = useState("");
+  const [hookAiSchema, setHookAiSchema] = useState("");
   const [hookFailurePolicy, setHookFailurePolicy] = useState<"fail_closed" | "fail_open">("fail_closed");
   const [hookTokenMode, setHookTokenMode] = useState<"none" | "scoped" | "delegated_actor">("none");
   const [hookTokenScopes, setHookTokenScopes] = useState("");
@@ -126,15 +135,35 @@ export function AutomationView() {
   const [actionScope, setActionScope] = useState<"collection" | "record" | "global">("collection");
   const [actionCollection, setActionCollection] = useState("");
   const [actionMode, setActionMode] = useState<"sync" | "async">("sync");
-  const [actionTransport, setActionTransport] = useState<"pull" | "http">("pull");
+  const [actionTransport, setActionTransport] = useState<"pull" | "http" | "ai">("pull");
   const [actionWorkerId, setActionWorkerId] = useState("");
   const [actionUrl, setActionUrl] = useState("");
   const [actionSecret, setActionSecret] = useState("");
+  const [actionAiPrompt, setActionAiPrompt] = useState("");
+  const [actionAiTier, setActionAiTier] = useState<"fast" | "smart" | "vision">("fast");
+  const [actionAiSchema, setActionAiSchema] = useState("");
   const [actionAllowCel, setActionAllowCel] = useState("actor.is_authenticated == true");
   const [actionProposalCel, setActionProposalCel] = useState("");
   const [actionDesc, setActionDesc] = useState("");
   const [actionExposeMcp, setActionExposeMcp] = useState(true);
   const [savingAction, setSavingAction] = useState(false);
+
+  // Create Schedule dialog
+  const [scheduleOpen, setScheduleOpen] = useState(false);
+  const [scheduleId, setScheduleId] = useState("");
+  const [scheduleName, setScheduleName] = useState("");
+  const [scheduleCron, setScheduleCron] = useState("0 9 * * *");
+  const [scheduleTargetKind, setScheduleTargetKind] = useState<"ai" | "action" | "worker" | "http">("ai");
+  const [scheduleActionId, setScheduleActionId] = useState("");
+  const [scheduleWorkerId, setScheduleWorkerId] = useState("");
+  const [scheduleUrl, setScheduleUrl] = useState("");
+  const [scheduleSecret, setScheduleSecret] = useState("");
+  const [scheduleAiPrompt, setScheduleAiPrompt] = useState("");
+  const [scheduleAiTier, setScheduleAiTier] = useState<"fast" | "smart" | "vision">("fast");
+  const [scheduleAiMode, setScheduleAiMode] = useState<"output" | "propose" | "record_create">("output");
+  const [scheduleAiTargetCol, setScheduleAiTargetCol] = useState("");
+  const [scheduleInputJson, setScheduleInputJson] = useState("{}");
+  const [savingSchedule, setSavingSchedule] = useState(false);
 
   // Test-Invoke Action dialog
   const [invokeTarget, setInvokeTarget] = useState<any | null>(null);
@@ -153,15 +182,17 @@ export function AutomationView() {
         statusFilter === "all"
           ? "invocations?limit=100"
           : `invocations?status=${encodeURIComponent(statusFilter)}&limit=100`;
-      const [wRes, hRes, aRes, iRes] = await Promise.all([
+      const [wRes, hRes, aRes, sRes, iRes] = await Promise.all([
         api("GET", "workers"),
         api("GET", "hooks"),
         api("GET", "actions"),
+        api("GET", "schedules"),
         api("GET", invPath),
       ]);
       setWorkers(Array.isArray(wRes?.results) ? wRes.results : []);
       setHooks(Array.isArray(hRes?.results) ? hRes.results : []);
       setActions(Array.isArray(aRes?.results) ? aRes.results : []);
+      setSchedules(Array.isArray(sRes?.results) ? sRes.results : []);
       setInvocations(Array.isArray(iRes?.results) ? iRes.results : []);
     } catch (e: any) {
       toast.error(e?.message || "Failed to load hooks and actions");
@@ -260,9 +291,18 @@ export function AutomationView() {
       if (hookFilterCel.trim()) body.filter_cel = hookFilterCel.trim();
       if (hookTransport === "pull") {
         body.worker_id = hookWorkerId.trim();
-      } else {
+      } else if (hookTransport === "http") {
         body.http_url = hookUrl.trim();
         if (hookSecret.trim()) body.http_secret = hookSecret.trim();
+      } else {
+        const aiCfg: Record<string, unknown> = {
+          prompt: hookAiPrompt.trim(),
+          tier: hookAiTier,
+          mode: hookAiMode,
+        };
+        if (hookAiTargetCol.trim()) aiCfg.target_collection = hookAiTargetCol.trim();
+        if (hookAiSchema.trim()) aiCfg.output_schema = JSON.parse(hookAiSchema);
+        body.ai_config = aiCfg;
       }
       if (hookTokenScopes.trim()) {
         body.token_scopes = hookTokenScopes
@@ -275,6 +315,9 @@ export function AutomationView() {
       setHookId("");
       setHookUrl("");
       setHookSecret("");
+      setHookAiPrompt("");
+      setHookAiTargetCol("");
+      setHookAiSchema("");
       setHookFilterCel("");
       setHookTokenScopes("");
       toast.success(`Hook "${created?.id}" created`);
@@ -325,9 +368,17 @@ export function AutomationView() {
       }
       if (actionTransport === "pull") {
         body.worker_id = actionWorkerId.trim();
-      } else {
+      } else if (actionTransport === "http") {
         body.http_url = actionUrl.trim();
         if (actionSecret.trim()) body.http_secret = actionSecret.trim();
+      } else {
+        const aiCfg: Record<string, unknown> = {
+          prompt: actionAiPrompt.trim(),
+          tier: actionAiTier,
+          mode: "output",
+        };
+        if (actionAiSchema.trim()) aiCfg.output_schema = JSON.parse(actionAiSchema);
+        body.ai_config = aiCfg;
       }
       const created = await api("POST", "actions", body);
       setActionOpen(false);
@@ -335,6 +386,8 @@ export function AutomationView() {
       setActionDesc("");
       setActionUrl("");
       setActionSecret("");
+      setActionAiPrompt("");
+      setActionAiSchema("");
       setActionProposalCel("");
       toast.success(`Action "${created?.id}" created`);
       await loadAll();
@@ -352,6 +405,79 @@ export function AutomationView() {
       await loadAll();
     } catch (e: any) {
       toast.error(e?.message || "Could not delete action");
+    }
+  };
+
+  const handleCreateSchedule = async () => {
+    setSavingSchedule(true);
+    try {
+      const body: Record<string, unknown> = {
+        cron_expr: scheduleCron.trim(),
+        display_name: scheduleName.trim(),
+        target_kind: scheduleTargetKind,
+        input: JSON.parse(scheduleInputJson || "{}"),
+      };
+      if (scheduleId.trim()) body.id = scheduleId.trim();
+      if (scheduleTargetKind === "action") {
+        body.action_id = scheduleActionId.trim();
+      } else if (scheduleTargetKind === "worker") {
+        body.worker_id = scheduleWorkerId.trim();
+      } else if (scheduleTargetKind === "http") {
+        body.http_url = scheduleUrl.trim();
+        if (scheduleSecret.trim()) body.http_secret = scheduleSecret.trim();
+      } else {
+        const aiCfg: Record<string, unknown> = {
+          prompt: scheduleAiPrompt.trim(),
+          tier: scheduleAiTier,
+          mode: scheduleAiMode,
+        };
+        if (scheduleAiTargetCol.trim()) aiCfg.target_collection = scheduleAiTargetCol.trim();
+        body.ai_config = aiCfg;
+      }
+      const created = await api("POST", "schedules", body);
+      setScheduleOpen(false);
+      setScheduleId("");
+      setScheduleName("");
+      setScheduleUrl("");
+      setScheduleSecret("");
+      setScheduleAiPrompt("");
+      setScheduleAiTargetCol("");
+      setScheduleInputJson("{}");
+      toast.success(`Schedule "${created?.id}" created`);
+      await loadAll();
+    } catch (e: any) {
+      toast.error(e?.message || "Could not create schedule");
+    } finally {
+      setSavingSchedule(false);
+    }
+  };
+
+  const handleToggleSchedule = async (s: any) => {
+    try {
+      await api("PATCH", `schedules/${encodeURIComponent(s.id)}`, { enabled: !s.enabled });
+      await loadAll();
+    } catch (e: any) {
+      toast.error(e?.message || "Could not update schedule");
+    }
+  };
+
+  const handleTriggerSchedule = async (id: string) => {
+    try {
+      await api("POST", `schedules/${encodeURIComponent(id)}:trigger`, {});
+      toast.success(`Triggered schedules/${id}`);
+      await loadAll();
+    } catch (e: any) {
+      toast.error(e?.message || "Could not trigger schedule");
+    }
+  };
+
+  const handleDeleteSchedule = async (id: string) => {
+    try {
+      await api("DELETE", `schedules/${encodeURIComponent(id)}`);
+      toast.success(`Deleted schedules/${id}`);
+      await loadAll();
+    } catch (e: any) {
+      toast.error(e?.message || "Could not delete schedule");
     }
   };
 
@@ -425,6 +551,10 @@ export function AutomationView() {
           <TabsTrigger value="actions" className="gap-1.5">
             <Zap className="size-3.5" />
             Custom Actions ({actions.length})
+          </TabsTrigger>
+          <TabsTrigger value="schedules" className="gap-1.5">
+            <Clock className="size-3.5" />
+            Schedules ({schedules.length})
           </TabsTrigger>
           <TabsTrigger value="invocations" className="gap-1.5">
             <Activity className="size-3.5" />
@@ -585,7 +715,11 @@ export function AutomationView() {
                           </div>
                         </TableCell>
                         <TableCell className="text-xs font-mono text-muted-foreground">
-                          {h.transport === "pull" ? `workers/${h.worker_id}` : h.http_url}
+                          {h.transport === "pull"
+                            ? `workers/${h.worker_id}`
+                            : h.transport === "ai"
+                              ? `ai (${h.ai_config?.tier || "fast"} · ${h.ai_config?.mode || "output"})`
+                              : h.http_url}
                         </TableCell>
                         <TableCell className="text-xs text-muted-foreground">
                           {h.failure_policy} · {h.timeout_ms}ms
@@ -636,7 +770,7 @@ export function AutomationView() {
                 <EmptyState
                   icon={<Zap className="size-6" />}
                   title="No custom actions yet"
-                  detail="Register a collection, record, or global action backed by a Pull Worker or Direct HTTP URL."
+                  detail="Register a collection, record, or global action backed by a Pull Worker, Direct HTTP URL, or built-in AI."
                   action={
                     <Button size="sm" onClick={() => setActionOpen(true)}>
                       <Plus className="mr-1.5 size-3.5" />
@@ -677,7 +811,11 @@ export function AutomationView() {
                             {a.expose_mcp && <Badge variant="secondary">MCP</Badge>}
                           </TableCell>
                           <TableCell className="font-mono text-xs text-muted-foreground">
-                            {a.transport === "pull" ? `workers/${a.worker_id}` : a.http_url}
+                            {a.transport === "pull"
+                              ? `workers/${a.worker_id}`
+                              : a.transport === "ai"
+                                ? `ai (${a.ai_config?.tier || "fast"})`
+                                : a.http_url}
                           </TableCell>
                           <TableCell className="text-right space-x-1">
                             <Button
@@ -705,6 +843,101 @@ export function AutomationView() {
                         </TableRow>
                       );
                     })}
+                  </TableBody>
+                </Table>
+              )}
+            </CardContent>
+          </Card>
+        </TabsContent>
+
+        {/* Schedules Tab */}
+        <TabsContent value="schedules" className="space-y-4">
+          <Card>
+            <CardHeader className="flex flex-row items-center justify-between gap-4">
+              <div>
+                <CardTitle>Scheduled Triggers</CardTitle>
+                <CardDescription>
+                  Run AI prompts, actions, workers, or webhooks on a cron schedule.
+                </CardDescription>
+              </div>
+              <Button size="sm" onClick={() => setScheduleOpen(true)}>
+                <Plus className="mr-1.5 size-3.5" />
+                New Schedule
+              </Button>
+            </CardHeader>
+            <CardContent>
+              {loading ? (
+                <Skeleton className="h-24 w-full" />
+              ) : schedules.length === 0 ? (
+                <EmptyState
+                  icon={<Clock className="size-6" />}
+                  title="No scheduled triggers yet"
+                  detail="Schedule recurring proactive agent jobs using 5-field cron expressions (UTC) or @hourly / @daily."
+                  action={
+                    <Button size="sm" onClick={() => setScheduleOpen(true)}>
+                      <Plus className="mr-1.5 size-3.5" />
+                      Create Schedule
+                    </Button>
+                  }
+                />
+              ) : (
+                <Table>
+                  <TableHeader>
+                    <TableRow>
+                      <TableHead>Schedule</TableHead>
+                      <TableHead>Cron (UTC)</TableHead>
+                      <TableHead>Target</TableHead>
+                      <TableHead>Next Run</TableHead>
+                      <TableHead className="text-right">Controls</TableHead>
+                    </TableRow>
+                  </TableHeader>
+                  <TableBody>
+                    {schedules.map((s) => (
+                      <TableRow key={s.id}>
+                        <TableCell>
+                          <div className="font-mono text-sm font-medium">{s.id}</div>
+                          {s.display_name && (
+                            <div className="text-xs text-muted-foreground">{s.display_name}</div>
+                          )}
+                        </TableCell>
+                        <TableCell className="font-mono text-xs">{s.cron_expr}</TableCell>
+                        <TableCell className="font-mono text-xs text-muted-foreground">
+                          {s.target_kind === "action"
+                            ? `actions/${s.action_id}`
+                            : s.target_kind === "worker"
+                              ? `workers/${s.worker_id}`
+                              : s.target_kind === "ai"
+                                ? `ai (${s.ai_config?.tier || "fast"} · ${s.ai_config?.mode || "output"})`
+                                : s.http_url}
+                        </TableCell>
+                        <TableCell className="text-xs text-muted-foreground">
+                          {s.next_run_time ? when(s.next_run_time) : "—"}
+                        </TableCell>
+                        <TableCell className="text-right space-x-1">
+                          <Switch
+                            checked={Boolean(s.enabled)}
+                            onCheckedChange={() => handleToggleSchedule(s)}
+                            aria-label={`Toggle schedule ${s.id}`}
+                          />
+                          <Button
+                            variant="outline"
+                            size="sm"
+                            onClick={() => handleTriggerSchedule(s.id)}
+                          >
+                            <Play className="mr-1 size-3" />
+                            Run Now
+                          </Button>
+                          <Button
+                            variant="ghost"
+                            size="icon"
+                            onClick={() => handleDeleteSchedule(s.id)}
+                            aria-label={`Delete schedule ${s.id}`}
+                          >
+                            <Trash2 className="size-4 text-destructive" />
+                          </Button>
+                        </TableCell>
+                      </TableRow>
+                    ))}
                   </TableBody>
                 </Table>
               )}
@@ -937,7 +1170,7 @@ export function AutomationView() {
                 <Label>Transport</Label>
                 <Select
                   value={hookTransport}
-                  onValueChange={(v) => setHookTransport(v as "pull" | "http")}
+                  onValueChange={(v) => setHookTransport(v as "pull" | "http" | "ai")}
                 >
                   <SelectTrigger>
                     <SelectValue />
@@ -945,6 +1178,7 @@ export function AutomationView() {
                   <SelectContent>
                     <SelectItem value="pull">Pull Worker</SelectItem>
                     <SelectItem value="http">Direct HTTP</SelectItem>
+                    <SelectItem value="ai">Built-in AI (zero worker)</SelectItem>
                   </SelectContent>
                 </Select>
               </div>
@@ -958,7 +1192,7 @@ export function AutomationView() {
                   onChange={(e) => setHookWorkerId(e.target.value)}
                 />
               </div>
-            ) : (
+            ) : hookTransport === "http" ? (
               <div className="grid grid-cols-2 gap-3">
                 <div className="space-y-1">
                   <Label>HTTP URL</Label>
@@ -975,6 +1209,75 @@ export function AutomationView() {
                     placeholder="whsec_..."
                     value={hookSecret}
                     onChange={(e) => setHookSecret(e.target.value)}
+                  />
+                </div>
+              </div>
+            ) : (
+              <div className="space-y-2 rounded-md border bg-muted/30 p-3">
+                <div className="space-y-1">
+                  <Label>AI Prompt Template</Label>
+                  <Textarea
+                    rows={3}
+                    placeholder="Categorize this expense: {{record.description}} (${{record.amount}})"
+                    value={hookAiPrompt}
+                    onChange={(e) => setHookAiPrompt(e.target.value)}
+                  />
+                </div>
+                <div className="grid grid-cols-2 gap-3">
+                  <div className="space-y-1">
+                    <Label>AI Tier</Label>
+                    <Select
+                      value={hookAiTier}
+                      onValueChange={(v) => setHookAiTier(v as "fast" | "smart" | "vision")}
+                    >
+                      <SelectTrigger>
+                        <SelectValue />
+                      </SelectTrigger>
+                      <SelectContent>
+                        <SelectItem value="fast">fast</SelectItem>
+                        <SelectItem value="smart">smart</SelectItem>
+                        <SelectItem value="vision">vision</SelectItem>
+                      </SelectContent>
+                    </Select>
+                  </div>
+                  <div className="space-y-1">
+                    <Label>AI Mode</Label>
+                    <Select
+                      value={hookAiMode}
+                      onValueChange={(v) =>
+                        setHookAiMode(v as "output" | "mutate" | "propose" | "record_create")
+                      }
+                    >
+                      <SelectTrigger>
+                        <SelectValue />
+                      </SelectTrigger>
+                      <SelectContent>
+                        <SelectItem value="output">output</SelectItem>
+                        <SelectItem value="mutate">mutate (before_*)</SelectItem>
+                        <SelectItem value="propose">propose (after_*)</SelectItem>
+                        <SelectItem value="record_create">record_create (after_*)</SelectItem>
+                      </SelectContent>
+                    </Select>
+                  </div>
+                </div>
+                {(hookAiMode === "propose" || hookAiMode === "record_create") && (
+                  <div className="space-y-1">
+                    <Label>Target Collection</Label>
+                    <Input
+                      placeholder={collectionNames[0] || "alerts"}
+                      value={hookAiTargetCol}
+                      onChange={(e) => setHookAiTargetCol(e.target.value)}
+                    />
+                  </div>
+                )}
+                <div className="space-y-1">
+                  <Label>Output JSON Schema (optional)</Label>
+                  <Textarea
+                    rows={2}
+                    className="font-mono text-xs"
+                    placeholder='{"type":"object","properties":{"category":{"type":"string"}}}'
+                    value={hookAiSchema}
+                    onChange={(e) => setHookAiSchema(e.target.value)}
                   />
                 </div>
               </div>
@@ -1108,7 +1411,7 @@ export function AutomationView() {
                 <Label>Transport</Label>
                 <Select
                   value={actionTransport}
-                  onValueChange={(v) => setActionTransport(v as "pull" | "http")}
+                  onValueChange={(v) => setActionTransport(v as "pull" | "http" | "ai")}
                 >
                   <SelectTrigger>
                     <SelectValue />
@@ -1116,6 +1419,7 @@ export function AutomationView() {
                   <SelectContent>
                     <SelectItem value="pull">Pull Worker</SelectItem>
                     <SelectItem value="http">Direct HTTP</SelectItem>
+                    <SelectItem value="ai">Built-in AI (zero worker)</SelectItem>
                   </SelectContent>
                 </Select>
               </div>
@@ -1129,7 +1433,7 @@ export function AutomationView() {
                   onChange={(e) => setActionWorkerId(e.target.value)}
                 />
               </div>
-            ) : (
+            ) : actionTransport === "http" ? (
               <div className="grid grid-cols-2 gap-3">
                 <div className="space-y-1">
                   <Label>HTTP URL</Label>
@@ -1145,6 +1449,44 @@ export function AutomationView() {
                     type="password"
                     value={actionSecret}
                     onChange={(e) => setActionSecret(e.target.value)}
+                  />
+                </div>
+              </div>
+            ) : (
+              <div className="space-y-2 rounded-md border bg-muted/30 p-3">
+                <div className="space-y-1">
+                  <Label>AI Prompt Template</Label>
+                  <Textarea
+                    rows={3}
+                    placeholder="Summarize {{record.title}} with context {{input.focus}}"
+                    value={actionAiPrompt}
+                    onChange={(e) => setActionAiPrompt(e.target.value)}
+                  />
+                </div>
+                <div className="space-y-1">
+                  <Label>AI Tier</Label>
+                  <Select
+                    value={actionAiTier}
+                    onValueChange={(v) => setActionAiTier(v as "fast" | "smart" | "vision")}
+                  >
+                    <SelectTrigger>
+                      <SelectValue />
+                    </SelectTrigger>
+                    <SelectContent>
+                      <SelectItem value="fast">fast</SelectItem>
+                      <SelectItem value="smart">smart</SelectItem>
+                      <SelectItem value="vision">vision</SelectItem>
+                    </SelectContent>
+                  </Select>
+                </div>
+                <div className="space-y-1">
+                  <Label>Output JSON Schema (optional)</Label>
+                  <Textarea
+                    rows={2}
+                    className="font-mono text-xs"
+                    placeholder='{"type":"object","properties":{"summary":{"type":"string"}}}'
+                    value={actionAiSchema}
+                    onChange={(e) => setActionAiSchema(e.target.value)}
                   />
                 </div>
               </div>
@@ -1183,6 +1525,178 @@ export function AutomationView() {
             </Button>
             <Button onClick={handleCreateAction} disabled={savingAction}>
               {savingAction ? "Creating..." : "Create Action"}
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
+
+      {/* Create Schedule Dialog */}
+      <Dialog open={scheduleOpen} onOpenChange={setScheduleOpen}>
+        <DialogContent className="max-w-lg">
+          <DialogHeader>
+            <DialogTitle>Create Scheduled Trigger</DialogTitle>
+            <DialogDescription>
+              Enqueue a recurring job into Homestead&apos;s durable invocation queue on a UTC cron schedule.
+            </DialogDescription>
+          </DialogHeader>
+          <div className="space-y-3">
+            <div className="grid grid-cols-2 gap-3">
+              <div className="space-y-1">
+                <Label>Schedule ID (optional)</Label>
+                <Input
+                  placeholder="daily-digest"
+                  value={scheduleId}
+                  onChange={(e) => setScheduleId(e.target.value)}
+                />
+              </div>
+              <div className="space-y-1">
+                <Label>Cron Expression (UTC)</Label>
+                <Input
+                  placeholder="0 9 * * * or @daily"
+                  value={scheduleCron}
+                  onChange={(e) => setScheduleCron(e.target.value)}
+                />
+              </div>
+            </div>
+            <div className="grid grid-cols-2 gap-3">
+              <div className="space-y-1">
+                <Label>Display Name</Label>
+                <Input
+                  placeholder="Daily Digest"
+                  value={scheduleName}
+                  onChange={(e) => setScheduleName(e.target.value)}
+                />
+              </div>
+              <div className="space-y-1">
+                <Label>Target Kind</Label>
+                <Select
+                  value={scheduleTargetKind}
+                  onValueChange={(v) => setScheduleTargetKind(v as "ai" | "action" | "worker" | "http")}
+                >
+                  <SelectTrigger>
+                    <SelectValue />
+                  </SelectTrigger>
+                  <SelectContent>
+                    <SelectItem value="ai">Built-in AI</SelectItem>
+                    <SelectItem value="action">Custom Action</SelectItem>
+                    <SelectItem value="worker">Pull Worker</SelectItem>
+                    <SelectItem value="http">Direct HTTP</SelectItem>
+                  </SelectContent>
+                </Select>
+              </div>
+            </div>
+            {scheduleTargetKind === "action" ? (
+              <div className="space-y-1">
+                <Label>Action ID</Label>
+                <Input
+                  placeholder={actions[0]?.id || "invoices-digest"}
+                  value={scheduleActionId}
+                  onChange={(e) => setScheduleActionId(e.target.value)}
+                />
+              </div>
+            ) : scheduleTargetKind === "worker" ? (
+              <div className="space-y-1">
+                <Label>Worker ID</Label>
+                <Input
+                  placeholder={workers[0]?.id || "digest-worker"}
+                  value={scheduleWorkerId}
+                  onChange={(e) => setScheduleWorkerId(e.target.value)}
+                />
+              </div>
+            ) : scheduleTargetKind === "http" ? (
+              <div className="grid grid-cols-2 gap-3">
+                <div className="space-y-1">
+                  <Label>HTTP URL</Label>
+                  <Input
+                    placeholder="https://hooks.example.com/cron"
+                    value={scheduleUrl}
+                    onChange={(e) => setScheduleUrl(e.target.value)}
+                  />
+                </div>
+                <div className="space-y-1">
+                  <Label>HMAC Secret (optional)</Label>
+                  <Input
+                    type="password"
+                    value={scheduleSecret}
+                    onChange={(e) => setScheduleSecret(e.target.value)}
+                  />
+                </div>
+              </div>
+            ) : (
+              <div className="space-y-2 rounded-md border bg-muted/30 p-3">
+                <div className="space-y-1">
+                  <Label>AI Prompt Template</Label>
+                  <Textarea
+                    rows={3}
+                    placeholder="Draft a short status check for {{schedule.display_name}}"
+                    value={scheduleAiPrompt}
+                    onChange={(e) => setScheduleAiPrompt(e.target.value)}
+                  />
+                </div>
+                <div className="grid grid-cols-2 gap-3">
+                  <div className="space-y-1">
+                    <Label>AI Tier</Label>
+                    <Select
+                      value={scheduleAiTier}
+                      onValueChange={(v) => setScheduleAiTier(v as "fast" | "smart" | "vision")}
+                    >
+                      <SelectTrigger>
+                        <SelectValue />
+                      </SelectTrigger>
+                      <SelectContent>
+                        <SelectItem value="fast">fast</SelectItem>
+                        <SelectItem value="smart">smart</SelectItem>
+                        <SelectItem value="vision">vision</SelectItem>
+                      </SelectContent>
+                    </Select>
+                  </div>
+                  <div className="space-y-1">
+                    <Label>AI Mode</Label>
+                    <Select
+                      value={scheduleAiMode}
+                      onValueChange={(v) =>
+                        setScheduleAiMode(v as "output" | "propose" | "record_create")
+                      }
+                    >
+                      <SelectTrigger>
+                        <SelectValue />
+                      </SelectTrigger>
+                      <SelectContent>
+                        <SelectItem value="output">output</SelectItem>
+                        <SelectItem value="propose">propose</SelectItem>
+                        <SelectItem value="record_create">record_create</SelectItem>
+                      </SelectContent>
+                    </Select>
+                  </div>
+                </div>
+                {(scheduleAiMode === "propose" || scheduleAiMode === "record_create") && (
+                  <div className="space-y-1">
+                    <Label>Target Collection</Label>
+                    <Input
+                      placeholder={collectionNames[0] || "digests"}
+                      value={scheduleAiTargetCol}
+                      onChange={(e) => setScheduleAiTargetCol(e.target.value)}
+                    />
+                  </div>
+                )}
+              </div>
+            )}
+            <div className="space-y-1">
+              <Label>Static Input JSON</Label>
+              <Textarea
+                rows={2}
+                className="font-mono text-xs"
+                value={scheduleInputJson}
+                onChange={(e) => setScheduleInputJson(e.target.value)}
+              />
+            </div>
+          </div>
+          <DialogFooter>
+            <Button variant="outline" onClick={() => setScheduleOpen(false)}>
+              Cancel
+            </Button>
+            <Button onClick={handleCreateSchedule} disabled={savingSchedule}>
+              {savingSchedule ? "Creating..." : "Create Schedule"}
             </Button>
           </DialogFooter>
         </DialogContent>

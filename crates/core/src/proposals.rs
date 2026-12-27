@@ -510,6 +510,10 @@ fn row_to_proposal(r: &rusqlite::Row<'_>) -> rusqlite::Result<Proposal> {
     })
 }
 
+pub(crate) fn get_proposal_row_conn(conn: &Connection, id: &str) -> Result<Proposal> {
+    get_proposal_row(conn, id)
+}
+
 fn get_proposal_row(conn: &Connection, id: &str) -> Result<Proposal> {
     conn.query_row(
         "SELECT id, operation_id, status, title, reason, policy_reason, derived_from,
@@ -1210,9 +1214,18 @@ impl Store {
         )?;
         let prop = get_proposal_row(&tx, &prop_id)?;
         append_proposal_change(&tx, &prop, &actor.path, 1, "create", &now)?;
+        let proposal_outbox = crate::hooks::enqueue_proposal_hooks_on_tx(
+            &tx,
+            crate::hooks::HookEvent::AfterProposalCreate,
+            &prop,
+            actor,
+        )?;
         tx.commit()?;
         drop(conn);
         self.notify_latest_change();
+        if !proposal_outbox.is_empty() {
+            self.notify_outbox_invocations(&proposal_outbox);
+        }
         Ok((prop, op))
     }
 
@@ -1789,6 +1802,12 @@ impl Store {
         };
         let updated_prop = get_proposal_row(&tx, id)?;
         append_proposal_change(&tx, &updated_prop, &approver, 2, "update", &now)?;
+        enqueued_outbox.extend(crate::hooks::enqueue_proposal_hooks_on_tx(
+            &tx,
+            crate::hooks::HookEvent::AfterProposalDecide,
+            &updated_prop,
+            &approver_actor,
+        )?);
         tx.commit()?;
         drop(conn);
         self.invalidate_group_cache();
@@ -1845,9 +1864,19 @@ impl Store {
         let op = complete_operation_on_tx(&tx, &proposal.operation_id, None, Some(&err), &now)?;
         let updated_prop = get_proposal_row(&tx, id)?;
         append_proposal_change(&tx, &updated_prop, &decider, 2, "update", &now)?;
+        let decider_actor = ActorContext::from_principal(who, false);
+        let proposal_outbox = crate::hooks::enqueue_proposal_hooks_on_tx(
+            &tx,
+            crate::hooks::HookEvent::AfterProposalDecide,
+            &updated_prop,
+            &decider_actor,
+        )?;
         tx.commit()?;
         drop(conn);
         self.notify_latest_change();
+        if !proposal_outbox.is_empty() {
+            self.notify_outbox_invocations(&proposal_outbox);
+        }
         Ok((updated_prop, op))
     }
 }

@@ -2543,6 +2543,7 @@ pub(crate) async fn call_tool(
                 blobs,
                 max_tokens,
                 stream: false,
+                ..Default::default()
             };
             let hub_clone = hub.clone();
             let who_clone = who.clone();

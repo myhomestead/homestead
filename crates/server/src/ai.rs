@@ -80,12 +80,36 @@ const DEFAULT_OPENAI_BASE: &str = "https://api.openai.com/v1";
 const DEFAULT_GEMINI_BASE: &str = "https://generativelanguage.googleapis.com/v1beta/openai";
 const MODEL_PROBE_TIMEOUT: Duration = Duration::from_millis(1500);
 
+/// One turn in a multi-turn AI conversation (OpenAI Chat Completions compatible).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct AiMessage {
+    /// `"system" | "user" | "assistant" | "tool"`
+    pub role: String,
+    #[serde(default)]
+    pub content: Value,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_calls: Option<Vec<Value>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_call_id: Option<String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct AiRequest {
     #[serde(default)]
     pub prompt: String,
     #[serde(default)]
     pub system: Option<String>,
+    /// Optional multi-turn conversation messages (`role`, `content`, `tool_calls`, `tool_call_id`).
+    #[serde(default)]
+    pub messages: Vec<AiMessage>,
+    /// Optional OpenAI-format tool definitions (`[{ type: "function", function: { name, description, parameters } }]`).
+    #[serde(default)]
+    pub tools: Vec<Value>,
+    /// Optional OpenAI-format `tool_choice` (`"auto" | "none" | "required" | { type: "function", function: { name } }`).
+    #[serde(default)]
+    pub tool_choice: Option<Value>,
     /// `"fast" | "smart" | "vision"`. Defaults to `"vision"` when `blobs` is
     /// non-empty, otherwise `"fast"`.
     #[serde(default)]
@@ -112,10 +136,22 @@ pub struct AiResponse {
     pub text: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub data: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_calls: Option<Vec<Value>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub finish_reason: Option<String>,
     pub tier: String,
     /// `"local" | "cloud" | "sandbox_stub"`
     pub provider_kind: String,
     pub usage: AiUsage,
+}
+
+#[derive(Debug, Clone, Default)]
+struct ProviderReply {
+    text: String,
+    usage: AiUsage,
+    tool_calls: Option<Vec<Value>>,
+    finish_reason: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -652,12 +688,71 @@ pub fn generate_stub_value(schema: &Value, field_name: &str) -> Value {
 
 /// Builds a deterministic sandbox stub response (zero network I/O).
 pub fn generate_stub_response(req: &AiRequest, tier: &str) -> AiResponse {
+    let last_is_tool = req
+        .messages
+        .last()
+        .is_some_and(|m| m.role.eq_ignore_ascii_case("tool"));
+    let forced_tool_name = req
+        .tool_choice
+        .as_ref()
+        .and_then(|tc| {
+            tc.get("function")
+                .and_then(|f| f.get("name"))
+                .and_then(Value::as_str)
+                .map(str::to_string)
+                .or_else(|| {
+                    (tc.as_str() == Some("required")).then(|| {
+                        req.tools
+                            .first()
+                            .and_then(|t| t.get("function").and_then(|f| f.get("name")))
+                            .and_then(Value::as_str)
+                            .unwrap_or("tool")
+                            .to_string()
+                    })
+                })
+        });
+    if !last_is_tool {
+        if let Some(tool_name) = forced_tool_name {
+            let params_schema = req
+                .tools
+                .iter()
+                .find(|t| {
+                    t.get("function")
+                        .and_then(|f| f.get("name"))
+                        .and_then(Value::as_str)
+                        == Some(tool_name.as_str())
+                })
+                .and_then(|t| t.get("function").and_then(|f| f.get("parameters")));
+            let args_val = params_schema
+                .map(|s| generate_stub_value(s, "arg"))
+                .unwrap_or_else(|| json!({}));
+            let args_str = serde_json::to_string(&args_val).unwrap_or_else(|_| "{}".into());
+            return AiResponse {
+                text: None,
+                data: None,
+                tool_calls: Some(vec![json!({
+                    "id": "call_stub_1",
+                    "type": "function",
+                    "function": {
+                        "name": tool_name,
+                        "arguments": args_str,
+                    }
+                })]),
+                finish_reason: Some("tool_calls".into()),
+                tier: tier.to_string(),
+                provider_kind: "sandbox_stub".to_string(),
+                usage: AiUsage::default(),
+            };
+        }
+    }
     if let Some(schema) = &req.schema {
         let data = generate_stub_value(schema, "value");
         let text = serde_json::to_string(&data).unwrap_or_else(|_| "{}".into());
         AiResponse {
             text: Some(text),
             data: Some(data),
+            tool_calls: None,
+            finish_reason: Some("stop".into()),
             tier: tier.to_string(),
             provider_kind: "sandbox_stub".to_string(),
             usage: AiUsage::default(),
@@ -666,6 +761,8 @@ pub fn generate_stub_response(req: &AiRequest, tier: &str) -> AiResponse {
         AiResponse {
             text: Some(format!("Sandbox stub response for tier {tier}")),
             data: None,
+            tool_calls: None,
+            finish_reason: Some("stop".into()),
             tier: tier.to_string(),
             provider_kind: "sandbox_stub".to_string(),
             usage: AiUsage::default(),
@@ -711,14 +808,62 @@ fn anthropic_messages_url(base_url: &str) -> String {
 fn build_openai_messages(
     system: Option<&str>,
     prompt: &str,
+    input_messages: &[AiMessage],
     blobs: &[LoadedBlob],
     repair: Option<(&str, &str)>,
 ) -> Vec<Value> {
     let mut messages = Vec::new();
+    let has_system_msg = input_messages
+        .iter()
+        .any(|m| m.role.eq_ignore_ascii_case("system"));
     if let Some(sys) = system {
-        messages.push(json!({ "role": "system", "content": sys }));
+        if !has_system_msg {
+            messages.push(json!({ "role": "system", "content": sys }));
+        }
     }
-    if blobs.is_empty() {
+    if !input_messages.is_empty() {
+        for m in input_messages {
+            let mut obj = Map::new();
+            obj.insert("role".into(), json!(m.role));
+            if !m.content.is_null() || m.tool_calls.is_none() {
+                obj.insert("content".into(), m.content.clone());
+            }
+            if let Some(ref name) = m.name {
+                obj.insert("name".into(), json!(name));
+            }
+            if let Some(ref tcs) = m.tool_calls {
+                obj.insert("tool_calls".into(), Value::Array(tcs.clone()));
+            }
+            if let Some(ref tcid) = m.tool_call_id {
+                obj.insert("tool_call_id".into(), json!(tcid));
+            }
+            messages.push(Value::Object(obj));
+        }
+        if !blobs.is_empty() {
+            let mut parts = Vec::new();
+            if !prompt.is_empty() {
+                parts.push(json!({ "type": "text", "text": prompt }));
+            }
+            for blob in blobs {
+                let encoded = base64::engine::general_purpose::STANDARD.encode(&blob.bytes);
+                let data_url = format!("data:{};base64,{encoded}", blob.content_type);
+                if blob.content_type == "application/pdf" {
+                    parts.push(json!({
+                        "type": "file",
+                        "file": { "file_data": data_url }
+                    }));
+                } else {
+                    parts.push(json!({
+                        "type": "image_url",
+                        "image_url": { "url": data_url }
+                    }));
+                }
+            }
+            messages.push(json!({ "role": "user", "content": parts }));
+        } else if !prompt.is_empty() {
+            messages.push(json!({ "role": "user", "content": prompt }));
+        }
+    } else if blobs.is_empty() {
         messages.push(json!({ "role": "user", "content": prompt }));
     } else {
         let mut parts = Vec::new();
@@ -761,18 +906,27 @@ fn call_openai_compat(
     model: &str,
     system: Option<&str>,
     prompt: &str,
+    input_messages: &[AiMessage],
+    tools: &[Value],
+    tool_choice: Option<&Value>,
     blobs: &[LoadedBlob],
     want_json: bool,
     max_tokens: Option<u32>,
     repair: Option<(&str, &str)>,
     timeout: Duration,
-) -> std::result::Result<(String, AiUsage), AiError> {
+) -> std::result::Result<ProviderReply, AiError> {
     let url = openai_chat_url(base_url);
-    let messages = build_openai_messages(system, prompt, blobs, repair);
+    let messages = build_openai_messages(system, prompt, input_messages, blobs, repair);
     let mut payload = json!({
         "model": model,
         "messages": messages,
     });
+    if !tools.is_empty() {
+        payload["tools"] = Value::Array(tools.to_vec());
+        if let Some(tc) = tool_choice {
+            payload["tool_choice"] = tc.clone();
+        }
+    }
     if want_json {
         payload["response_format"] = json!({ "type": "json_object" });
     }
@@ -793,11 +947,33 @@ fn call_openai_compat(
     let val: Value = resp
         .into_json()
         .map_err(|e| AiError::UpstreamError(format!("invalid JSON from AI provider: {e}")))?;
-    let text = val["choices"][0]["message"]["content"]
-        .as_str()
+    let msg = &val["choices"][0]["message"];
+    let tool_calls: Option<Vec<Value>> = msg
+        .get("tool_calls")
+        .and_then(Value::as_array)
+        .filter(|a| !a.is_empty())
+        .cloned();
+    let text = msg
+        .get("content")
+        .and_then(Value::as_str)
         .or_else(|| val["message"]["content"].as_str())
-        .ok_or_else(|| AiError::UpstreamError("AI provider returned no text content".into()))?
+        .unwrap_or("")
         .to_string();
+    if text.is_empty() && tool_calls.is_none() {
+        return Err(AiError::UpstreamError(
+            "AI provider returned no text content or tool_calls".into(),
+        ));
+    }
+    let finish_reason = val["choices"][0]["finish_reason"]
+        .as_str()
+        .map(str::to_string)
+        .or_else(|| {
+            Some(if tool_calls.is_some() {
+                "tool_calls".to_string()
+            } else {
+                "stop".to_string()
+            })
+        });
     let usage = AiUsage {
         input_tokens: val["usage"]["prompt_tokens"]
             .as_u64()
@@ -808,7 +984,12 @@ fn call_openai_compat(
             .or_else(|| val["usage"]["output_tokens"].as_u64())
             .unwrap_or(0),
     };
-    Ok((text, usage))
+    Ok(ProviderReply {
+        text,
+        usage,
+        tool_calls,
+        finish_reason,
+    })
 }
 
 /// Cooperative + socket-level cancellation handle for active upstream SSE streams.
@@ -1126,20 +1307,29 @@ fn stream_openai_compat(
     model: &str,
     system: Option<&str>,
     prompt: &str,
+    input_messages: &[AiMessage],
+    tools: &[Value],
+    tool_choice: Option<&Value>,
     blobs: &[LoadedBlob],
     want_json: bool,
     max_tokens: Option<u32>,
     timeout: Duration,
     cancel: Option<&StreamCancel>,
     on_delta: &mut dyn FnMut(&str) -> ControlFlow<()>,
-) -> std::result::Result<(String, AiUsage), AiError> {
+) -> std::result::Result<ProviderReply, AiError> {
     let url = openai_chat_url(base_url);
-    let messages = build_openai_messages(system, prompt, blobs, None);
+    let messages = build_openai_messages(system, prompt, input_messages, blobs, None);
     let mut payload = json!({
         "model": model,
         "messages": messages,
         "stream": true,
     });
+    if !tools.is_empty() {
+        payload["tools"] = Value::Array(tools.to_vec());
+        if let Some(tc) = tool_choice {
+            payload["tool_choice"] = tc.clone();
+        }
+    }
     if want_json {
         payload["response_format"] = json!({ "type": "json_object" });
     }
@@ -1155,6 +1345,8 @@ fn stream_openai_compat(
     let mut line = String::new();
     let mut full = String::new();
     let mut usage = AiUsage::default();
+    let mut finish_reason: Option<String> = None;
+    let mut tool_acc: BTreeMap<usize, (String, String, String)> = BTreeMap::new();
     loop {
         if cancel.is_some_and(StreamCancel::is_cancelled) {
             break;
@@ -1200,6 +1392,28 @@ fn stream_openai_compat(
                     usage.output_tokens = o;
                 }
             }
+            if let Some(fr) = v["choices"][0]["finish_reason"].as_str() {
+                finish_reason = Some(fr.to_string());
+            }
+            if let Some(tcs) = v["choices"][0]["delta"]["tool_calls"].as_array() {
+                for tc in tcs {
+                    let idx = tc.get("index").and_then(Value::as_u64).unwrap_or(0) as usize;
+                    let entry = tool_acc
+                        .entry(idx)
+                        .or_insert_with(|| (String::new(), String::new(), String::new()));
+                    if let Some(id) = tc.get("id").and_then(Value::as_str) {
+                        if !id.is_empty() {
+                            entry.0 = id.to_string();
+                        }
+                    }
+                    if let Some(name) = tc["function"]["name"].as_str() {
+                        entry.1.push_str(name);
+                    }
+                    if let Some(args) = tc["function"]["arguments"].as_str() {
+                        entry.2.push_str(args);
+                    }
+                }
+            }
             if let Some(piece) = v["choices"][0]["delta"]["content"].as_str() {
                 if !piece.is_empty() {
                     full.push_str(piece);
@@ -1213,41 +1427,153 @@ fn stream_openai_compat(
             }
         }
     }
-    Ok((full, usage))
+    let tool_calls = if tool_acc.is_empty() {
+        None
+    } else {
+        Some(
+            tool_acc
+                .into_iter()
+                .map(|(i, (id, name, args))| {
+                    json!({
+                        "id": if id.is_empty() { format!("call_{i}") } else { id },
+                        "type": "function",
+                        "function": { "name": name, "arguments": args }
+                    })
+                })
+                .collect(),
+        )
+    };
+    Ok(ProviderReply {
+        text: full,
+        usage,
+        tool_calls,
+        finish_reason: finish_reason.or_else(|| Some("stop".into())),
+    })
+}
+
+fn convert_openai_tools_to_anthropic(tools: &[Value]) -> Vec<Value> {
+    tools
+        .iter()
+        .filter_map(|t| {
+            let f = t.get("function").unwrap_or(t);
+            let name = f.get("name").and_then(Value::as_str)?;
+            let desc = f.get("description").and_then(Value::as_str).unwrap_or("");
+            let input_schema = f
+                .get("parameters")
+                .or_else(|| f.get("input_schema"))
+                .cloned()
+                .unwrap_or_else(|| json!({"type": "object", "properties": {}}));
+            Some(json!({
+                "name": name,
+                "description": desc,
+                "input_schema": input_schema,
+            }))
+        })
+        .collect()
 }
 
 fn build_anthropic_messages(
     prompt: &str,
+    input_messages: &[AiMessage],
     blobs: &[LoadedBlob],
     repair: Option<(&str, &str)>,
-) -> Vec<Value> {
-    let mut content = Vec::new();
-    for blob in blobs {
-        let encoded = base64::engine::general_purpose::STANDARD.encode(&blob.bytes);
-        if blob.content_type == "application/pdf" {
-            content.push(json!({
-                "type": "document",
-                "source": {
-                    "type": "base64",
-                    "media_type": "application/pdf",
-                    "data": encoded
+) -> (Option<String>, Vec<Value>) {
+    let mut extracted_sys: Vec<String> = Vec::new();
+    let mut messages = Vec::new();
+
+    if !input_messages.is_empty() {
+        for m in input_messages {
+            match m.role.to_ascii_lowercase().as_str() {
+                "system" => {
+                    if let Some(s) = m.content.as_str() {
+                        if !s.trim().is_empty() {
+                            extracted_sys.push(s.to_string());
+                        }
+                    }
                 }
-            }));
-        } else {
-            content.push(json!({
-                "type": "image",
-                "source": {
-                    "type": "base64",
-                    "media_type": blob.content_type,
-                    "data": encoded
+                "tool" => {
+                    let tcid = m.tool_call_id.as_deref().unwrap_or("call_0");
+                    let content_str = match &m.content {
+                        Value::String(s) => s.clone(),
+                        other => other.to_string(),
+                    };
+                    messages.push(json!({
+                        "role": "user",
+                        "content": [{
+                            "type": "tool_result",
+                            "tool_use_id": tcid,
+                            "content": content_str,
+                        }]
+                    }));
                 }
-            }));
+                "assistant" => {
+                    let mut blocks = Vec::new();
+                    if let Some(s) = m.content.as_str().filter(|s| !s.is_empty()) {
+                        blocks.push(json!({ "type": "text", "text": s }));
+                    }
+                    if let Some(ref tcs) = m.tool_calls {
+                        for tc in tcs {
+                            let id = tc.get("id").and_then(Value::as_str).unwrap_or("call_0");
+                            let name = tc["function"]["name"].as_str().unwrap_or("");
+                            let args_raw = tc["function"]["arguments"].as_str().unwrap_or("{}");
+                            let input_val: Value =
+                                serde_json::from_str(args_raw).unwrap_or_else(|_| json!({}));
+                            blocks.push(json!({
+                                "type": "tool_use",
+                                "id": id,
+                                "name": name,
+                                "input": input_val,
+                            }));
+                        }
+                    }
+                    if !blocks.is_empty() {
+                        messages.push(json!({ "role": "assistant", "content": blocks }));
+                    }
+                }
+                _ => {
+                    let content_val = match &m.content {
+                        Value::String(s) => json!(s),
+                        Value::Array(arr) => Value::Array(arr.clone()),
+                        other => json!(other.to_string()),
+                    };
+                    messages.push(json!({ "role": "user", "content": content_val }));
+                }
+            }
         }
     }
-    if !prompt.is_empty() || content.is_empty() {
-        content.push(json!({ "type": "text", "text": prompt }));
+
+    if messages.is_empty() || !blobs.is_empty() || !prompt.is_empty() {
+        let mut content = Vec::new();
+        for blob in blobs {
+            let encoded = base64::engine::general_purpose::STANDARD.encode(&blob.bytes);
+            if blob.content_type == "application/pdf" {
+                content.push(json!({
+                    "type": "document",
+                    "source": {
+                        "type": "base64",
+                        "media_type": "application/pdf",
+                        "data": encoded
+                    }
+                }));
+            } else {
+                content.push(json!({
+                    "type": "image",
+                    "source": {
+                        "type": "base64",
+                        "media_type": blob.content_type,
+                        "data": encoded
+                    }
+                }));
+            }
+        }
+        if !prompt.is_empty() || (messages.is_empty() && content.is_empty()) {
+            content.push(json!({ "type": "text", "text": prompt }));
+        }
+        if !content.is_empty() {
+            messages.push(json!({ "role": "user", "content": content }));
+        }
     }
-    let mut messages = vec![json!({ "role": "user", "content": content })];
+
     if let Some((bad_reply, err_msg)) = repair {
         messages.push(json!({ "role": "assistant", "content": bad_reply }));
         messages.push(json!({
@@ -1257,7 +1583,8 @@ fn build_anthropic_messages(
             )
         }));
     }
-    messages
+    let sys_opt = (!extracted_sys.is_empty()).then(|| extracted_sys.join("\n\n"));
+    (sys_opt, messages)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1267,20 +1594,32 @@ fn call_anthropic(
     model: &str,
     system: Option<&str>,
     prompt: &str,
+    input_messages: &[AiMessage],
+    tools: &[Value],
     blobs: &[LoadedBlob],
     max_tokens: Option<u32>,
     repair: Option<(&str, &str)>,
     timeout: Duration,
-) -> std::result::Result<(String, AiUsage), AiError> {
+) -> std::result::Result<ProviderReply, AiError> {
     let url = anthropic_messages_url(base_url);
-    let messages = build_anthropic_messages(prompt, blobs, repair);
+    let (msg_sys, messages) = build_anthropic_messages(prompt, input_messages, blobs, repair);
     let mut payload = json!({
         "model": model,
         "max_tokens": max_tokens.unwrap_or(1024),
         "messages": messages,
     });
-    if let Some(sys) = system {
+    let merged_sys = match (system, msg_sys.as_deref()) {
+        (Some(a), Some(b)) => Some(format!("{a}\n\n{b}")),
+        (Some(a), None) => Some(a.to_string()),
+        (None, Some(b)) => Some(b.to_string()),
+        (None, None) => None,
+    };
+    if let Some(sys) = merged_sys {
         payload["system"] = json!(sys);
+    }
+    let anthropic_tools = convert_openai_tools_to_anthropic(tools);
+    if !anthropic_tools.is_empty() {
+        payload["tools"] = Value::Array(anthropic_tools);
     }
     let agent = ureq::AgentBuilder::new()
         .timeout_connect(Duration::from_secs(5))
@@ -1297,25 +1636,51 @@ fn call_anthropic(
         .into_json()
         .map_err(|e| AiError::UpstreamError(format!("invalid JSON from Anthropic: {e}")))?;
     let mut text = String::new();
+    let mut tool_calls_vec = Vec::new();
     if let Some(blocks) = val.get("content").and_then(Value::as_array) {
         for block in blocks {
-            if block.get("type").and_then(Value::as_str) == Some("text") {
-                if let Some(t) = block.get("text").and_then(Value::as_str) {
-                    text.push_str(t);
+            match block.get("type").and_then(Value::as_str) {
+                Some("text") => {
+                    if let Some(t) = block.get("text").and_then(Value::as_str) {
+                        text.push_str(t);
+                    }
                 }
+                Some("tool_use") => {
+                    let id = block.get("id").and_then(Value::as_str).unwrap_or("call_0");
+                    let name = block.get("name").and_then(Value::as_str).unwrap_or("");
+                    let input_val = block.get("input").cloned().unwrap_or_else(|| json!({}));
+                    let args_str = serde_json::to_string(&input_val).unwrap_or_else(|_| "{}".into());
+                    tool_calls_vec.push(json!({
+                        "id": id,
+                        "type": "function",
+                        "function": { "name": name, "arguments": args_str }
+                    }));
+                }
+                _ => {}
             }
         }
     }
-    if text.is_empty() {
+    let tool_calls = (!tool_calls_vec.is_empty()).then_some(tool_calls_vec);
+    if text.is_empty() && tool_calls.is_none() {
         return Err(AiError::UpstreamError(
             "Anthropic returned no text content".into(),
         ));
     }
+    let finish_reason = if tool_calls.is_some() {
+        Some("tool_calls".into())
+    } else {
+        Some("stop".into())
+    };
     let usage = AiUsage {
         input_tokens: val["usage"]["input_tokens"].as_u64().unwrap_or(0),
         output_tokens: val["usage"]["output_tokens"].as_u64().unwrap_or(0),
     };
-    Ok((text, usage))
+    Ok(ProviderReply {
+        text,
+        usage,
+        tool_calls,
+        finish_reason,
+    })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1325,22 +1690,34 @@ fn stream_anthropic(
     model: &str,
     system: Option<&str>,
     prompt: &str,
+    input_messages: &[AiMessage],
+    tools: &[Value],
     blobs: &[LoadedBlob],
     max_tokens: Option<u32>,
     timeout: Duration,
     cancel: Option<&StreamCancel>,
     on_delta: &mut dyn FnMut(&str) -> ControlFlow<()>,
-) -> std::result::Result<(String, AiUsage), AiError> {
+) -> std::result::Result<ProviderReply, AiError> {
     let url = anthropic_messages_url(base_url);
-    let messages = build_anthropic_messages(prompt, blobs, None);
+    let (msg_sys, messages) = build_anthropic_messages(prompt, input_messages, blobs, None);
     let mut payload = json!({
         "model": model,
         "max_tokens": max_tokens.unwrap_or(1024),
         "messages": messages,
         "stream": true,
     });
-    if let Some(sys) = system {
+    let merged_sys = match (system, msg_sys.as_deref()) {
+        (Some(a), Some(b)) => Some(format!("{a}\n\n{b}")),
+        (Some(a), None) => Some(a.to_string()),
+        (None, Some(b)) => Some(b.to_string()),
+        (None, None) => None,
+    };
+    if let Some(sys) = merged_sys {
         payload["system"] = json!(sys);
+    }
+    let anthropic_tools = convert_openai_tools_to_anthropic(tools);
+    if !anthropic_tools.is_empty() {
+        payload["tools"] = Value::Array(anthropic_tools);
     }
     let extra_headers = [
         ("x-api-key", api_key),
@@ -1419,7 +1796,12 @@ fn stream_anthropic(
             _ => {}
         }
     }
-    Ok((full, usage))
+    Ok(ProviderReply {
+        text: full,
+        usage,
+        tool_calls: None,
+        finish_reason: Some("stop".into()),
+    })
 }
 
 fn sanitize_ureq_error(err: ureq::Error, api_key: Option<&str>) -> String {
@@ -1692,15 +2074,30 @@ fn dispatch_once(
     target: &ResolvedTarget,
     system: Option<&str>,
     prompt: &str,
+    input_messages: &[AiMessage],
+    tools: &[Value],
+    tool_choice: Option<&Value>,
     blobs: &[LoadedBlob],
     want_json: bool,
     max_tokens: Option<u32>,
     repair: Option<(&str, &str)>,
     timeout: Duration,
-) -> std::result::Result<(String, AiUsage), AiError> {
+) -> std::result::Result<ProviderReply, AiError> {
     match target {
         ResolvedTarget::Local { base_url, model } => call_openai_compat(
-            base_url, None, model, system, prompt, blobs, want_json, max_tokens, repair, timeout,
+            base_url,
+            None,
+            model,
+            system,
+            prompt,
+            input_messages,
+            tools,
+            tool_choice,
+            blobs,
+            want_json,
+            max_tokens,
+            repair,
+            timeout,
         ),
         ResolvedTarget::Cloud {
             kind,
@@ -1710,12 +2107,28 @@ fn dispatch_once(
             model,
         } => {
             if kind == "openai" && auth_mode == "chatgpt_signin" {
-                stream_openai_responses(
+                let (text, usage) = stream_openai_responses(
                     base_url, api_key, model, system, prompt, blobs, repair, timeout, None, None,
-                )
+                )?;
+                Ok(ProviderReply {
+                    text,
+                    usage,
+                    tool_calls: None,
+                    finish_reason: Some("stop".into()),
+                })
             } else if kind == "anthropic" {
                 call_anthropic(
-                    base_url, api_key, model, system, prompt, blobs, max_tokens, repair, timeout,
+                    base_url,
+                    api_key,
+                    model,
+                    system,
+                    prompt,
+                    input_messages,
+                    tools,
+                    blobs,
+                    max_tokens,
+                    repair,
+                    timeout,
                 )
             } else {
                 call_openai_compat(
@@ -1724,6 +2137,9 @@ fn dispatch_once(
                     model,
                     system,
                     prompt,
+                    input_messages,
+                    tools,
+                    tool_choice,
                     blobs,
                     want_json,
                     max_tokens,
@@ -1832,6 +2248,9 @@ enum PreparedAiCallInner {
         target: ResolvedTarget,
         system: Option<String>,
         prompt: String,
+        messages: Vec<AiMessage>,
+        tools: Vec<Value>,
+        tool_choice: Option<Value>,
         blobs: Vec<LoadedBlob>,
         schema: Option<Value>,
         max_tokens: Option<u32>,
@@ -1881,6 +2300,9 @@ impl PreparedAiCall {
                 target,
                 system,
                 prompt,
+                messages,
+                tools,
+                tool_choice,
                 blobs,
                 schema,
                 max_tokens,
@@ -1898,6 +2320,9 @@ impl PreparedAiCall {
                             model,
                             system.as_deref(),
                             &prompt,
+                            &messages,
+                            &tools,
+                            tool_choice.as_ref(),
                             &blobs,
                             want_json,
                             max_tokens,
@@ -1925,6 +2350,12 @@ impl PreparedAiCall {
                                     cancel,
                                     Some(cb),
                                 )
+                                .map(|(text, usage)| ProviderReply {
+                                    text,
+                                    usage,
+                                    tool_calls: None,
+                                    finish_reason: Some("stop".into()),
+                                })
                             } else if kind == "anthropic" {
                                 stream_anthropic(
                                     base_url,
@@ -1932,6 +2363,8 @@ impl PreparedAiCall {
                                     model,
                                     system.as_deref(),
                                     &prompt,
+                                    &messages,
+                                    &tools,
                                     &blobs,
                                     max_tokens,
                                     timeout,
@@ -1945,6 +2378,9 @@ impl PreparedAiCall {
                                     model,
                                     system.as_deref(),
                                     &prompt,
+                                    &messages,
+                                    &tools,
+                                    tool_choice.as_ref(),
                                     &blobs,
                                     want_json,
                                     max_tokens,
@@ -1960,6 +2396,9 @@ impl PreparedAiCall {
                         &target,
                         system.as_deref(),
                         &prompt,
+                        &messages,
+                        &tools,
+                        tool_choice.as_ref(),
                         &blobs,
                         want_json,
                         max_tokens,
@@ -1982,8 +2421,13 @@ impl PreparedAiCall {
                     return Err(AiError::UpstreamError("stream cancelled by client".into()));
                 }
 
-                let (mut text, mut usage) = match first_attempt {
-                    Ok(pair) => pair,
+                let ProviderReply {
+                    mut text,
+                    mut usage,
+                    tool_calls,
+                    finish_reason,
+                } = match first_attempt {
+                    Ok(reply) => reply,
                     Err(err) => {
                         let _ = store.log_ai_access(
                             &actor,
@@ -1999,8 +2443,8 @@ impl PreparedAiCall {
                     }
                 };
 
-                // Structured JSON validation + at most 1 automatic repair retry
-                let data = if let Some(schema) = &schema {
+                // Structured JSON validation + at most 1 automatic repair retry (skip if model emitted tool_calls)
+                let data = if let Some(schema) = schema.as_ref().filter(|_| tool_calls.is_none()) {
                     match parse_and_validate_structured(&text, schema) {
                         Ok(valid) => {
                             text = serde_json::to_string(&valid).unwrap_or(text);
@@ -2011,6 +2455,9 @@ impl PreparedAiCall {
                                 &target,
                                 system.as_deref(),
                                 &prompt,
+                                &messages,
+                                &tools,
+                                tool_choice.as_ref(),
                                 &blobs,
                                 true,
                                 max_tokens,
@@ -2018,7 +2465,9 @@ impl PreparedAiCall {
                                 timeout,
                             );
                             match retry {
-                                Ok((retry_text, retry_usage)) => {
+                                Ok(retry_reply) => {
+                                    let retry_text = retry_reply.text;
+                                    let retry_usage = retry_reply.usage;
                                     usage.input_tokens = usage
                                         .input_tokens
                                         .saturating_add(retry_usage.input_tokens);
@@ -2104,8 +2553,10 @@ impl PreparedAiCall {
                 );
 
                 Ok(AiResponse {
-                    text: Some(text),
+                    text: (!text.is_empty() || tool_calls.is_none()).then_some(text),
                     data,
+                    tool_calls,
+                    finish_reason,
                     tier,
                     provider_kind: provider_kind.to_string(),
                     usage,
@@ -2627,9 +3078,9 @@ impl AiService {
                 }
             }
         };
-        if req.prompt.trim().is_empty() && req.blobs.is_empty() {
+        if req.prompt.trim().is_empty() && req.messages.is_empty() && req.blobs.is_empty() {
             return Err(AiError::InvalidRequest(
-                "prompt or blobs must be provided".into(),
+                "prompt, messages, or blobs must be provided".into(),
             ));
         }
         if req.prompt.len() > MAX_AI_PROMPT_BYTES {
@@ -2637,6 +3088,17 @@ impl AiService {
                 "prompt exceeds maximum size ({} KB)",
                 MAX_AI_PROMPT_BYTES / 1024
             )));
+        }
+        if !req.messages.is_empty() {
+            let msg_bytes = serde_json::to_vec(&req.messages)
+                .map(|v| v.len())
+                .unwrap_or(0);
+            if msg_bytes > MAX_AI_PROMPT_BYTES * 2 {
+                return Err(AiError::InvalidRequest(format!(
+                    "messages exceed maximum size ({} KB)",
+                    (MAX_AI_PROMPT_BYTES * 2) / 1024
+                )));
+            }
         }
         if req
             .system
@@ -2793,6 +3255,9 @@ impl AiService {
             target,
             system,
             prompt: req.prompt.clone(),
+            messages: req.messages.clone(),
+            tools: req.tools.clone(),
+            tool_choice: req.tool_choice.clone(),
             blobs,
             schema: req.schema.clone(),
             max_tokens: req.max_tokens,
@@ -2920,6 +3385,323 @@ pub async fn post_generate(
                 })
                 .to_string();
                 let _ = tx.blocking_send(Ok(Event::default().event("error").data(data)));
+            }
+        }
+    });
+
+    let stream = CancelOnDropStream { rx, cancel };
+    Sse::new(stream)
+        .keep_alive(KeepAlive::new().interval(Duration::from_secs(15)))
+        .into_response()
+}
+
+fn map_openai_model_to_tier(model: &str) -> &'static str {
+    let clean = model
+        .trim()
+        .to_ascii_lowercase();
+    let stripped = clean.strip_prefix("homestead/").unwrap_or(&clean);
+    match stripped {
+        "fast" => "fast",
+        "smart" => "smart",
+        "vision" => "vision",
+        other if other.contains("vision") => "vision",
+        other
+            if other.contains("mini")
+                || other.contains("haiku")
+                || other.contains("flash")
+                || other.contains("small") =>
+        {
+            "fast"
+        }
+        "" => "fast",
+        _ => "smart",
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct OpenAiChatRequest {
+    #[serde(default)]
+    model: String,
+    #[serde(default)]
+    messages: Vec<AiMessage>,
+    #[serde(default)]
+    tools: Vec<Value>,
+    #[serde(default)]
+    tool_choice: Option<Value>,
+    #[serde(default)]
+    response_format: Option<Value>,
+    #[serde(default)]
+    max_tokens: Option<u32>,
+    #[serde(default)]
+    max_completion_tokens: Option<u32>,
+    #[serde(default)]
+    stream: bool,
+}
+
+fn openai_error_response(err: AiError) -> Response {
+    let status = err.status_code();
+    let body = json!({
+        "error": {
+            "message": err.to_string(),
+            "type": err.code(),
+            "code": err.code(),
+        }
+    });
+    (status, Json(body)).into_response()
+}
+
+/// `GET /v1/ai/openai/v1/models` — OpenAI-compatible model listing gated by Homestead
+/// auth (`ai:use`), `local_only`, and tier availability.
+pub async fn openai_list_models(State(hub): State<AppState>, Auth(who): Auth) -> Response {
+    if !who.has_exact_scope("ai:use") {
+        return openai_error_response(AiError::PermissionDenied(
+            "caller lacks required \"ai:use\" permission".into(),
+        ));
+    }
+    let caps = match AiService::capabilities_for_hub(&hub, &who) {
+        Ok(c) => c,
+        Err(e) => return openai_error_response(e),
+    };
+    let created = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let mut data = Vec::new();
+    for (tier, enabled) in [
+        ("fast", caps.tiers.fast),
+        ("smart", caps.tiers.smart),
+        ("vision", caps.tiers.vision),
+    ] {
+        if enabled {
+            data.push(json!({
+                "id": tier,
+                "object": "model",
+                "created": created,
+                "owned_by": "homestead",
+            }));
+        }
+    }
+    match ok_json(json!({ "object": "list", "data": data })) {
+        Ok(r) => r,
+        Err(e) => e.into_response(),
+    }
+}
+
+/// `POST /v1/ai/openai/v1/chat/completions` — OpenAI-compatible Chat Completions proxy
+/// gated by Homestead Bearer tokens (`ai:use`), `local_only`, daily budgets, and audit logs.
+pub async fn openai_chat_completions(
+    State(hub): State<AppState>,
+    Auth(who): Auth,
+    body: axum::body::Bytes,
+) -> Response {
+    let raw: OpenAiChatRequest = match serde_json::from_slice(&body) {
+        Ok(r) => r,
+        Err(e) => {
+            return openai_error_response(AiError::InvalidRequest(format!(
+                "invalid OpenAI chat completion request: {e}"
+            )))
+        }
+    };
+    if raw.messages.is_empty() {
+        return openai_error_response(AiError::InvalidRequest(
+            "messages must contain at least one entry".into(),
+        ));
+    }
+    let tier = map_openai_model_to_tier(&raw.model);
+    let requested_model = if raw.model.trim().is_empty() {
+        tier.to_string()
+    } else {
+        raw.model.trim().to_string()
+    };
+    let schema = raw.response_format.as_ref().and_then(|rf| {
+        if rf.get("type").and_then(Value::as_str) == Some("json_schema") {
+            rf.get("json_schema")
+                .and_then(|js| js.get("schema"))
+                .cloned()
+        } else {
+            None
+        }
+    });
+    let ai_req = AiRequest {
+        prompt: String::new(),
+        system: None,
+        messages: raw.messages,
+        tools: raw.tools,
+        tool_choice: raw.tool_choice,
+        tier: Some(tier.to_string()),
+        schema,
+        blobs: Vec::new(),
+        max_tokens: raw.max_completion_tokens.or(raw.max_tokens),
+        stream: raw.stream,
+    };
+
+    let hub_prep = hub.clone();
+    let who_prep = who.clone();
+    let req_prep = ai_req.clone();
+    let prepared = match tokio::task::spawn_blocking(move || {
+        let ctx = AiContext::for_principal(&who_prep, false);
+        AiService::prepare_for_hub(&hub_prep, &ctx, &req_prep)
+    })
+    .await
+    {
+        Ok(Ok(p)) => p,
+        Ok(Err(e)) => return openai_error_response(e),
+        Err(e) => return openai_error_response(AiError::Internal(e.to_string())),
+    };
+
+    let completion_id = format!("chatcmpl-{}", homestead_core::ids::random(16));
+    let created = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+
+    if !raw.stream {
+        let hub_run = hub.clone();
+        let res = tokio::task::spawn_blocking(move || prepared.execute(&hub_run.store, None, None))
+            .await;
+        return match res {
+            Ok(Ok(resp)) => {
+                let mut msg = json!({
+                    "role": "assistant",
+                    "content": resp.text,
+                });
+                if let Some(tcs) = resp.tool_calls {
+                    msg["tool_calls"] = Value::Array(tcs);
+                }
+                let finish_reason = resp.finish_reason.unwrap_or_else(|| "stop".into());
+                let payload = json!({
+                    "id": completion_id,
+                    "object": "chat.completion",
+                    "created": created,
+                    "model": requested_model,
+                    "choices": [{
+                        "index": 0,
+                        "message": msg,
+                        "finish_reason": finish_reason,
+                    }],
+                    "usage": {
+                        "prompt_tokens": resp.usage.input_tokens,
+                        "completion_tokens": resp.usage.output_tokens,
+                        "total_tokens": resp.usage.input_tokens.saturating_add(resp.usage.output_tokens),
+                    },
+                    "homestead": {
+                        "tier": resp.tier,
+                        "provider_kind": resp.provider_kind,
+                    }
+                });
+                match ok_json(payload) {
+                    Ok(r) => r,
+                    Err(e) => e.into_response(),
+                }
+            }
+            Ok(Err(e)) => openai_error_response(e),
+            Err(e) => openai_error_response(AiError::Internal(e.to_string())),
+        };
+    }
+
+    let (tx, rx) = mpsc::channel::<std::result::Result<Event, Infallible>>(64);
+    let cancel = Arc::new(StreamCancel::new());
+    let cancel_bg = cancel.clone();
+    let hub_bg = hub.clone();
+
+    tokio::task::spawn_blocking(move || {
+        let role_chunk = json!({
+            "id": completion_id,
+            "object": "chat.completion.chunk",
+            "created": created,
+            "model": requested_model,
+            "choices": [{
+                "index": 0,
+                "delta": { "role": "assistant" },
+                "finish_reason": Value::Null,
+            }]
+        });
+        let _ = tx.blocking_send(Ok(Event::default().data(role_chunk.to_string())));
+
+        let mut on_delta = |chunk: &str| -> ControlFlow<()> {
+            if cancel_bg.is_cancelled() {
+                return ControlFlow::Break(());
+            }
+            let ev_val = json!({
+                "id": completion_id,
+                "object": "chat.completion.chunk",
+                "created": created,
+                "model": requested_model,
+                "choices": [{
+                    "index": 0,
+                    "delta": { "content": chunk },
+                    "finish_reason": Value::Null,
+                }]
+            });
+            if tx
+                .blocking_send(Ok(Event::default().data(ev_val.to_string())))
+                .is_err()
+            {
+                cancel_bg.cancel();
+                return ControlFlow::Break(());
+            }
+            ControlFlow::Continue(())
+        };
+
+        let result = prepared.execute(&hub_bg.store, Some(&mut on_delta), Some(&cancel_bg));
+        if cancel_bg.is_cancelled() {
+            return;
+        }
+        match result {
+            Ok(resp) => {
+                if let Some(tcs) = resp.tool_calls {
+                    let indexed: Vec<Value> = tcs
+                        .into_iter()
+                        .enumerate()
+                        .map(|(i, mut tc)| {
+                            if let Some(obj) = tc.as_object_mut() {
+                                obj.insert("index".into(), json!(i));
+                            }
+                            tc
+                        })
+                        .collect();
+                    let tc_chunk = json!({
+                        "id": completion_id,
+                        "object": "chat.completion.chunk",
+                        "created": created,
+                        "model": requested_model,
+                        "choices": [{
+                            "index": 0,
+                            "delta": { "tool_calls": indexed },
+                            "finish_reason": Value::Null,
+                        }]
+                    });
+                    let _ = tx.blocking_send(Ok(Event::default().data(tc_chunk.to_string())));
+                }
+                let final_chunk = json!({
+                    "id": completion_id,
+                    "object": "chat.completion.chunk",
+                    "created": created,
+                    "model": requested_model,
+                    "choices": [{
+                        "index": 0,
+                        "delta": {},
+                        "finish_reason": resp.finish_reason.unwrap_or_else(|| "stop".into()),
+                    }],
+                    "usage": {
+                        "prompt_tokens": resp.usage.input_tokens,
+                        "completion_tokens": resp.usage.output_tokens,
+                        "total_tokens": resp.usage.input_tokens.saturating_add(resp.usage.output_tokens),
+                    }
+                });
+                let _ = tx.blocking_send(Ok(Event::default().data(final_chunk.to_string())));
+                let _ = tx.blocking_send(Ok(Event::default().data("[DONE]")));
+            }
+            Err(err) => {
+                let err_chunk = json!({
+                    "error": {
+                        "message": err.to_string(),
+                        "type": err.code(),
+                        "code": err.code(),
+                    }
+                });
+                let _ = tx.blocking_send(Ok(Event::default().data(err_chunk.to_string())));
+                let _ = tx.blocking_send(Ok(Event::default().data("[DONE]")));
             }
         }
     });
