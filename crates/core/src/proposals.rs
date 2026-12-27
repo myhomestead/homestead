@@ -116,6 +116,12 @@ pub enum ProposalChange {
         #[serde(default)]
         input: Value,
     },
+    BlueprintApply {
+        /// Manifest YAML string or JSON object (`homestead/v1`).
+        manifest: Value,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        options: Option<crate::manifest::PlanOptions>,
+    },
 }
 
 /// A staged Proposal resource (`proposals/{id}`).
@@ -321,9 +327,29 @@ fn auto_title(changes: &[ProposalChange]) -> String {
                 (Some(c), None) => format!("Run action {action_id} on {c}"),
                 _ => format!("Run action {action_id}"),
             },
+            ProposalChange::BlueprintApply { manifest, .. } => {
+                let id = decode_manifest_value(manifest)
+                    .map(|m| m.blueprint.id)
+                    .unwrap_or_else(|_| "blueprint".into());
+                format!("Apply blueprint \"{id}\"")
+            }
         }
     } else {
         format!("Proposed batch ({} changes)", changes.len())
+    }
+}
+
+fn decode_manifest_value(raw: &Value) -> Result<crate::ManifestV1> {
+    match raw {
+        Value::String(s) => crate::parse_manifest(s),
+        Value::Object(_) => {
+            let text = serde_json::to_string(raw)
+                .map_err(|e| Error::invalid(format!("invalid manifest object: {e}")))?;
+            crate::parse_manifest(&text)
+        }
+        _ => Err(Error::invalid(
+            "`manifest` must be a YAML/JSON string or JSON object",
+        )),
     }
 }
 
@@ -628,6 +654,7 @@ impl Store {
             }
         };
 
+        let input_len = input.changes.len();
         for (idx, change) in input.changes.into_iter().enumerate() {
             match change {
                 ProposalChange::RecordCreate {
@@ -1070,6 +1097,44 @@ impl Store {
                         input,
                     });
                 }
+                ProposalChange::BlueprintApply { manifest, options } => {
+                    if input_len != 1 {
+                        return Err(Error::invalid(
+                            "blueprint_apply must be submitted as a standalone single-change proposal",
+                        ));
+                    }
+                    let dec = self.evaluate_schema_policy(who, true);
+                    if let Decision::Deny { reason } = dec {
+                        return Err(Error::PermissionDenied(reason));
+                    }
+                    if let Decision::RequireProposal { reason } = dec {
+                        collected_policy_reasons.push(reason);
+                    }
+                    let parsed = decode_manifest_value(&manifest)?;
+                    let opts = options.clone().unwrap_or_default();
+                    let plan = self.plan_blueprint(&parsed, &opts)?;
+                    if plan.has_blocking_conflicts() {
+                        let mut field_errors = std::collections::BTreeMap::new();
+                        for c in &plan.conflicts {
+                            field_errors.insert(
+                                c.resource.clone(),
+                                format!("{} ({})", c.message, c.resolution),
+                            );
+                        }
+                        return Err(Error::Problem {
+                            status: 409,
+                            title: "Blueprint Conflict".into(),
+                            detail: format!(
+                                "blueprint \"{}\" has {} blocking conflict(s)",
+                                parsed.blueprint.id,
+                                plan.conflicts.len()
+                            ),
+                            field_errors: Some(field_errors),
+                        });
+                    }
+                    check_owner("system".into())?;
+                    normalized_changes.push(ProposalChange::BlueprintApply { manifest, options });
+                }
             }
         }
 
@@ -1342,6 +1407,60 @@ impl Store {
         let _ = self.sweep_expired_proposals();
         let id = raw_id.strip_prefix("proposals/").unwrap_or(raw_id);
 
+        // If this proposal applies a declarative Blueprint, validate authority and run
+        // `apply_blueprint` before opening the approval transaction (since `apply_blueprint`
+        // acquires its own Store locks). Strip raw credential tokens from the operation response
+        // so proposing agents never gain minted credentials via `operations/{id}`.
+        let mut preapplied_blueprint: Option<Value> = None;
+        {
+            let pre_check: Option<(String, Value, Option<crate::manifest::PlanOptions>)> = {
+                let conn = self.conn();
+                let proposal = get_proposal_row(&conn, id)?;
+                let approver = require_approval_authority_conn(&conn, who, &proposal)?;
+                if proposal.status != "pending" {
+                    return Err(Error::FailedPrecondition(format!(
+                        "proposals/{id} is already {}",
+                        proposal.status
+                    )));
+                }
+                let effective = changes_override.as_ref().unwrap_or(&proposal.changes);
+                if effective.len() == 1 {
+                    if let ProposalChange::BlueprintApply { manifest, options } = &effective[0] {
+                        Some((approver, manifest.clone(), options.clone()))
+                    } else {
+                        None
+                    }
+                } else if effective
+                    .iter()
+                    .any(|c| matches!(c, ProposalChange::BlueprintApply { .. }))
+                {
+                    return Err(Error::invalid(
+                        "blueprint_apply must be submitted as a standalone single-change proposal",
+                    ));
+                } else {
+                    None
+                }
+            };
+            if let Some((approver, manifest_val, plan_opts)) = pre_check {
+                let parsed = decode_manifest_value(&manifest_val)?;
+                let mut opts = plan_opts.unwrap_or_default();
+                if force {
+                    opts.force_conflicts = true;
+                }
+                let applied_res = self.apply_blueprint(&parsed, &opts, &approver)?;
+                let safe_creds: Vec<Value> = applied_res
+                    .minted_credentials
+                    .iter()
+                    .map(|c| json!({ "kind": c.kind, "id": c.id, "path": c.path }))
+                    .collect();
+                preapplied_blueprint = Some(json!({
+                    "blueprint": applied_res.blueprint,
+                    "plan": applied_res.plan,
+                    "minted_credentials": safe_creds,
+                }));
+            }
+        }
+
         let mut conn = self.conn();
         let tx = conn.transaction()?;
         let proposal = get_proposal_row(&tx, id)?;
@@ -1610,6 +1729,13 @@ impl Store {
                     }));
                     enqueued_outbox.push(inv);
                     applied.push(AppliedChange::LinkOrBlob);
+                }
+                ProposalChange::BlueprintApply { .. } => {
+                    let res = preapplied_blueprint.take().ok_or_else(|| {
+                        Error::Internal("blueprint_apply result missing during approval".into())
+                    })?;
+                    results_json.push(res);
+                    applied.push(AppliedChange::SchemaChanged);
                 }
             }
         }

@@ -106,36 +106,81 @@ pub(crate) fn homestead_tools() -> Value {
          "description": "Fetch a single record by canonical AEP-122 path (e.g. projects/pr1 or projects/pr1/tasks/tk1) along with its cross-collection links.",
          "inputSchema": {"type": "object", "required": ["path"], "properties": {
             "path": {"type": "string"}}}},
+        {"name": "batch_get",
+         "description": "Fetch up to 100 records in one call by canonical AEP-122 paths, enforcing Permissions v2 visibility and field redaction on each record.",
+         "inputSchema": {"type": "object", "required": ["paths"], "properties": {
+            "paths": {"type": "array", "items": {"type": "string"}, "maxItems": 100}}}},
+        {"name": "list_revisions",
+         "description": "List AEP-162 revision history for a readable record path (redacted per your permissions).",
+         "inputSchema": {"type": "object", "required": ["path"], "properties": {
+            "path": {"type": "string"},
+            "limit": {"type": "integer"}}}},
+        {"name": "list_blobs",
+         "description": "List content-addressed file blobs visible to you (requires blobs:read).",
+         "inputSchema": {"type": "object", "properties": {
+            "max_page_size": {"type": "integer"}}}},
         {"name": "read_blob",
          "description": "Read a content-addressed file blob (requires blobs:read).",
          "inputSchema": {"type": "object", "required": ["blob"], "properties": {
             "blob": {"type": "string"},
             "max_chars": {"type": "integer"}}}},
+        {"name": "inspect_blob",
+         "description": "Extract OCR/PDF/plain text and page count from a blob using Homestead's built-in preprocessor (requires blobs:read).",
+         "inputSchema": {"type": "object", "required": ["blob"], "properties": {
+            "blob": {"type": "string"},
+            "force": {"type": "boolean"}}}},
+        {"name": "upload_blob",
+         "description": "Upload a content-addressed file blob from UTF-8 text or base64 bytes (requires blobs:write).",
+         "inputSchema": {"type": "object", "required": ["content_type"], "properties": {
+            "content_type": {"type": "string", "description": "MIME type, e.g. text/markdown, application/json, image/png"},
+            "text": {"type": "string", "description": "UTF-8 text payload (mutually exclusive with content_base64)"},
+            "content_base64": {"type": "string", "description": "Base64-encoded binary payload (mutually exclusive with text)"},
+            "owner": {"type": "string", "description": "Optional owner (defaults to household)"}}}},
         {"name": "list_links",
          "description": "List typed cross-collection links touching a record path.",
          "inputSchema": {"type": "object", "required": ["path"], "properties": {
             "path": {"type": "string"},
             "rel": {"type": "string"},
             "direction": {"type": "string", "enum": ["both", "from", "to"]}}}},
+        {"name": "create_link",
+         "description": "Create a typed cross-collection link between two records (returns the link or an AEP-151 Operation if human approval is required).",
+         "inputSchema": {"type": "object", "required": ["from_path", "relation", "to_path"], "properties": {
+            "from_path": {"type": "string"},
+            "relation": {"type": "string"},
+            "to_path": {"type": "string"}}}},
+        {"name": "delete_link",
+         "description": "Delete a typed cross-collection link between two records (returns deleted status or an AEP-151 Operation if human approval is required).",
+         "inputSchema": {"type": "object", "required": ["from_path", "relation", "to_path"], "properties": {
+            "from_path": {"type": "string"},
+            "relation": {"type": "string"},
+            "to_path": {"type": "string"}}}},
         {"name": "create_record",
-         "description": "Create a record in a collection (returns the record or an AEP-151 Operation if human approval is required). Pass `parent` for nested collections.",
+         "description": "Create a record in a collection (returns the record or an AEP-151 Operation if human approval is required). Pass `parent` for nested collections, or `dry_run: true` to preview policy/hook evaluation without mutating.",
          "inputSchema": {"type": "object", "required": ["collection", "body"], "properties": {
             "collection": {"type": "string"},
             "parent": {"type": "string", "description": "Required for nested collections: parent resource path, e.g. projects/pr1"},
             "id": {"type": "string"},
-            "body": {"type": "object"}}}},
+            "body": {"type": "object"},
+            "dry_run": {"type": "boolean", "description": "When true, simulates policy and matched before-hooks without writing or staging a proposal."}}}},
         {"name": "update_record",
-         "description": "Update a record via RFC 7396 JSON Merge Patch (returns the record or an AEP-151 Operation if human approval is required).",
+         "description": "Update a record via RFC 7396 JSON Merge Patch (returns the record or an AEP-151 Operation if human approval is required). Pass `dry_run: true` to preview policy/hook evaluation without mutating.",
          "inputSchema": {"type": "object", "required": ["path", "patch"], "properties": {
             "path": {"type": "string"},
             "patch": {"type": "object"},
-            "if_match": {"type": "string"}}}},
+            "if_match": {"type": "string"},
+            "dry_run": {"type": "boolean", "description": "When true, simulates policy and matched before-hooks without writing or staging a proposal."}}}},
         {"name": "delete_record",
-         "description": "Soft-delete a record (returns the record or an AEP-151 Operation if human approval is required). Pass force: true to cascade-delete live child records.",
+         "description": "Soft-delete a record (returns the record or an AEP-151 Operation if human approval is required). Pass force: true to cascade-delete live child records, or `dry_run: true` to preview policy/hook evaluation.",
          "inputSchema": {"type": "object", "required": ["path"], "properties": {
             "path": {"type": "string"},
             "if_match": {"type": "string"},
-            "force": {"type": "boolean"}}}},
+            "force": {"type": "boolean"},
+            "dry_run": {"type": "boolean", "description": "When true, simulates policy and matched before-hooks without deleting or staging a proposal."}}}},
+        {"name": "undelete_record",
+         "description": "Restore a soft-deleted record by canonical path (returns the restored record or an AEP-151 Operation if human approval is required).",
+         "inputSchema": {"type": "object", "required": ["path"], "properties": {
+            "path": {"type": "string"},
+            "if_match": {"type": "string"}}}},
         {"name": "propose_changes",
          "description": "Submit an atomic multi-op Proposal (1..=100 record, link, schema, or blob changes; supports $ref:N intra-batch links). Returns an AEP-151 Operation (done: false) awaiting human review.",
          "inputSchema": {"type": "object", "required": ["changes"], "properties": {
@@ -178,15 +223,51 @@ pub(crate) fn homestead_tools() -> Value {
         {"name": "revoke_grant",
          "description": "Revoke an existing grant by id or path (grants/<id>).",
          "inputSchema": {"type": "object", "required": ["path"], "properties": {
-            "path": {"type": "string", "description": "Grant path or id, e.g. grants/gr123"}}}},
+            "path": {"type": "string", "description": "Grant path or id, e.g. grants/gr123"}}}}
+    ]);
+    let extra = json!([
         {"name": "explain_policy",
          "description": "Dry-run policy simulator returning effective decision, redacted_fields, matched_hooks, sql_pushdown, and rule trace. Omit `actor` (or pass \"self\") to explain your own permissions; simulating other actors requires admin.",
          "inputSchema": {"type": "object", "required": ["verb", "resource"], "properties": {
             "actor": {"type": "string", "description": "Optional actor path (e.g. users/sam or apps/claude). Omit or pass \"self\" to explain your own permissions."},
             "verb": {"type": "string", "enum": ["read", "create", "update", "extend", "delete"]},
             "resource": {"type": "string", "description": "Record path (notes/n1) or collection (notes)"},
-            "input": {"type": "object"}}}}
+            "input": {"type": "object"}}}},
+        {"name": "attenuate_token",
+         "description": "Mint a strictly narrower, short-lived child token from your current token for delegating work to a subagent (cannot widen scopes, extend TTL, or relax CEL constraints).",
+         "inputSchema": {"type": "object", "properties": {
+            "scopes": {"type": "array", "items": {"type": "string"}, "description": "Subset/narrowed scopes, e.g. [\"expenses:read\", \"expenses:propose\"]"},
+            "ttl_seconds": {"type": "integer", "description": "Short lifetime in seconds (capped at parent expiry / 24h)"},
+            "expire_time": {"type": "string", "description": "Optional RFC 3339 expiration timestamp"},
+            "cel_constraint": {"type": "string", "description": "Optional CEL narrowing expression AND-ed with parent constraint"}}}},
+        {"name": "ai_generate",
+         "description": "Invoke Homestead's brokered local-first AI service (enforcing local_only privacy locks, daily quotas, and structured JSON output; pass blobs by path for local vision extraction). Requires ai:use (plus ai:vision and blobs:read when passing blobs).",
+         "inputSchema": {"type": "object", "required": ["prompt"], "properties": {
+            "prompt": {"type": "string"},
+            "system": {"type": "string"},
+            "tier": {"type": "string", "enum": ["fast", "smart", "vision"]},
+            "schema": {"type": "object", "description": "Optional JSON Schema for validated structured output returned in `data`."},
+            "blobs": {"type": "array", "items": {"type": "string"}, "description": "Optional blob paths (blobs/{id}) for vision extraction."},
+            "max_tokens": {"type": "integer"}}}},
+        {"name": "list_blueprints",
+         "description": "List installed declarative `homestead.yaml` blueprints (requires schema:read/propose/write or admin).",
+         "inputSchema": {"type": "object", "properties": {}}},
+        {"name": "plan_blueprint",
+         "description": "Dry-run plan a declarative `homestead.yaml` manifest (YAML string or JSON object) to inspect planned creates/updates, drift conflicts, and security warnings without mutating anything.",
+         "inputSchema": {"type": "object", "required": ["manifest"], "properties": {
+            "manifest": {"description": "Manifest YAML string or JSON object (api_version: homestead/v1)"},
+            "options": {"type": "object", "description": "Optional PlanOptions ({ adopt, force_conflicts, allow_breaking, allow_security_changes, prune, force_delete_data, reset_seed })"}}}},
+        {"name": "propose_blueprint",
+         "description": "Validate, dry-run plan, and submit a declarative `homestead.yaml` blueprint apply as a Proposal awaiting human superuser approval in the Review Inbox. Returns a pending AEP-151 Operation.",
+         "inputSchema": {"type": "object", "required": ["manifest"], "properties": {
+            "title": {"type": "string"},
+            "reason": {"type": "string"},
+            "manifest": {"description": "Manifest YAML string or JSON object (api_version: homestead/v1)"},
+            "options": {"type": "object"}}}}
     ]);
+    if let (Some(items), Some(more)) = (list.as_array_mut(), extra.as_array()) {
+        items.extend(more.iter().cloned());
+    }
     if let Some(items) = list.as_array_mut() {
         for item in items {
             let name = item.get("name").and_then(Value::as_str).unwrap_or("");
@@ -197,13 +278,20 @@ pub(crate) fn homestead_tools() -> Value {
                     | "search_records"
                     | "list_records"
                     | "get_record"
+                    | "batch_get"
+                    | "list_revisions"
+                    | "list_blobs"
                     | "read_blob"
+                    | "inspect_blob"
                     | "list_links"
                     | "list_operations"
                     | "get_operation"
                     | "list_groups"
                     | "list_grants"
                     | "explain_policy"
+                    | "ai_generate"
+                    | "list_blueprints"
+                    | "plan_blueprint"
             );
             item["annotations"] = if is_read_only {
                 read_only.clone()
@@ -239,7 +327,13 @@ fn app_can_propose_anything(scopes: &[String]) -> bool {
 
 fn filter_builtin_tools_for_principal(hub: &Hub, who: &Principal, mut tools: Value) -> Value {
     let can_mutate_schema = !hub.store.evaluate_schema_policy(who, true).is_deny();
+    let can_read_blueprints = who.is_superuser()
+        || who.has_exact_scope("schema:read")
+        || who.has_exact_scope("schema:propose")
+        || who.has_exact_scope("schema:write");
     let can_read_blobs = who.can(Access::Read, "blobs");
+    let can_write_blobs = who.can(Access::Write, "blobs");
+    let can_use_ai = who.has_exact_scope("ai:use");
     let can_manage_grants = match who {
         Principal::Superuser { .. } | Principal::User { .. } => true,
         Principal::App { scopes, .. } => scopes.iter().any(|s| s == "grants:manage" || s == "*:write"),
@@ -260,10 +354,16 @@ fn filter_builtin_tools_for_principal(hub: &Hub, who: &Principal, mut tools: Val
         arr.retain(|item| {
             let name = item.get("name").and_then(Value::as_str).unwrap_or("");
             match name {
-                "create_schema" | "update_schema" | "delete_schema" => can_mutate_schema,
-                "read_blob" => can_read_blobs,
+                "create_schema" | "update_schema" | "delete_schema" | "propose_blueprint" => {
+                    can_mutate_schema
+                }
+                "list_blueprints" | "plan_blueprint" => can_read_blueprints,
+                "list_blobs" | "read_blob" | "inspect_blob" => can_read_blobs,
+                "upload_blob" => can_write_blobs,
+                "ai_generate" => can_use_ai,
                 "create_grant" | "revoke_grant" => can_manage_grants,
-                "create_record" | "update_record" | "delete_record" => can_mutate_records,
+                "create_record" | "update_record" | "delete_record" | "undelete_record"
+                | "create_link" | "delete_link" => can_mutate_records,
                 "propose_changes" => can_propose,
                 _ => true,
             }
@@ -1081,7 +1181,7 @@ pub async fn handle(
                     "capabilities": {
                         "tools": {"listChanged": true},
                         "resources": {"subscribe": true, "listChanged": true},
-                        "prompts": {"listChanged": false},
+                        "prompts": {"listChanged": true},
                     },
                     "serverInfo": server_info,
                     "instructions": instructions,
@@ -1208,7 +1308,19 @@ pub async fn handle(
         }
         "prompts/list" => {
             let hb = crate::library::HomesteadHandle { hub: hub.clone() };
-            let mut all_prompts = Vec::new();
+            let mut all_prompts: Vec<Value> = hub
+                .store
+                .list_mcp_prompts()
+                .unwrap_or_default()
+                .into_iter()
+                .map(|p| {
+                    json!({
+                        "name": p.name,
+                        "description": p.description,
+                        "arguments": p.arguments,
+                    })
+                })
+                .collect();
             for ext in hub.extensions.mcp_extensions_snapshot() {
                 all_prompts.extend(ext.prompts(&hb, &who));
             }
@@ -1217,15 +1329,22 @@ pub async fn handle(
         "prompts/get" => {
             let name = params.get("name").and_then(Value::as_str).unwrap_or("");
             let args = params.get("arguments").cloned().unwrap_or(json!({}));
-            let hb = crate::library::HomesteadHandle { hub: hub.clone() };
-            let found = hub
-                .extensions
-                .mcp_extensions_snapshot()
-                .into_iter()
-                .find_map(|ext| ext.get_prompt(&hb, &who, name, &args));
-            match found {
-                Some(p) => rpc_ok(id, p),
-                None => rpc_err(id, -32602, &format!("no prompt {name}")),
+            if let Ok(prompt) = hub.store.get_mcp_prompt(name) {
+                match homestead_core::render_mcp_prompt(&prompt, &args) {
+                    Ok(rendered) => rpc_ok(id, rendered),
+                    Err(e) => rpc_err(id, -32602, &e.to_string()),
+                }
+            } else {
+                let hb = crate::library::HomesteadHandle { hub: hub.clone() };
+                let found = hub
+                    .extensions
+                    .mcp_extensions_snapshot()
+                    .into_iter()
+                    .find_map(|ext| ext.get_prompt(&hb, &who, name, &args));
+                match found {
+                    Some(p) => rpc_ok(id, p),
+                    None => rpc_err(id, -32602, &format!("no prompt {name}")),
+                }
             }
         }
         "tools/call" => {
@@ -1235,7 +1354,8 @@ pub async fn handle(
                 .unwrap_or("")
                 .to_string();
             let args = params.get("arguments").cloned().unwrap_or(json!({}));
-            let result = call_tool(&hub, &who, &name, &args).await;
+            let raw_tok = raw_token(&headers);
+            let result = call_tool(&hub, &who, raw_tok, &name, &args).await;
             let (text, is_error) = match result {
                 Ok(v) => {
                     // Auto-subscribe the active MCP session to any pending AEP-151 Operation
@@ -1288,7 +1408,13 @@ pub fn require_scope(who: &Principal, scope: &str) -> Result<()> {
     }
 }
 
-pub(crate) async fn call_tool(hub: &Arc<Hub>, who: &Principal, name: &str, args: &Value) -> Result<Value> {
+pub(crate) async fn call_tool(
+    hub: &Arc<Hub>,
+    who: &Principal,
+    raw_tok: Option<&str>,
+    name: &str,
+    args: &Value,
+) -> Result<Value> {
     match name {
         "describe_homestead" => {
             let collections = hub.collections()?;
@@ -1685,19 +1811,6 @@ pub(crate) async fn call_tool(hub: &Arc<Hub>, who: &Principal, name: &str, args:
         }
         "create_record" => {
             let collection = s(args, "collection")?;
-            if let Principal::App { scopes, .. } = who {
-                if homestead_core::policy::scope_decision_for_record(
-                    scopes,
-                    collection,
-                    homestead_core::access::RecordVerb::Create,
-                )
-                .is_deny()
-                {
-                    return Err(Error::PermissionDenied(format!(
-                        "direct write is not enabled for `{collection}`; enable write access for this assistant in Settings"
-                    )));
-                }
-            }
             let parent = args
                 .get("parent")
                 .and_then(Value::as_str)
@@ -1714,6 +1827,41 @@ pub(crate) async fn call_tool(hub: &Arc<Hub>, who: &Principal, name: &str, args:
                 .filter(Value::is_object)
                 .ok_or_else(|| Error::invalid("body must be a JSON object"))?;
             let actor = hub.store.actor_context(who)?.as_agent_channel();
+            if args.get("dry_run").and_then(Value::as_bool).unwrap_or(false) {
+                let target = if parent.is_empty() {
+                    collection.to_string()
+                } else {
+                    format!("{parent}/{}", homestead_core::paths::collection_segment(collection))
+                };
+                let res = hub.store.explain_policy_for_actor(
+                    who,
+                    &actor,
+                    "create",
+                    &target,
+                    Some(&body),
+                )?;
+                let mut val =
+                    serde_json::to_value(res).map_err(|e| Error::Internal(e.to_string()))?;
+                crate::permissions::attach_matched_hooks(hub, "create", &target, &mut val)
+                    .map_err(|e| e.0)?;
+                if let Some(obj) = val.as_object_mut() {
+                    obj.insert("dry_run".into(), Value::Bool(true));
+                }
+                return Ok(val);
+            }
+            if let Principal::App { scopes, .. } = who {
+                if homestead_core::policy::scope_decision_for_record(
+                    scopes,
+                    collection,
+                    homestead_core::access::RecordVerb::Create,
+                )
+                .is_deny()
+                {
+                    return Err(Error::PermissionDenied(format!(
+                        "direct write is not enabled for `{collection}`; enable write access for this assistant in Settings"
+                    )));
+                }
+            }
             match ops::create_in_parent_or_propose(
                 hub,
                 who,
@@ -1735,6 +1883,34 @@ pub(crate) async fn call_tool(hub: &Arc<Hub>, who: &Principal, name: &str, args:
             let path = s(args, "path")?;
             let parsed = homestead_core::paths::parse_resource_path(path)?;
             let collection = parsed.collection.as_str();
+            let patch = args
+                .get("patch")
+                .cloned()
+                .filter(Value::is_object)
+                .ok_or_else(|| Error::invalid("patch must be a JSON object"))?;
+            let if_match = args
+                .get("if_match")
+                .and_then(Value::as_str)
+                .filter(|v| !v.is_empty());
+            let actor = hub.store.actor_context(who)?.as_agent_channel();
+            if args.get("dry_run").and_then(Value::as_bool).unwrap_or(false) {
+                let full = parsed.full_path();
+                let res = hub.store.explain_policy_for_actor(
+                    who,
+                    &actor,
+                    "update",
+                    &full,
+                    Some(&patch),
+                )?;
+                let mut val =
+                    serde_json::to_value(res).map_err(|e| Error::Internal(e.to_string()))?;
+                crate::permissions::attach_matched_hooks(hub, "update", &full, &mut val)
+                    .map_err(|e| e.0)?;
+                if let Some(obj) = val.as_object_mut() {
+                    obj.insert("dry_run".into(), Value::Bool(true));
+                }
+                return Ok(val);
+            }
             if let Principal::App { scopes, .. } = who {
                 if homestead_core::policy::scope_decision_for_record(
                     scopes,
@@ -1748,16 +1924,6 @@ pub(crate) async fn call_tool(hub: &Arc<Hub>, who: &Principal, name: &str, args:
                     )));
                 }
             }
-            let patch = args
-                .get("patch")
-                .cloned()
-                .filter(Value::is_object)
-                .ok_or_else(|| Error::invalid("patch must be a JSON object"))?;
-            let if_match = args
-                .get("if_match")
-                .and_then(Value::as_str)
-                .filter(|v| !v.is_empty());
-            let actor = hub.store.actor_context(who)?.as_agent_channel();
             match ops::update_by_path_or_propose(
                 hub,
                 who,
@@ -1778,6 +1944,30 @@ pub(crate) async fn call_tool(hub: &Arc<Hub>, who: &Principal, name: &str, args:
             let path = s(args, "path")?;
             let parsed = homestead_core::paths::parse_resource_path(path)?;
             let collection = parsed.collection.as_str();
+            let if_match = args
+                .get("if_match")
+                .and_then(Value::as_str)
+                .filter(|v| !v.is_empty());
+            let force = args.get("force").and_then(Value::as_bool).unwrap_or(false);
+            let actor = hub.store.actor_context(who)?.as_agent_channel();
+            if args.get("dry_run").and_then(Value::as_bool).unwrap_or(false) {
+                let full = parsed.full_path();
+                let res = hub.store.explain_policy_for_actor(
+                    who,
+                    &actor,
+                    "delete",
+                    &full,
+                    None,
+                )?;
+                let mut val =
+                    serde_json::to_value(res).map_err(|e| Error::Internal(e.to_string()))?;
+                crate::permissions::attach_matched_hooks(hub, "delete", &full, &mut val)
+                    .map_err(|e| e.0)?;
+                if let Some(obj) = val.as_object_mut() {
+                    obj.insert("dry_run".into(), Value::Bool(true));
+                }
+                return Ok(val);
+            }
             if let Principal::App { scopes, .. } = who {
                 if homestead_core::policy::scope_decision_for_record(
                     scopes,
@@ -1791,12 +1981,6 @@ pub(crate) async fn call_tool(hub: &Arc<Hub>, who: &Principal, name: &str, args:
                     )));
                 }
             }
-            let if_match = args
-                .get("if_match")
-                .and_then(Value::as_str)
-                .filter(|v| !v.is_empty());
-            let force = args.get("force").and_then(Value::as_bool).unwrap_or(false);
-            let actor = hub.store.actor_context(who)?.as_agent_channel();
             match ops::delete_by_path_or_propose(
                 hub,
                 who,
@@ -2089,6 +2273,383 @@ pub(crate) async fn call_tool(hub: &Arc<Hub>, who: &Principal, name: &str, args:
             crate::permissions::attach_matched_hooks(hub, &verb, &resource, &mut val)
                 .map_err(|e| e.0)?;
             Ok(val)
+        }
+        "batch_get" => {
+            let paths: Vec<String> = args
+                .get("paths")
+                .and_then(Value::as_array)
+                .ok_or_else(|| Error::invalid("paths must be an array of canonical record paths"))?
+                .iter()
+                .filter_map(Value::as_str)
+                .map(|p| p.trim().to_string())
+                .filter(|p| !p.is_empty())
+                .collect();
+            if paths.len() > 100 {
+                return Err(Error::invalid("batch_get accepts at most 100 paths"));
+            }
+            let actor = hub.store.actor_context(who)?.as_agent_channel();
+            let mut results = Vec::new();
+            let mut missing = Vec::new();
+            for p in paths {
+                let Ok(parsed) = homestead_core::paths::parse_resource_path(&p) else {
+                    missing.push(p);
+                    continue;
+                };
+                let full = parsed.full_path();
+                match hub.store.get_by_path(&full) {
+                    Ok(rec) if rec.delete_time.is_none() => {
+                        let raw = rec.to_json();
+                        let readable = hub
+                            .store
+                            .can_read_snapshot_with_actor(
+                                who,
+                                &actor,
+                                &parsed.collection,
+                                &parsed.collection,
+                                &raw,
+                            )
+                            .unwrap_or(false);
+                        if !readable {
+                            missing.push(full);
+                            continue;
+                        }
+                        let mut out = raw;
+                        hub.store.redact_snapshot_with_actor(
+                            &actor,
+                            &parsed.collection,
+                            &mut out,
+                        )?;
+                        results.push(out);
+                    }
+                    _ => missing.push(full),
+                }
+            }
+            Ok(json!({ "results": results, "missing": missing }))
+        }
+        "list_revisions" => {
+            let path = s(args, "path")?;
+            let parsed = homestead_core::paths::parse_resource_path(path)?;
+            let full = parsed.full_path();
+            let actor = hub.store.actor_context(who)?.as_agent_channel();
+            let rec = hub.store.get_by_path(&full)?;
+            let raw = rec.to_json();
+            let readable = hub.store.can_read_snapshot_with_actor(
+                who,
+                &actor,
+                &parsed.collection,
+                &parsed.collection,
+                &raw,
+            )?;
+            if !readable {
+                return Err(Error::NotFound(format!("{full} not found")));
+            }
+            let limit = args
+                .get("limit")
+                .and_then(Value::as_u64)
+                .map(|n| n.clamp(1, 200) as usize)
+                .unwrap_or(50);
+            let revs = hub.store.revisions_by_path(&full)?;
+            let mut out = Vec::new();
+            for mut rev in revs.into_iter().take(limit) {
+                let _ = hub.store.redact_snapshot_with_actor(
+                    &actor,
+                    &parsed.collection,
+                    &mut rev.snapshot,
+                );
+                out.push(serde_json::to_value(rev).map_err(|e| Error::Internal(e.to_string()))?);
+            }
+            Ok(json!({ "path": full, "results": out }))
+        }
+        "list_blobs" => {
+            if !who.can(Access::Read, "blobs") {
+                return Err(Error::PermissionDenied(
+                    "this token lacks blobs:read scope".into(),
+                ));
+            }
+            let limit = args
+                .get("max_page_size")
+                .and_then(Value::as_u64)
+                .map(|n| n.clamp(1, 200) as i64)
+                .unwrap_or(100);
+            let blobs = hub.store.visible_blobs(who, limit)?;
+            Ok(json!({ "results": blobs }))
+        }
+        "inspect_blob" => {
+            if !who.can(Access::Read, "blobs") {
+                return Err(Error::PermissionDenied(
+                    "this token lacks blobs:read scope".into(),
+                ));
+            }
+            let raw_blob = s(args, "blob")?;
+            let blob_id = raw_blob.strip_prefix("blobs/").unwrap_or(raw_blob);
+            if crate::blobs::visible_blob(hub, who, blob_id).is_none() {
+                return Err(Error::NotFound(format!("blobs/{blob_id} not found")));
+            }
+            let force = args.get("force").and_then(Value::as_bool).unwrap_or(false);
+            let derived = crate::preprocess::inspect_blob(&hub.store, blob_id, force)?;
+            serde_json::to_value(derived).map_err(|e| Error::Internal(e.to_string()))
+        }
+        "upload_blob" => {
+            let content_type = s(args, "content_type")?;
+            let owner = args
+                .get("owner")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("household");
+            if !hub.store.authorize_blob_upload(who, owner)? {
+                return Err(Error::PermissionDenied(format!(
+                    "{} can't upload files (requires blobs:write)",
+                    who.path()
+                )));
+            }
+            let text = args.get("text").and_then(Value::as_str);
+            let b64 = args.get("content_base64").and_then(Value::as_str);
+            let bytes: Vec<u8> = match (text, b64) {
+                (Some(_), Some(_)) => {
+                    return Err(Error::invalid(
+                        "provide either `text` or `content_base64`, not both",
+                    ))
+                }
+                (Some(t), None) => t.as_bytes().to_vec(),
+                (None, Some(encoded)) => base64::engine::general_purpose::STANDARD
+                    .decode(encoded.trim())
+                    .map_err(|e| Error::invalid(format!("invalid content_base64: {e}")))?,
+                (None, None) => {
+                    return Err(Error::invalid(
+                        "either `text` or `content_base64` is required",
+                    ))
+                }
+            };
+            let creator = who.acting_person().unwrap_or_else(|| who.path());
+            let blob = hub.store.put_blob(&bytes, content_type, owner, &creator)?;
+            serde_json::to_value(blob).map_err(|e| Error::Internal(e.to_string()))
+        }
+        "create_link" => {
+            let from_path = s(args, "from_path")?;
+            let relation = s(args, "relation")?;
+            let to_path = s(args, "to_path")?;
+            let actor = hub.store.actor_context(who)?.as_agent_channel();
+            match ops::link_create_or_propose(hub, who, Some(&actor), from_path, relation, to_path)?
+            {
+                crate::proposals::MutationOutcome::Immediate(link) => {
+                    serde_json::to_value(link).map_err(|e| Error::Internal(e.to_string()))
+                }
+                crate::proposals::MutationOutcome::Pending(op) => {
+                    serde_json::to_value(op).map_err(|e| Error::Internal(e.to_string()))
+                }
+            }
+        }
+        "delete_link" => {
+            let from_path = s(args, "from_path")?;
+            let relation = s(args, "relation")?;
+            let to_path = s(args, "to_path")?;
+            let actor = hub.store.actor_context(who)?.as_agent_channel();
+            match ops::link_delete_or_propose(hub, who, Some(&actor), from_path, relation, to_path)?
+            {
+                crate::proposals::MutationOutcome::Immediate(deleted) => {
+                    serde_json::to_value(deleted).map_err(|e| Error::Internal(e.to_string()))
+                }
+                crate::proposals::MutationOutcome::Pending(op) => {
+                    serde_json::to_value(op).map_err(|e| Error::Internal(e.to_string()))
+                }
+            }
+        }
+        "undelete_record" => {
+            let path = s(args, "path")?;
+            let parsed = homestead_core::paths::parse_resource_path(path)?;
+            let if_match = args
+                .get("if_match")
+                .and_then(Value::as_str)
+                .filter(|v| !v.is_empty());
+            let actor = hub.store.actor_context(who)?.as_agent_channel();
+            match ops::undelete_by_path_or_propose(
+                hub,
+                who,
+                Some(&actor),
+                &parsed.full_path(),
+                if_match,
+            )? {
+                crate::proposals::MutationOutcome::Immediate(res) => Ok(res.to_json()),
+                crate::proposals::MutationOutcome::Pending(op) => {
+                    serde_json::to_value(op).map_err(|e| Error::Internal(e.to_string()))
+                }
+            }
+        }
+        "attenuate_token" => {
+            let parent_tok = raw_tok.ok_or_else(|| {
+                Error::PermissionDenied("attenuate_token requires an authenticated bearer token".into())
+            })?;
+            let scopes: Option<Vec<String>> = match args.get("scopes") {
+                None | Some(Value::Null) => None,
+                Some(v) => Some(
+                    serde_json::from_value(v.clone())
+                        .map_err(|_| Error::invalid("scopes must be an array of strings"))?,
+                ),
+            };
+            let ttl_seconds = args.get("ttl_seconds").and_then(Value::as_i64);
+            let expire_time = args
+                .get("expire_time")
+                .and_then(Value::as_str)
+                .map(str::to_string);
+            let cel_constraint = args
+                .get("cel_constraint")
+                .and_then(Value::as_str)
+                .map(str::to_string);
+            let issued = hub.store.attenuate_token(
+                parent_tok,
+                who,
+                homestead_core::IssueTokenOptions {
+                    scopes,
+                    ttl_seconds,
+                    expire_time,
+                    cel_constraint,
+                },
+            )?;
+            serde_json::to_value(issued).map_err(|e| Error::Internal(e.to_string()))
+        }
+        "ai_generate" => {
+            if !who.has_exact_scope("ai:use") {
+                return Err(Error::PermissionDenied(
+                    "caller lacks required \"ai:use\" scope".into(),
+                ));
+            }
+            let prompt = s(args, "prompt")?.to_string();
+            let system = args
+                .get("system")
+                .and_then(Value::as_str)
+                .map(str::to_string);
+            let tier = args.get("tier").and_then(Value::as_str).map(str::to_string);
+            let schema = args.get("schema").cloned();
+            let blobs: Vec<String> = args
+                .get("blobs")
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(Value::as_str)
+                        .map(str::to_string)
+                        .collect()
+                })
+                .unwrap_or_default();
+            let max_tokens = args
+                .get("max_tokens")
+                .and_then(Value::as_u64)
+                .map(|n| n as u32);
+            let req = crate::ai::AiRequest {
+                prompt,
+                system,
+                tier,
+                schema,
+                blobs,
+                max_tokens,
+                stream: false,
+            };
+            let hub_clone = hub.clone();
+            let who_clone = who.clone();
+            let ai_res = tokio::task::spawn_blocking(move || {
+                let ctx = crate::ai::AiContext::for_principal(&who_clone, false);
+                let prepared = crate::ai::AiService::prepare_for_hub(&hub_clone, &ctx, &req)?;
+                prepared.execute(&hub_clone.store, None, None)
+            })
+            .await
+            .map_err(|e| Error::Internal(format!("ai task join error: {e}")))?
+            .map_err(|e| match e {
+                crate::ai::AiError::PermissionDenied(m)
+                | crate::ai::AiError::LocalOnlyBlocked(m) => Error::PermissionDenied(m),
+                crate::ai::AiError::InvalidRequest(m) => Error::invalid(m),
+                crate::ai::AiError::QuotaExceeded(m) | crate::ai::AiError::PerRunCapExceeded(m) => {
+                    Error::ResourceExhausted(m)
+                }
+                other => Error::Internal(other.to_string()),
+            })?;
+            serde_json::to_value(ai_res).map_err(|e| Error::Internal(e.to_string()))
+        }
+        "list_blueprints" => {
+            if !(who.is_superuser()
+                || who.has_exact_scope("schema:read")
+                || who.has_exact_scope("schema:propose")
+                || who.has_exact_scope("schema:write"))
+            {
+                return Err(Error::PermissionDenied(
+                    "list_blueprints requires superuser or schema:read/propose/write scope".into(),
+                ));
+            }
+            let blueprints = hub.store.list_blueprints()?;
+            Ok(json!({ "results": blueprints }))
+        }
+        "plan_blueprint" => {
+            if !(who.is_superuser()
+                || who.has_exact_scope("schema:read")
+                || who.has_exact_scope("schema:propose")
+                || who.has_exact_scope("schema:write"))
+            {
+                return Err(Error::PermissionDenied(
+                    "plan_blueprint requires superuser or schema:read/propose/write scope".into(),
+                ));
+            }
+            let manifest_val = args
+                .get("manifest")
+                .ok_or_else(|| Error::invalid("manifest is required"))?;
+            let parsed = match manifest_val {
+                Value::String(s) => homestead_core::parse_manifest(s)?,
+                Value::Object(_) => {
+                    let text = serde_json::to_string(manifest_val)
+                        .map_err(|e| Error::invalid(format!("invalid manifest object: {e}")))?;
+                    homestead_core::parse_manifest(&text)?
+                }
+                _ => {
+                    return Err(Error::invalid(
+                        "`manifest` must be a YAML/JSON string or JSON object",
+                    ))
+                }
+            };
+            let opts: homestead_core::PlanOptions = match args.get("options") {
+                None | Some(Value::Null) => homestead_core::PlanOptions::default(),
+                Some(v) => serde_json::from_value(v.clone())
+                    .map_err(|e| Error::invalid(format!("invalid options: {e}")))?,
+            };
+            let plan = hub.store.plan_blueprint(&parsed, &opts)?;
+            serde_json::to_value(plan).map_err(|e| Error::Internal(e.to_string()))
+        }
+        "propose_blueprint" => {
+            let manifest_val = args
+                .get("manifest")
+                .cloned()
+                .ok_or_else(|| Error::invalid("manifest is required"))?;
+            let opts: Option<homestead_core::PlanOptions> = match args.get("options") {
+                None | Some(Value::Null) => None,
+                Some(v) => Some(
+                    serde_json::from_value(v.clone())
+                        .map_err(|e| Error::invalid(format!("invalid options: {e}")))?,
+                ),
+            };
+            let title = args
+                .get("title")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            let reason = args
+                .get("reason")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            let actor = hub.store.actor_context(who)?.as_agent_channel();
+            let (_prop, op) = hub.store.create_proposal(
+                who,
+                &actor,
+                homestead_core::CreateProposalInput {
+                    title,
+                    reason,
+                    policy_reason: "blueprint changes require human superuser approval".into(),
+                    derived_from: Vec::new(),
+                    changes: vec![homestead_core::ProposalChange::BlueprintApply {
+                        manifest: manifest_val,
+                        options: opts,
+                    }],
+                    unwrap_single: true,
+                },
+            )?;
+            serde_json::to_value(op).map_err(|e| Error::Internal(e.to_string()))
         }
         other => {
             if other.starts_with("action_") {

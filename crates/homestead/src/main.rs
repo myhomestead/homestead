@@ -37,10 +37,13 @@ Collections & Data:
   homestead search <query> [--collection <name>] [--filter <cel>] [--mode auto|hybrid|fts|semantic] [--fields <f1,f2>] [--recency-boost] [--limit <n>] [--json]
   homestead search reindex [--collection <name>] [--force]
 
-Client SDK & OpenAPI:
+Client SDK, Agents & OpenAPI:
   homestead typegen [--out <file>]
   homestead openapi [--out <file>]
+  homestead context [--out <file>]
+  homestead explain --verb <read|create|update|extend|delete> --resource <path> [--actor <actor>] [--input <json>] [--json]
   homestead token create <id> [--name <display_name>] [--kind app|agent] --scopes <s1,s2>
+  homestead token attenuate [--scopes <s1,s2>] [--ttl <secs>] [--cel <expr>] [--json]
   homestead token undo <id> [--since <iso>]
 
 Lifecycle Hooks, Actions & Workers:
@@ -177,6 +180,10 @@ async fn main() {
                     | "--blueprint-id"
                     | "--mount"
                     | "--typegen"
+                    | "--verb"
+                    | "--resource"
+                    | "--actor"
+                    | "--cel"
             ) {
                 skip = true;
                 continue;
@@ -689,6 +696,31 @@ async fn main() {
                         .unwrap_or_else(|e| fail(e));
                     println!("{}", serde_json::to_string_pretty(&issued).unwrap_or_default());
                 }
+                Some("attenuate") => {
+                    let mut body = json!({});
+                    if let Some(scopes_raw) = flag("--scopes") {
+                        let scopes: Vec<String> = scopes_raw
+                            .split(',')
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_string)
+                            .collect();
+                        body["scopes"] = json!(scopes);
+                    }
+                    if let Some(ttl_raw) = flag("--ttl") {
+                        let ttl: i64 = ttl_raw
+                            .parse()
+                            .unwrap_or_else(|_| fail("--ttl must be an integer number of seconds"));
+                        body["ttl_seconds"] = json!(ttl);
+                    }
+                    if let Some(cel) = flag("--cel") {
+                        body["cel_constraint"] = json!(cel);
+                    }
+                    let issued = client()
+                        .call("POST", "v1/tokens:attenuate", Some(&body))
+                        .unwrap_or_else(|e| fail(e));
+                    println!("{}", serde_json::to_string_pretty(&issued).unwrap_or_default());
+                }
                 Some("undo") => {
                     let id = positional
                         .get(2)
@@ -697,7 +729,82 @@ async fn main() {
                         .unwrap_or_else(|e| fail(e));
                     println!("{}", serde_json::to_string_pretty(&report).unwrap_or_default());
                 }
-                _ => fail("usage: homestead token <create|undo> <id> ..."),
+                _ => fail("usage: homestead token <create|attenuate|undo> ..."),
+            }
+        }
+        "context" => {
+            let text = client()
+                .call_text("GET", "llms.txt")
+                .unwrap_or_else(|e| fail(e));
+            if let Some(out) = flag("--out") {
+                let path = PathBuf::from(&out);
+                if let Some(parent) = path.parent() {
+                    if !parent.as_os_str().is_empty() {
+                        std::fs::create_dir_all(parent).unwrap_or_else(|e| fail(e));
+                    }
+                }
+                std::fs::write(&path, &text).unwrap_or_else(|e| fail(e));
+                println!("wrote {}", path.display());
+            } else {
+                print!("{text}");
+            }
+        }
+        "explain" => {
+            let verb = flag("--verb").unwrap_or_else(|| {
+                fail("usage: homestead explain --verb <read|create|update|extend|delete> --resource <path> [--actor <actor>] [--input <json>] [--json]")
+            });
+            let resource = flag("--resource").unwrap_or_else(|| {
+                fail("usage: homestead explain --verb <read|create|update|extend|delete> --resource <path> [--actor <actor>] [--input <json>] [--json]")
+            });
+            let mut body = json!({
+                "verb": verb,
+                "resource": resource,
+            });
+            if let Some(actor) = flag("--actor") {
+                body["actor"] = json!(actor);
+            }
+            if let Some(raw_input) = flag("--input") {
+                let parsed: Value = serde_json::from_str(&raw_input)
+                    .unwrap_or_else(|e| fail(format!("--input must be valid JSON: {e}")));
+                body["input"] = parsed;
+            }
+            let res = client()
+                .call("POST", "v1/policies:explain", Some(&body))
+                .unwrap_or_else(|e| fail(e));
+            if has("--json") {
+                println!("{}", serde_json::to_string_pretty(&res).unwrap_or_default());
+            } else {
+                let dec = res["decision"].as_str().unwrap_or("unknown");
+                println!("Decision: {dec}");
+                if let Some(reason) = res["reason"].as_str() {
+                    println!("Reason:   {reason}");
+                }
+                if let Some(redacted) = res["redacted_fields"].as_array() {
+                    if !redacted.is_empty() {
+                        let names: Vec<&str> = redacted.iter().filter_map(Value::as_str).collect();
+                        println!("Redacted: {}", names.join(", "));
+                    }
+                }
+                if let Some(hooks) = res["matched_hooks"].as_array() {
+                    if !hooks.is_empty() {
+                        let names: Vec<&str> = hooks
+                            .iter()
+                            .filter_map(|h| h["path"].as_str())
+                            .collect();
+                        println!("Hooks:    {}", names.join(", "));
+                    }
+                }
+                if let Some(trace) = res["trace"].as_array() {
+                    println!("Trace:");
+                    for step in trace {
+                        println!(
+                            "  - [{}] {} => {}",
+                            step["layer"].as_str().unwrap_or(""),
+                            step["rule"].as_str().unwrap_or(""),
+                            step["result"].as_str().unwrap_or("")
+                        );
+                    }
+                }
             }
         }
         "mcp" => {

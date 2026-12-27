@@ -212,6 +212,15 @@ pub fn router_shared(hub: Arc<Hub>) -> Router {
                 .post(blueprints_api::blueprint_method),
         )
         .route(
+            "/v1/mcp/prompts",
+            get(blueprints_api::list_mcp_prompts).post(blueprints_api::upsert_mcp_prompt),
+        )
+        .route(
+            "/v1/mcp/prompts/{name}",
+            delete(blueprints_api::delete_mcp_prompt),
+        )
+        .route("/llms.txt", get(blueprints_api::llms_txt))
+        .route(
             "/v1/links",
             get(list_links).post(create_link).delete(delete_link),
         )
