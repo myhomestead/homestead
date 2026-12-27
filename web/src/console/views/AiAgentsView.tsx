@@ -32,7 +32,7 @@ import {
 import { Skeleton } from "@/components/ui/skeleton";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 
-type GrantLevel = "none" | "read" | "write";
+type GrantLevel = "none" | "read" | "propose" | "write";
 
 async function copyText(text: string, msg = "Copied to clipboard") {
   try {
@@ -46,9 +46,11 @@ async function copyText(text: string, msg = "Copied to clipboard") {
 function connectionLevels(conn: any, collections: string[]): Record<string, GrantLevel> {
   const out: Record<string, GrantLevel> = {};
   const reads = new Set<string>(conn.read_scopes || []);
+  const proposes = new Set<string>(conn.propose_scopes || []);
   const writes = new Set<string>(conn.write_scopes || []);
   for (const c of collections) {
     if (writes.has(`${c}:write`)) out[c] = "write";
+    else if (proposes.has(`${c}:propose`)) out[c] = "propose";
     else if (reads.has(`${c}:read`)) out[c] = "read";
     else out[c] = "none";
   }
@@ -76,14 +78,17 @@ function ConnectionCard({
     setSaving(true);
     try {
       const read: string[] = [];
+      const propose: string[] = [];
       const write: string[] = [];
       for (const c of collections) {
         const l = levels[c] || "none";
         if (l === "read") read.push(c);
+        else if (l === "propose") propose.push(c);
         else if (l === "write") write.push(c);
       }
       await api("PATCH", `agent-connections/${encodeURIComponent(conn.id)}`, {
         read,
+        propose,
         write,
         blobs_read: blobsRead,
         include_builder: includeBuilder,
@@ -179,7 +184,7 @@ function ConnectionCard({
             activeGrants.map(({ c, lvl }) => (
               <Badge
                 key={c}
-                variant={lvl === "write" ? "default" : "secondary"}
+                variant={lvl === "write" ? "default" : lvl === "propose" ? "outline" : "secondary"}
                 className="text-[11px] font-normal"
               >
                 {title(c)}: {lvl}
@@ -218,6 +223,7 @@ function ConnectionCard({
                   <SelectContent>
                     <SelectItem value="none">No access</SelectItem>
                     <SelectItem value="read">Read only</SelectItem>
+                    <SelectItem value="propose">Propose only</SelectItem>
                     <SelectItem value="write">Direct write</SelectItem>
                   </SelectContent>
                 </Select>

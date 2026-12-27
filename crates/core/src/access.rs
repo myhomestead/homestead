@@ -90,7 +90,8 @@ pub enum VisibilityFilter {
 /// Input for `POST /v1/policies:explain` dry-run simulation.
 #[derive(Debug, Clone, Deserialize)]
 pub struct ExplainPolicyInput {
-    /// Actor path to simulate: `"people/{id}"`, `"apps/{id}"`, or `"apps/{id}@{person_id}"`.
+    /// Actor path to simulate: `"users/{id}"`, `"apps/{id}"`, `"apps/{id}@{user_id}"`, or omitted/`"self"` for the caller.
+    #[serde(default)]
     pub actor: String,
     /// Verb to test: `"read"`, `"create"`, `"update"`, `"extend"`, or `"delete"`.
     pub verb: String,
@@ -104,6 +105,63 @@ pub struct ExplainPolicyInput {
 /// Whether an app's scopes allow `verb` directly (without requiring a proposal) on `app_collection`.
 pub fn app_allows_record_verb(scopes: &[String], app_collection: &str, verb: RecordVerb) -> bool {
     scope_decision_for_record(scopes, app_collection, verb).is_allow()
+}
+
+/// Effective coarse access level a principal has on `collection`:
+/// `"write"`, `"propose"`, `"extend"`, `"read"`, or `"none"`.
+pub fn effective_collection_access_level(who: &Principal, collection: &str) -> &'static str {
+    match who {
+        Principal::Anonymous => "none",
+        Principal::Superuser { .. } => "write",
+        Principal::User { .. } => {
+            if collection == "users" {
+                "read"
+            } else {
+                "write"
+            }
+        }
+        Principal::App { scopes, .. } => {
+            if scope_decision_for_record(scopes, collection, RecordVerb::Create).is_allow() {
+                "write"
+            } else if matches!(
+                scope_decision_for_record(scopes, collection, RecordVerb::Create),
+                Decision::RequireProposal { .. }
+            ) {
+                "propose"
+            } else if scope_decision_for_record(scopes, collection, RecordVerb::Extend).is_allow() {
+                "extend"
+            } else if scope_decision_for_record(scopes, collection, RecordVerb::Read).is_allow() {
+                "read"
+            } else {
+                "none"
+            }
+        }
+    }
+}
+
+/// Returns true when an `explain_policy` request targets the caller themselves
+/// (omitted/`""`, `"self"`, or matching `who.path()`, `actor.principal`, or `actor.client`).
+pub fn is_self_explain(who: &Principal, actor: &ActorContext, requested_actor: &str) -> bool {
+    let trimmed = requested_actor.trim();
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("self") {
+        return true;
+    }
+    if trimmed == who.path() || trimmed == actor.principal {
+        return true;
+    }
+    if let Some(client) = actor.client.as_deref() {
+        if trimmed == client {
+            return true;
+        }
+        if let Some(user) = actor.user.as_deref() {
+            if let Some(uid) = user.strip_prefix("users/").or_else(|| user.strip_prefix("superusers/")) {
+                if trimmed == format!("{client}@{uid}") {
+                    return true;
+                }
+            }
+        }
+    }
+    false
 }
 
 /// Whether an app's scopes allow `access` (`Read` or `Write`) directly on blobs.
@@ -1691,11 +1749,31 @@ impl Store {
 
     /// Dry-run policy simulator powering `POST /v1/policies:explain`.
     pub fn explain_policy(&self, req: &ExplainPolicyInput) -> Result<PolicyExplainResult> {
-        let verb = RecordVerb::parse(&req.verb)?;
         let sim_principal = self.resolve_simulated_principal(req.actor.trim())?;
         let actor = self.actor_context(&sim_principal)?;
+        self.explain_policy_for_actor(
+            &sim_principal,
+            &actor,
+            &req.verb,
+            &req.resource,
+            req.input.as_ref(),
+        )
+    }
 
-        let resource_trimmed = req.resource.trim();
+    /// Dry-run policy simulator evaluated directly against a resolved `(Principal, ActorContext)`.
+    ///
+    /// Used both by admin simulation (`explain_policy`) and by non-admin / agent self-introspection
+    /// so attenuated token scopes, CEL constraints, and MCP `is_agent = true` flags are preserved.
+    pub fn explain_policy_for_actor(
+        &self,
+        sim_principal: &Principal,
+        actor: &ActorContext,
+        verb_raw: &str,
+        resource_raw: &str,
+        input: Option<&Value>,
+    ) -> Result<PolicyExplainResult> {
+        let verb = RecordVerb::parse(verb_raw)?;
+        let resource_trimmed = resource_raw.trim();
         if resource_trimmed.is_empty() {
             return Err(Error::invalid("resource must be a collection or resource path"));
         }
@@ -1714,10 +1792,7 @@ impl Store {
                     "no collection named \"{resource_trimmed}\""
                 )));
             };
-            let input_val = req
-                .input
-                .clone()
-                .unwrap_or_else(|| serde_json::json!({}));
+            let input_val = input.cloned().unwrap_or_else(|| serde_json::json!({}));
             let default_owner = if !parent_path.is_empty() {
                 self.get_by_path(&parent_path)
                     .map(|p| p.owner)
@@ -1730,8 +1805,8 @@ impl Store {
                 .and_then(Value::as_str)
                 .unwrap_or(&default_owner);
             let dec = self.evaluate_create_policy_internal(
-                &sim_principal,
-                Some(&actor),
+                sim_principal,
+                Some(actor),
                 &coll_key,
                 &coll_key,
                 &parent_path,
@@ -1751,13 +1826,13 @@ impl Store {
             self.collection(&coll_key)?;
             let record = self.get_by_path(&parsed.full_path())?;
             let (dec, restricted_fields) = self.evaluate_record_policy_internal(
-                &sim_principal,
-                Some(&actor),
+                sim_principal,
+                Some(actor),
                 &coll_key,
                 &coll_key,
                 &record,
                 verb,
-                req.input.as_ref(),
+                input,
                 Some(&mut trace),
             )?;
             if verb == RecordVerb::Read && !dec.is_deny() {
@@ -1774,7 +1849,7 @@ impl Store {
                         let ref_resolver = make_ref_resolver(&conn);
                         let rec_json = record.to_json();
                         let ctx = PolicyEvalContext {
-                            actor: &actor,
+                            actor,
                             record: Some(&rec_json),
                             next: None,
                             input: None,
@@ -1795,7 +1870,7 @@ impl Store {
         let collection = collection.as_str();
 
         let sql_pushdown = matches!(
-            self.list_visibility_filter(&sim_principal, collection, collection)?,
+            self.list_visibility_filter(sim_principal, collection, collection)?,
             VisibilityFilter::All
                 | VisibilityFilter::FilterPolicy {
                     pushdown_owners: Some(_),

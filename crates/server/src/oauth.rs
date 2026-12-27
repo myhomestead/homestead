@@ -542,6 +542,7 @@ pub async fn decide(
                     .collect()
             };
             let read = str_list("read");
+            let propose = str_list("propose");
             let write = str_list("write");
             let blobs_read = body["blobs_read"].as_bool().unwrap_or(false);
             let include_builder = body["include_builder"].as_bool().unwrap_or(true);
@@ -552,6 +553,7 @@ pub async fn decide(
             };
             let grants = homestead_core::oauth::AgentGrantSpec {
                 read,
+                propose,
                 write,
                 blobs_read,
                 include_builder,

@@ -14,7 +14,7 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 
 use crate::auth::{raw_token, Auth};
-use crate::{ok_json, ops, parse_json, ApiError, ApiResult, AppState};
+use crate::{ok_json, ops, parse_json, ApiError, ApiResult, AppState, Hub};
 
 fn require_groups_read(who: &Principal) -> Result<(), ApiError> {
     match who {
@@ -422,36 +422,28 @@ pub(crate) fn parse_issue_token_options(body: &Value) -> Result<IssueTokenOption
 // Policy Explain Simulator
 // ---------------------------------------------------------------------------
 
-pub async fn explain_policy(
-    State(hub): State<AppState>,
-    Auth(who): Auth,
-    body: axum::body::Bytes,
-) -> ApiResult {
-    who.require_admin()?;
-    let body = parse_json(&body)?;
-    let req: ExplainPolicyInput = serde_json::from_value(body)
-        .map_err(|e| ApiError(Error::invalid(format!("invalid explain request: {e}"))))?;
-    let res = hub.store.explain_policy(&req)?;
-    let mut val =
-        serde_json::to_value(&res).map_err(|e| ApiError(Error::Internal(e.to_string())))?;
-    let before_event = match req.verb.trim().to_ascii_lowercase().as_str() {
+/// Appends `matched_hooks` (any enabled `before_*` hooks that would run for `verb` on `resource`)
+/// onto a serialized `PolicyExplainResult` JSON object.
+pub(crate) fn attach_matched_hooks(
+    hub: &Hub,
+    verb: &str,
+    resource: &str,
+    val: &mut Value,
+) -> Result<(), ApiError> {
+    let before_event = match verb.trim().to_ascii_lowercase().as_str() {
         "create" => Some(homestead_core::HookEvent::BeforeCreate),
         "update" | "extend" => Some(homestead_core::HookEvent::BeforeUpdate),
         "delete" => Some(homestead_core::HookEvent::BeforeDelete),
         _ => None,
     };
-    let collection = if hub.store.collection(&req.resource).is_ok() {
-        req.resource.clone()
-    } else if let Ok(p) = homestead_core::paths::parse_resource_path(&req.resource) {
+    let collection = if hub.store.collection(resource).is_ok() {
+        resource.to_string()
+    } else if let Ok(p) = homestead_core::paths::parse_resource_path(resource) {
         p.collection
-    } else if let Ok(p) = homestead_core::paths::parse_collection_path(&req.resource, false) {
+    } else if let Ok(p) = homestead_core::paths::parse_collection_path(resource, false) {
         p.collection
     } else {
-        req.resource
-            .split('/')
-            .next()
-            .unwrap_or(&req.resource)
-            .to_string()
+        resource.split('/').next().unwrap_or(resource).to_string()
     };
     let matched_hooks: Vec<homestead_core::HookSummary> = match before_event {
         Some(ev) => hub
@@ -465,5 +457,34 @@ pub async fn explain_policy(
     if let Some(obj) = val.as_object_mut() {
         obj.insert("matched_hooks".into(), json!(matched_hooks));
     }
+    Ok(())
+}
+
+pub async fn explain_policy(
+    State(hub): State<AppState>,
+    Auth(who): Auth,
+    body: axum::body::Bytes,
+) -> ApiResult {
+    let body = parse_json(&body)?;
+    let req: ExplainPolicyInput = serde_json::from_value(body)
+        .map_err(|e| ApiError(Error::invalid(format!("invalid explain request: {e}"))))?;
+    let caller_actor = hub.store.actor_context(&who)?;
+    let requested = req.actor.trim();
+    let is_self = homestead_core::access::is_self_explain(&who, &caller_actor, requested);
+    let res = if is_self {
+        hub.store.explain_policy_for_actor(
+            &who,
+            &caller_actor,
+            &req.verb,
+            &req.resource,
+            req.input.as_ref(),
+        )?
+    } else {
+        who.require_admin()?;
+        hub.store.explain_policy(&req)?
+    };
+    let mut val =
+        serde_json::to_value(&res).map_err(|e| ApiError(Error::Internal(e.to_string())))?;
+    attach_matched_hooks(&hub, &req.verb, &req.resource, &mut val)?;
     ok_json(val)
 }

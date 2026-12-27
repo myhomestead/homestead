@@ -168,7 +168,8 @@ export interface IssuedToken {
 }
 
 export interface ExplainPolicyInput {
-  actor: string;
+  /** Optional actor path to simulate (admin-only for other actors; omit or `"self"` to explain yourself). */
+  actor?: string;
   verb: "read" | "create" | "update" | "extend" | "delete";
   resource: string;
   input?: Record<string, unknown>;

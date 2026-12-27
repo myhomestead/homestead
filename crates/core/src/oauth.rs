@@ -48,6 +48,7 @@ CREATE TABLE IF NOT EXISTS agent_connections (
     scope           TEXT NOT NULL,
     read_scopes     TEXT NOT NULL DEFAULT '[]',
     read_until      TEXT,
+    propose_scopes  TEXT NOT NULL DEFAULT '[]',
     write_scopes    TEXT NOT NULL DEFAULT '[]',
     blobs_read      INTEGER NOT NULL DEFAULT 0,
     include_builder INTEGER NOT NULL DEFAULT 1,
@@ -140,6 +141,9 @@ pub struct AgentGrantSpec {
     /// Collections granted read-only access (`<c>:read`).
     #[serde(default)]
     pub read: Vec<String>,
+    /// Collections granted propose-only access (`<c>:propose`, implies read; writes require human approval).
+    #[serde(default)]
+    pub propose: Vec<String>,
     /// Collections granted direct write access (`<c>:write`, implies read).
     #[serde(default)]
     pub write: Vec<String>,
@@ -160,6 +164,7 @@ fn default_true() -> bool {
 
 struct ValidatedAgentGrants {
     read_scopes: Vec<String>,
+    propose_scopes: Vec<String>,
     write_scopes: Vec<String>,
     read_until: Option<String>,
 }
@@ -173,6 +178,7 @@ pub struct Connection {
     pub app: String,
     pub person: String,
     pub read_scopes: Vec<String>,
+    pub propose_scopes: Vec<String>,
     pub write_scopes: Vec<String>,
     pub blobs_read: bool,
     pub include_builder: bool,
@@ -508,6 +514,7 @@ impl Store {
     ) -> Result<String> {
         let grants = AgentGrantSpec {
             read: read.to_vec(),
+            propose: Vec::new(),
             write: Vec::new(),
             blobs_read: false,
             include_builder: true,
@@ -539,6 +546,7 @@ impl Store {
         };
         if base_scopes.is_empty()
             && validated.read_scopes.is_empty()
+            && validated.propose_scopes.is_empty()
             && validated.write_scopes.is_empty()
             && !grants.blobs_read
         {
@@ -553,8 +561,8 @@ impl Store {
             let conn = self.conn();
             conn.execute(
                 "INSERT INTO agent_connections
-                    (id, client_id, app_id, person, scope, read_scopes, read_until, write_scopes, blobs_read, include_builder, create_time)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+                    (id, client_id, app_id, person, scope, read_scopes, read_until, propose_scopes, write_scopes, blobs_read, include_builder, create_time)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
                 params![
                     conn_id,
                     req.client_id,
@@ -563,6 +571,7 @@ impl Store {
                     req.scope,
                     serde_json::to_string(&validated.read_scopes).expect("json"),
                     validated.read_until,
+                    serde_json::to_string(&validated.propose_scopes).expect("json"),
                     serde_json::to_string(&validated.write_scopes).expect("json"),
                     i64::from(grants.blobs_read),
                     i64::from(grants.include_builder),
@@ -604,6 +613,7 @@ impl Store {
     ) -> Result<ValidatedAgentGrants> {
         let mut seen = std::collections::BTreeSet::new();
         let mut read_scopes = Vec::new();
+        let mut propose_scopes = Vec::new();
         let mut write_scopes = Vec::new();
 
         for c in &grants.write {
@@ -615,6 +625,18 @@ impl Store {
             }
             if seen.insert(coll.name.clone()) {
                 write_scopes.push(format!("{}:write", coll.name));
+                read_scopes.push(format!("{}:read", coll.name));
+            }
+        }
+        for c in &grants.propose {
+            let coll = self.collection(c)?;
+            if coll.name == "users" && !is_superuser {
+                return Err(Error::PermissionDenied(
+                    "only superusers can let an agent propose changes to users".into(),
+                ));
+            }
+            if seen.insert(coll.name.clone()) {
+                propose_scopes.push(format!("{}:propose", coll.name));
                 read_scopes.push(format!("{}:read", coll.name));
             }
         }
@@ -631,7 +653,10 @@ impl Store {
         }
         let read_until = match grants.read_seconds {
             Some(secs)
-                if !read_scopes.is_empty() || !write_scopes.is_empty() || grants.blobs_read =>
+                if !read_scopes.is_empty()
+                    || !propose_scopes.is_empty()
+                    || !write_scopes.is_empty()
+                    || grants.blobs_read =>
             {
                 if !(60..=MAX_READ_SECONDS).contains(&secs) {
                     return Err(Error::invalid(
@@ -644,6 +669,7 @@ impl Store {
         };
         Ok(ValidatedAgentGrants {
             read_scopes,
+            propose_scopes,
             write_scopes,
             read_until,
         })
@@ -677,13 +703,14 @@ impl Store {
             let conn = self.conn();
             conn.execute(
                 "UPDATE agent_connections
-                 SET read_scopes = ?2, read_until = ?3, write_scopes = ?4,
-                     blobs_read = ?5, include_builder = ?6
+                 SET read_scopes = ?2, read_until = ?3, propose_scopes = ?4, write_scopes = ?5,
+                     blobs_read = ?6, include_builder = ?7
                  WHERE id = ?1",
                 params![
                     id,
                     serde_json::to_string(&validated.read_scopes).expect("json"),
                     validated.read_until,
+                    serde_json::to_string(&validated.propose_scopes).expect("json"),
                     serde_json::to_string(&validated.write_scopes).expect("json"),
                     i64::from(grants.blobs_read),
                     i64::from(grants.include_builder),
@@ -956,7 +983,7 @@ impl Store {
         let conn = self.conn();
         let mut stmt = conn.prepare(
             "SELECT c.id, c.app_id, c.person, c.read_scopes, c.read_until, c.create_time, c.last_used_time, a.display_name,
-                    c.write_scopes, c.blobs_read, c.include_builder
+                    c.propose_scopes, c.write_scopes, c.blobs_read, c.include_builder
              FROM agent_connections c JOIN apps a ON a.id = c.app_id AND a.delete_time IS NULL
              WHERE c.revoke_time IS NULL AND (?1 IS NULL OR c.person = ?1)
                AND c.refresh_expire > ?2
@@ -965,9 +992,10 @@ impl Store {
         let rows = stmt.query_map(params![person, timefmt::now()], |r| {
             let id: String = r.get(0)?;
             let scopes: String = r.get(3)?;
-            let write_raw: String = r.get(8)?;
-            let blobs_read: i64 = r.get(9)?;
-            let include_builder: i64 = r.get(10)?;
+            let propose_raw: String = r.get(8)?;
+            let write_raw: String = r.get(9)?;
+            let blobs_read: i64 = r.get(10)?;
+            let include_builder: i64 = r.get(11)?;
             Ok(Connection {
                 path: format!("agent-connections/{id}"),
                 id,
@@ -975,6 +1003,7 @@ impl Store {
                 app: format!("apps/{}", r.get::<_, String>(1)?),
                 person: r.get(2)?,
                 read_scopes: serde_json::from_str(&scopes).unwrap_or_default(),
+                propose_scopes: serde_json::from_str(&propose_raw).unwrap_or_default(),
                 write_scopes: serde_json::from_str(&write_raw).unwrap_or_default(),
                 blobs_read: blobs_read != 0,
                 include_builder: include_builder != 0,
@@ -1012,15 +1041,15 @@ impl Store {
 /// Assistant data scopes an agent holds right now (either persistent with
 /// `read_until IS NULL`, or within an unexpired timed window).
 pub(crate) fn temporary_scopes(conn: &rusqlite::Connection, app: &str) -> Result<Vec<String>> {
-    let row: Option<(String, Option<String>, String, i64)> = conn
+    let row: Option<(String, Option<String>, String, String, i64)> = conn
         .query_row(
-            "SELECT read_scopes, read_until, write_scopes, blobs_read
+            "SELECT read_scopes, read_until, propose_scopes, write_scopes, blobs_read
              FROM agent_connections WHERE app_id = ?1 AND revoke_time IS NULL",
             params![app],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
         )
         .optional()?;
-    let Some((read_raw, until, write_raw, blobs_read)) = row else {
+    let Some((read_raw, until, propose_raw, write_raw, blobs_read)) = row else {
         return Ok(vec![]);
     };
     if let Some(until) = until {
@@ -1029,7 +1058,9 @@ pub(crate) fn temporary_scopes(conn: &rusqlite::Connection, app: &str) -> Result
         }
     }
     let mut out: Vec<String> = serde_json::from_str(&read_raw).unwrap_or_default();
+    let proposes: Vec<String> = serde_json::from_str(&propose_raw).unwrap_or_default();
     let writes: Vec<String> = serde_json::from_str(&write_raw).unwrap_or_default();
+    out.extend(proposes);
     out.extend(writes);
     if blobs_read != 0 && !out.iter().any(|s| s == "blobs:read") {
         out.push("blobs:read".into());
@@ -1266,5 +1297,93 @@ mod tests {
             .create_app(Some("regular-app"), "Regular", vec!["tasks:read".into()])
             .unwrap();
         assert!(!store.is_agent_connection("regular-app").unwrap());
+    }
+
+    #[test]
+    fn oauth_propose_scopes_grant_and_update() {
+        let store = Store::open_in_memory().unwrap();
+        let tasks = crate::Collection {
+            name: "tasks".into(),
+            parent: None,
+            type_name: "task".into(),
+            id_prefix: "tk".into(),
+            description: String::new(),
+            fields: vec![crate::Field::new("title", crate::Kind::string())],
+            policy: None,
+        };
+        store.register_collection(&tasks, "superusers/alex").unwrap();
+
+        let verifier = "v".repeat(50);
+        let challenge = s256(&verifier);
+        let client = store
+            .register_client("Claude", &["http://127.0.0.1:9999/cb".into()])
+            .unwrap();
+        let req_id = store
+            .start_authorization(
+                &client,
+                "http://127.0.0.1:9999/cb",
+                &challenge,
+                "S256",
+                None,
+                Some(SCOPE),
+            )
+            .unwrap();
+        let grants = AgentGrantSpec {
+            read: vec![],
+            propose: vec!["tasks".into()],
+            write: vec![],
+            blobs_read: false,
+            include_builder: false,
+            read_seconds: None,
+        };
+        let redirect = store
+            .approve_authorization_with_grants(&req_id, "superusers/alex", true, &grants, "https://h")
+            .unwrap();
+        let code = redirect
+            .split("code=")
+            .nth(1)
+            .unwrap()
+            .split('&')
+            .next()
+            .unwrap();
+        let tok = store
+            .exchange_code(code, &client.client_id, "http://127.0.0.1:9999/cb", &verifier)
+            .unwrap();
+
+        let conns = store.agent_connections(None).unwrap();
+        assert_eq!(conns.len(), 1);
+        assert_eq!(conns[0].propose_scopes, vec!["tasks:propose"]);
+        assert_eq!(conns[0].read_scopes, vec!["tasks:read"]);
+        assert!(conns[0].write_scopes.is_empty());
+
+        let who = store.authenticate(&tok.access_token).unwrap();
+        assert_eq!(
+            crate::access::effective_collection_access_level(&who, "tasks"),
+            "propose"
+        );
+
+        // Downgrade to read-only via live update without reconnecting OAuth.
+        let updated = store
+            .update_agent_connection_grants(
+                &conns[0].id,
+                "superusers/alex",
+                true,
+                &AgentGrantSpec {
+                    read: vec!["tasks".into()],
+                    propose: vec![],
+                    write: vec![],
+                    blobs_read: false,
+                    include_builder: false,
+                    read_seconds: None,
+                },
+            )
+            .unwrap();
+        assert!(updated.propose_scopes.is_empty());
+        assert_eq!(updated.read_scopes, vec!["tasks:read"]);
+        let who2 = store.authenticate(&tok.access_token).unwrap();
+        assert_eq!(
+            crate::access::effective_collection_access_level(&who2, "tasks"),
+            "read"
+        );
     }
 }
