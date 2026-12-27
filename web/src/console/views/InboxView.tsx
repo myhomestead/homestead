@@ -193,6 +193,26 @@ function ChangePreview({
     );
   }
 
+  if (op === "blueprint_apply") {
+    const manifestPreview =
+      typeof change.manifest === "string"
+        ? change.manifest
+        : JSON.stringify(change.manifest, null, 2);
+    return (
+      <div className="space-y-1.5 rounded-lg border border-border bg-muted/25 p-3 text-xs">
+        <div className="flex flex-wrap items-center gap-2">
+          <Badge variant="secondary" className="font-mono text-[11px]">
+            blueprint apply
+          </Badge>
+          <span className="text-muted-foreground">Declarative homestead.yaml update</span>
+        </div>
+        <pre className="max-h-60 overflow-auto rounded bg-background/70 p-2 font-mono text-[11px]">
+          {manifestPreview}
+        </pre>
+      </div>
+    );
+  }
+
   return (
     <div className="space-y-1.5 rounded-lg border border-border bg-muted/25 p-3 text-xs">
       <Badge variant="outline" className="font-mono text-[11px]">

@@ -68,9 +68,10 @@ pub use hooks::{
     DEFAULT_MAX_TRIGGER_DEPTH, HARD_MAX_TRIGGER_DEPTH,
 };
 pub use manifest::{
-    expand_env_vars, parse_manifest, serialize_manifest_yaml, ApplyBlueprintResult, BlueprintMeta,
-    BlueprintPlan, BlueprintRecord, ConflictKind, DeleteBlueprintResult, ManagedResourceEntry,
-    ManifestV1, MintedCredential, PlanAction, PlanConflict, PlanItem, PlanOptions,
+    expand_env_vars, parse_manifest, render_mcp_prompt, serialize_manifest_yaml,
+    ApplyBlueprintResult, BlueprintMeta, BlueprintPlan, BlueprintRecord, ConflictKind,
+    DeleteBlueprintResult, ManagedResourceEntry, ManifestV1, McpPrompt, McpPromptArg,
+    McpPromptManifest, MintedCredential, PlanAction, PlanConflict, PlanItem, PlanOptions,
     SecurityWarning, SiteMount, SiteSpec,
 };
 pub use operations::Operation;

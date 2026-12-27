@@ -48,6 +48,14 @@ CREATE TABLE IF NOT EXISTS blueprints (
     install_time           TEXT NOT NULL,
     update_time            TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS mcp_prompts (
+    name           TEXT PRIMARY KEY,
+    description    TEXT NOT NULL DEFAULT '',
+    arguments_json TEXT NOT NULL DEFAULT '[]',
+    template       TEXT NOT NULL,
+    create_time    TEXT NOT NULL,
+    update_time    TEXT NOT NULL
+);
 "#;
 
 pub const MANIFEST_API_VERSION: &str = "homestead/v1";
@@ -101,6 +109,8 @@ pub struct ManifestV1 {
     pub hooks: BTreeMap<String, HookManifest>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub actions: BTreeMap<String, ActionManifest>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub mcp_prompts: BTreeMap<String, McpPromptManifest>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub seed: BTreeMap<String, Vec<Value>>,
 }
@@ -213,8 +223,43 @@ pub struct AgentManifest {
     pub kind: ClientKind,
     #[serde(default)]
     pub scopes: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub groups: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cel_constraint: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ai_policy: Option<AgentAiPolicyManifest>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct McpPromptArg {
+    pub name: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub description: String,
+    #[serde(default)]
+    pub required: bool,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct McpPromptManifest {
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub description: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub arguments: Vec<McpPromptArg>,
+    pub template: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct McpPrompt {
+    pub path: String,
+    pub name: String,
+    pub description: String,
+    pub arguments: Vec<McpPromptArg>,
+    pub template: String,
+    pub create_time: String,
+    pub update_time: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -332,7 +377,7 @@ pub struct BlueprintRecord {
 }
 
 /// Controls conflict resolution and pruning during `plan_blueprint` / `apply_blueprint`.
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PlanOptions {
     /// Adopt pre-existing unmanaged resources into this blueprint (never steals from another blueprint).
     #[serde(default)]
@@ -630,20 +675,98 @@ fn worker_hash(display_name: &str, description: &str) -> String {
     }))
 }
 
+fn normalize_group_ids(groups: &[String]) -> Vec<String> {
+    let mut out: Vec<String> = groups
+        .iter()
+        .map(|g| g.trim().strip_prefix("groups/").unwrap_or(g.trim()).to_string())
+        .filter(|g| !g.is_empty())
+        .collect();
+    out.sort();
+    out.dedup();
+    out
+}
+
 fn agent_hash(
     display_name: &str,
     kind: ClientKind,
     scopes: &[String],
+    groups: &[String],
+    cel_constraint: Option<&str>,
     ai_policy: Option<&AgentAiPolicyManifest>,
 ) -> String {
     let mut sorted_scopes = scopes.to_vec();
     sorted_scopes.sort();
     sorted_scopes.dedup();
+    let mut obj = serde_json::Map::new();
+    obj.insert("display_name".into(), json!(display_name.trim()));
+    obj.insert("kind".into(), json!(kind.as_str()));
+    obj.insert("scopes".into(), json!(sorted_scopes));
+    obj.insert("ai_policy".into(), json!(ai_policy));
+    let norm_groups = normalize_group_ids(groups);
+    if !norm_groups.is_empty() {
+        obj.insert("groups".into(), json!(norm_groups));
+    }
+    if let Some(cel) = cel_constraint.map(str::trim).filter(|s| !s.is_empty()) {
+        obj.insert("cel_constraint".into(), json!(cel));
+    }
+    canonical_hash(&Value::Object(obj))
+}
+
+fn is_valid_prompt_name(s: &str) -> bool {
+    let b = s.as_bytes();
+    !b.is_empty()
+        && b.len() <= 63
+        && b[0].is_ascii_lowercase()
+        && b.iter()
+            .all(|&c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'-' || c == b'_')
+}
+
+fn mcp_prompt_hash(spec: &McpPromptManifest) -> String {
     canonical_hash(&json!({
-        "display_name": display_name.trim(),
-        "kind": kind.as_str(),
-        "scopes": sorted_scopes,
-        "ai_policy": ai_policy,
+        "description": spec.description.trim(),
+        "arguments": spec.arguments,
+        "template": spec.template,
+    }))
+}
+
+/// Renders a stored [`McpPrompt`] with `{{arg_name}}` interpolation into a standard MCP `prompts/get` result.
+pub fn render_mcp_prompt(prompt: &McpPrompt, args: &Value) -> Result<Value> {
+    let map = args.as_object();
+    let mut rendered = prompt.template.clone();
+    for arg in &prompt.arguments {
+        let val = map
+            .and_then(|m| m.get(&arg.name))
+            .and_then(|v| match v {
+                Value::String(s) => Some(s.clone()),
+                Value::Null => None,
+                other => Some(other.to_string()),
+            });
+        match val {
+            Some(v) => {
+                rendered = rendered.replace(&format!("{{{{{}}}}}", arg.name), &v);
+            }
+            None if arg.required => {
+                return Err(Error::invalid(format!(
+                    "prompt \"{}\" requires argument \"{}\"",
+                    prompt.name, arg.name
+                )));
+            }
+            None => {
+                rendered = rendered.replace(&format!("{{{{{}}}}}", arg.name), "");
+            }
+        }
+    }
+    Ok(json!({
+        "description": prompt.description,
+        "messages": [
+            {
+                "role": "user",
+                "content": {
+                    "type": "text",
+                    "text": rendered
+                }
+            }
+        ]
     }))
 }
 
@@ -1441,7 +1564,27 @@ impl Store {
             } else {
                 spec.display_name.as_str()
             };
-            let desired_h = agent_hash(display_name, spec.kind, &spec.scopes, spec.ai_policy.as_ref());
+            if let Some(cel) = spec.cel_constraint.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                crate::policy::validate_policy_expr(cel, crate::access::RecordVerb::Update)
+                    .map_err(|e| {
+                        Error::invalid(format!("agents/{id} has invalid cel_constraint: {e}"))
+                    })?;
+            }
+            for g in normalize_group_ids(&spec.groups) {
+                if !manifest.groups.contains_key(&g) && self.get_group(&g).is_err() {
+                    return Err(Error::invalid(format!(
+                        "agents/{id} references unknown group \"groups/{g}\""
+                    )));
+                }
+            }
+            let desired_h = agent_hash(
+                display_name,
+                spec.kind,
+                &spec.scopes,
+                &spec.groups,
+                spec.cel_constraint.as_deref(),
+                spec.ai_policy.as_ref(),
+            );
             match self.app(id) {
                 Err(Error::NotFound(_)) => items.push(PlanItem {
                     resource: key,
@@ -1476,10 +1619,13 @@ impl Store {
                     } else {
                         None
                     };
+                    let live_groups = self.direct_groups_for_member(&format!("apps/{id}"))?;
                     let live_h = agent_hash(
                         &live.display_name,
                         live.client_kind,
                         &live.scopes,
+                        &live_groups,
+                        spec.cel_constraint.as_deref(),
                         live_ai_spec.as_ref(),
                     );
                     if live_h == desired_h {
@@ -1676,6 +1822,79 @@ impl Store {
                             resource: key,
                             action: PlanAction::Update,
                             detail: format!("update action :{}", spec.name),
+                        });
+                    }
+                }
+                Err(e) => return Err(e),
+            }
+        }
+
+        // 6b. MCP Prompts
+        for (name, spec) in &manifest.mcp_prompts {
+            if !is_valid_prompt_name(name) {
+                return Err(Error::invalid(format!(
+                    "mcp_prompts/{name} has invalid name (must start with lowercase letter and contain only a-z, 0-9, _ or -)"
+                )));
+            }
+            if spec.template.trim().is_empty() {
+                return Err(Error::invalid(format!(
+                    "mcp_prompts/{name} template cannot be empty"
+                )));
+            }
+            let key = format!("mcp_prompts/{name}");
+            desired_keys.insert(key.clone());
+            if let Some(other) = owned_by_other.get(&key) {
+                conflicts.push(PlanConflict {
+                    kind: ConflictKind::OwnershipCollision,
+                    resource: key,
+                    message: format!("already owned by blueprint \"{other}\""),
+                    resolution: "use a distinct prompt name".into(),
+                });
+                continue;
+            }
+            let desired_h = mcp_prompt_hash(spec);
+            match self.get_mcp_prompt(name) {
+                Err(Error::NotFound(_)) => items.push(PlanItem {
+                    resource: key,
+                    action: PlanAction::Create,
+                    detail: format!("create MCP prompt \"{name}\""),
+                }),
+                Ok(live) => {
+                    if !prev_managed.contains_key(&key) && !opts.adopt {
+                        conflicts.push(PlanConflict {
+                            kind: ConflictKind::OwnershipCollision,
+                            resource: key,
+                            message: "MCP prompt already exists and is not managed by this blueprint".into(),
+                            resolution: "pass --adopt to manage existing prompt".into(),
+                        });
+                        continue;
+                    }
+                    let live_h = mcp_prompt_hash(&McpPromptManifest {
+                        description: live.description,
+                        arguments: live.arguments,
+                        template: live.template,
+                    });
+                    if live_h == desired_h {
+                        items.push(PlanItem {
+                            resource: key,
+                            action: PlanAction::Unchanged,
+                            detail: "unchanged".into(),
+                        });
+                    } else {
+                        if let Some(prev) = prev_managed.get(&key) {
+                            if live_h != prev.last_applied_hash && !opts.force_conflicts {
+                                conflicts.push(PlanConflict {
+                                    kind: ConflictKind::ManualDrift,
+                                    resource: key.clone(),
+                                    message: "MCP prompt modified since last blueprint apply".into(),
+                                    resolution: "pass --force-conflicts to overwrite".into(),
+                                });
+                            }
+                        }
+                        items.push(PlanItem {
+                            resource: key,
+                            action: PlanAction::Update,
+                            detail: format!("update MCP prompt \"{name}\""),
                         });
                     }
                 }
@@ -2087,7 +2306,22 @@ impl Store {
                         spec.scopes.clone(),
                         spec.kind,
                     )?;
-                    let issued = self.issue_app_token(&app.id)?;
+                    let issued = if let Some(cel) = spec
+                        .cel_constraint
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    {
+                        self.issue_app_token_with_options(
+                            &app.id,
+                            crate::IssueTokenOptions {
+                                cel_constraint: Some(cel.to_string()),
+                                ..Default::default()
+                            },
+                        )?
+                    } else {
+                        self.issue_app_token(&app.id)?
+                    };
                     minted_credentials.push(MintedCredential {
                         kind: spec.kind.as_str().into(),
                         id: app.id,
@@ -2114,6 +2348,20 @@ impl Store {
             } else if !is_new {
                 self.set_app_ai_policy(id, Some(false), Some(None), Some(None))?;
             }
+            // Reconcile group memberships for this app/agent.
+            let desired_groups: HashSet<String> =
+                normalize_group_ids(&spec.groups).into_iter().collect();
+            let member_path = format!("apps/{id}");
+            for g in &desired_groups {
+                let _ = self.add_group_member(
+                    g,
+                    crate::AddGroupMemberInput {
+                        member: member_path.clone(),
+                        role: Some("member".into()),
+                        expire_time: None,
+                    },
+                );
+            }
             next_managed.insert(
                 key,
                 ManagedResourceEntry {
@@ -2121,6 +2369,8 @@ impl Store {
                         &display_name,
                         spec.kind,
                         &spec.scopes,
+                        &spec.groups,
+                        spec.cel_constraint.as_deref(),
                         spec.ai_policy.as_ref(),
                     ),
                     orphaned: false,
@@ -2271,6 +2521,28 @@ impl Store {
             );
         }
 
+        // 6b. MCP Prompts
+        for (name, spec) in &manifest.mcp_prompts {
+            let key = format!("mcp_prompts/{name}");
+            let saved = self.upsert_mcp_prompt(
+                name,
+                &spec.description,
+                &spec.arguments,
+                &spec.template,
+            )?;
+            next_managed.insert(
+                key,
+                ManagedResourceEntry {
+                    last_applied_hash: mcp_prompt_hash(&McpPromptManifest {
+                        description: saved.description,
+                        arguments: saved.arguments,
+                        template: saved.template,
+                    }),
+                    orphaned: false,
+                },
+            );
+        }
+
         // 7. Seed records (create-if-absent, or overwrite if opts.reset_seed)
         for (coll, rows) in &manifest.seed {
             let seg = crate::paths::collection_segment(coll);
@@ -2311,7 +2583,7 @@ impl Store {
             }
         }
 
-        // 8. Prune or retain removed resources (actions/hooks first, then workers/apps/groups,
+        // 8. Prune or retain removed resources (actions/hooks/prompts first, then workers/apps/groups,
         //    then collections deepest-first).
         let removed: Vec<(String, ManagedResourceEntry)> = prev_managed
             .into_iter()
@@ -2324,6 +2596,7 @@ impl Store {
                 next_managed.insert(k, entry);
             }
         } else {
+            let mut removed_prompts = Vec::new();
             let mut removed_hooks = Vec::new();
             let mut removed_actions = Vec::new();
             let mut removed_workers = Vec::new();
@@ -2332,7 +2605,9 @@ impl Store {
             let mut removed_colls = Vec::new();
 
             for (k, _) in removed {
-                if let Some(id) = k.strip_prefix("hooks/") {
+                if let Some(name) = k.strip_prefix("mcp_prompts/") {
+                    removed_prompts.push(name.to_string());
+                } else if let Some(id) = k.strip_prefix("hooks/") {
                     removed_hooks.push(id.to_string());
                 } else if let Some(id) = k.strip_prefix("actions/") {
                     removed_actions.push(id.to_string());
@@ -2349,6 +2624,9 @@ impl Store {
                 }
             }
 
+            for name in removed_prompts {
+                let _ = self.delete_mcp_prompt(&name);
+            }
             for id in removed_hooks {
                 let _ = self.delete_hook(&id);
             }
@@ -2494,6 +2772,7 @@ impl Store {
                 agents: BTreeMap::new(),
                 hooks: BTreeMap::new(),
                 actions: BTreeMap::new(),
+                mcp_prompts: BTreeMap::new(),
                 seed: BTreeMap::new(),
             };
             let opts = PlanOptions {
@@ -2519,8 +2798,8 @@ impl Store {
         })
     }
 
-    /// Exports current database schemas, policies, groups, workers, agents, hooks, and actions
-    /// as a canonical [`ManifestV1`].
+    /// Exports current database schemas, policies, groups, workers, agents, hooks, actions,
+    /// and MCP prompts as a canonical [`ManifestV1`].
     pub fn export_manifest(
         &self,
         blueprint_id: Option<&str>,
@@ -2586,12 +2865,15 @@ impl Store {
             } else {
                 None
             };
+            let agent_groups = self.direct_groups_for_member(&format!("apps/{}", a.id))?;
             agents.insert(
                 a.id,
                 AgentManifest {
                     display_name: a.display_name,
                     kind: a.client_kind,
                     scopes: a.scopes,
+                    groups: agent_groups,
+                    cel_constraint: None,
                     ai_policy,
                 },
             );
@@ -2655,6 +2937,18 @@ impl Store {
             );
         }
 
+        let mut mcp_prompts = BTreeMap::new();
+        for p in self.list_mcp_prompts()? {
+            mcp_prompts.insert(
+                p.name,
+                McpPromptManifest {
+                    description: p.description,
+                    arguments: p.arguments,
+                    template: p.template,
+                },
+            );
+        }
+
         let mut seed = BTreeMap::new();
         if include_seed {
             for coll_name in collections.keys() {
@@ -2699,8 +2993,121 @@ impl Store {
             agents,
             hooks,
             actions,
+            mcp_prompts,
             seed,
         })
+    }
+
+    /// Lists direct group IDs (bare, sorted) that `member` belongs to.
+    pub fn direct_groups_for_member(&self, member: &str) -> Result<Vec<String>> {
+        let now = timefmt::now();
+        let conn = self.conn();
+        let mut stmt = conn.prepare(
+            "SELECT group_id FROM group_members
+             WHERE member = ?1 AND (expire_time IS NULL OR expire_time > ?2)
+             ORDER BY group_id ASC",
+        )?;
+        let rows = stmt.query_map(params![member, now], |r| r.get::<_, String>(0))?;
+        Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
+    }
+
+    /// Lists all stored declarative MCP prompts sorted by name.
+    pub fn list_mcp_prompts(&self) -> Result<Vec<McpPrompt>> {
+        let conn = self.conn();
+        let mut stmt = conn.prepare(
+            "SELECT name, description, arguments_json, template, create_time, update_time
+             FROM mcp_prompts ORDER BY name ASC",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            let name: String = r.get(0)?;
+            let args_raw: String = r.get(2)?;
+            Ok(McpPrompt {
+                path: format!("mcp-prompts/{name}"),
+                name,
+                description: r.get(1)?,
+                arguments: serde_json::from_str(&args_raw).unwrap_or_default(),
+                template: r.get(3)?,
+                create_time: r.get(4)?,
+                update_time: r.get(5)?,
+            })
+        })?;
+        Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
+    }
+
+    /// Fetches a single stored MCP prompt by name.
+    pub fn get_mcp_prompt(&self, name: &str) -> Result<McpPrompt> {
+        let clean = name.trim().strip_prefix("mcp-prompts/").unwrap_or(name.trim());
+        self.conn()
+            .query_row(
+                "SELECT name, description, arguments_json, template, create_time, update_time
+                 FROM mcp_prompts WHERE name = ?1",
+                params![clean],
+                |r| {
+                    let n: String = r.get(0)?;
+                    let args_raw: String = r.get(2)?;
+                    Ok(McpPrompt {
+                        path: format!("mcp-prompts/{n}"),
+                        name: n,
+                        description: r.get(1)?,
+                        arguments: serde_json::from_str(&args_raw).unwrap_or_default(),
+                        template: r.get(3)?,
+                        create_time: r.get(4)?,
+                        update_time: r.get(5)?,
+                    })
+                },
+            )
+            .optional()?
+            .ok_or_else(|| Error::NotFound(format!("mcp-prompts/{clean} not found")))
+    }
+
+    /// Creates or updates a declarative MCP prompt.
+    pub fn upsert_mcp_prompt(
+        &self,
+        name: &str,
+        description: &str,
+        arguments: &[McpPromptArg],
+        template: &str,
+    ) -> Result<McpPrompt> {
+        let clean = name.trim();
+        if !is_valid_prompt_name(clean) {
+            return Err(Error::invalid(format!(
+                "invalid MCP prompt name \"{clean}\" (must start with lowercase letter and contain only a-z, 0-9, _ or -)"
+            )));
+        }
+        if template.trim().is_empty() {
+            return Err(Error::invalid("MCP prompt template cannot be empty"));
+        }
+        for arg in arguments {
+            if arg.name.trim().is_empty() {
+                return Err(Error::invalid("MCP prompt argument name cannot be empty"));
+            }
+        }
+        let now = timefmt::now();
+        let args_json =
+            serde_json::to_string(arguments).map_err(|e| Error::Internal(e.to_string()))?;
+        self.conn().execute(
+            "INSERT INTO mcp_prompts (name, description, arguments_json, template, create_time, update_time)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?5)
+             ON CONFLICT(name) DO UPDATE SET
+               description = excluded.description,
+               arguments_json = excluded.arguments_json,
+               template = excluded.template,
+               update_time = excluded.update_time",
+            params![clean, description.trim(), args_json, template, now],
+        )?;
+        self.get_mcp_prompt(clean)
+    }
+
+    /// Deletes a stored MCP prompt by name.
+    pub fn delete_mcp_prompt(&self, name: &str) -> Result<()> {
+        let clean = name.trim().strip_prefix("mcp-prompts/").unwrap_or(name.trim());
+        let deleted = self
+            .conn()
+            .execute("DELETE FROM mcp_prompts WHERE name = ?1", params![clean])?;
+        if deleted == 0 {
+            return Err(Error::NotFound(format!("mcp-prompts/{clean} not found")));
+        }
+        Ok(())
     }
 }
 

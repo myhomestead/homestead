@@ -238,7 +238,8 @@ export type ProposalChange =
   | { op: "schema_create"; spec: Partial<CollectionSchema> & { name: string; fields: FieldSchema[] } }
   | { op: "schema_update"; name: string; patch: Partial<CollectionSchema> }
   | { op: "schema_delete"; name: string; force?: boolean }
-  | { op: "blob_delete"; path: string };
+  | { op: "blob_delete"; path: string }
+  | { op: "blueprint_apply"; manifest: string | Record<string, unknown>; options?: Record<string, unknown> };
 
 export interface Proposal {
   path: `proposals/${string}`;

@@ -29,7 +29,7 @@ fn require_blueprint_admin(hub: &Hub, who: &Principal) -> Result<(), ApiError> {
     let actor = hub.store.actor_context(who)?;
     if actor.is_agent {
         return Err(ApiError(Error::PermissionDenied(
-            "agents cannot manage blueprints or declarative manifests".into(),
+            "agents cannot directly apply or delete blueprints; use a blueprint_apply proposal instead".into(),
         )));
     }
     if !who.is_superuser() {
@@ -38,6 +38,22 @@ fn require_blueprint_admin(hub: &Hub, who: &Principal) -> Result<(), ApiError> {
         )));
     }
     Ok(())
+}
+
+/// Read-only blueprint inspection (`GET /v1/blueprints`, `:plan`, `:export` without seed)
+/// is allowed for superusers and for callers holding an explicit `schema:read`, `schema:propose`,
+/// or `schema:write` scope (never implied by `*:write`).
+fn require_blueprint_read(who: &Principal) -> Result<(), ApiError> {
+    if who.is_superuser()
+        || who.has_exact_scope("schema:read")
+        || who.has_exact_scope("schema:propose")
+        || who.has_exact_scope("schema:write")
+    {
+        return Ok(());
+    }
+    Err(ApiError(Error::PermissionDenied(
+        "inspecting or planning blueprints requires superuser or explicit schema:read/propose/write scope".into(),
+    )))
 }
 
 #[derive(Debug, Deserialize)]
@@ -63,7 +79,7 @@ fn decode_manifest_field(raw: Value) -> Result<ManifestV1, ApiError> {
 
 /// `GET /v1/blueprints`
 pub async fn list_blueprints(State(hub): State<AppState>, Auth(who): Auth) -> ApiResult {
-    require_blueprint_admin(&hub, &who)?;
+    require_blueprint_read(&who)?;
     let blueprints = hub.store.list_blueprints()?;
     ok_json(json!({ "results": blueprints }))
 }
@@ -74,7 +90,7 @@ pub async fn get_blueprint(
     Auth(who): Auth,
     Path(id): Path<String>,
 ) -> ApiResult {
-    require_blueprint_admin(&hub, &who)?;
+    require_blueprint_read(&who)?;
     let blueprint = hub.store.get_blueprint(&id)?;
     ok_json(serde_json::to_value(blueprint).unwrap_or_default())
 }
@@ -149,7 +165,7 @@ pub async fn plan_blueprint(
     Auth(who): Auth,
     body: axum::body::Bytes,
 ) -> ApiResult {
-    require_blueprint_admin(&hub, &who)?;
+    require_blueprint_read(&who)?;
     let val = parse_json(&body)?;
     let req: PlanOrApplyRequest = serde_json::from_value(val)
         .map_err(|e| ApiError(Error::invalid(format!("invalid blueprint plan request: {e}"))))?;
@@ -205,7 +221,11 @@ pub async fn export_blueprint(
     Auth(who): Auth,
     Query(q): Query<ExportQuery>,
 ) -> Result<Response, ApiError> {
-    require_blueprint_admin(&hub, &who)?;
+    if q.include_seed {
+        require_blueprint_admin(&hub, &who)?;
+    } else {
+        require_blueprint_read(&who)?;
+    }
     let manifest = hub
         .store
         .export_manifest(q.blueprint_id.as_deref(), q.include_seed)?;
@@ -213,16 +233,245 @@ pub async fn export_blueprint(
         .as_deref()
         .is_some_and(|f| f.eq_ignore_ascii_case("json"))
     {
-        return Ok(
-            (StatusCode::OK, axum::Json(serde_json::to_value(manifest).unwrap_or_default()))
-                .into_response(),
-        );
+        return Ok((
+            StatusCode::OK,
+            axum::Json(serde_json::to_value(manifest).unwrap_or_default()),
+        )
+            .into_response());
     }
     let yaml = serialize_manifest_yaml(&manifest)?;
     let mut res = (StatusCode::OK, yaml).into_response();
     res.headers_mut().insert(
         header::CONTENT_TYPE,
         HeaderValue::from_static("text/yaml; charset=utf-8"),
+    );
+    Ok(res)
+}
+
+#[derive(Debug, Deserialize)]
+struct UpsertMcpPromptRequest {
+    name: String,
+    #[serde(default)]
+    description: String,
+    #[serde(default)]
+    arguments: Vec<homestead_core::McpPromptArg>,
+    template: String,
+}
+
+/// `GET /v1/mcp/prompts`
+pub async fn list_mcp_prompts(State(hub): State<AppState>, Auth(_who): Auth) -> ApiResult {
+    let prompts = hub.store.list_mcp_prompts()?;
+    ok_json(json!({ "results": prompts }))
+}
+
+/// `POST /v1/mcp/prompts`
+pub async fn upsert_mcp_prompt(
+    State(hub): State<AppState>,
+    Auth(who): Auth,
+    body: axum::body::Bytes,
+) -> ApiResult {
+    require_blueprint_admin(&hub, &who)?;
+    let val = parse_json(&body)?;
+    let req: UpsertMcpPromptRequest = serde_json::from_value(val)
+        .map_err(|e| ApiError(Error::invalid(format!("invalid MCP prompt payload: {e}"))))?;
+    let prompt = hub.store.upsert_mcp_prompt(
+        &req.name,
+        &req.description,
+        &req.arguments,
+        &req.template,
+    )?;
+    hub.notify_tools_changed();
+    ok_json(serde_json::to_value(prompt).unwrap_or_default())
+}
+
+/// `DELETE /v1/mcp/prompts/{name}`
+pub async fn delete_mcp_prompt(
+    State(hub): State<AppState>,
+    Auth(who): Auth,
+    Path(name): Path<String>,
+) -> ApiResult {
+    require_blueprint_admin(&hub, &who)?;
+    hub.store.delete_mcp_prompt(&name)?;
+    hub.notify_tools_changed();
+    ok_json(json!({ "deleted": true, "name": name }))
+}
+
+/// `GET /llms.txt`: dynamically generated Markdown agent context for this running Homestead instance.
+///
+/// Unauthenticated callers only see public/anonymous-readable collections and standard discovery URLs;
+/// authenticated callers see all collections, custom actions, and MCP prompts visible to their principal.
+pub async fn llms_txt(
+    State(hub): State<AppState>,
+    crate::auth::OptionalAuth(who): crate::auth::OptionalAuth,
+) -> Result<Response, ApiError> {
+    use std::fmt::Write;
+    let name = hub
+        .store
+        .setting("homestead_name")?
+        .unwrap_or_else(|| "Homestead".into());
+    let origin_raw = hub.origin();
+    let origin = origin_raw.trim_end_matches('/');
+    let is_auth = !matches!(who, Principal::Anonymous);
+
+    let mut out = String::new();
+    let _ = writeln!(out, "# {name} — Homestead Agent Context\n");
+    let _ = writeln!(
+        out,
+        "> Single-binary AEP backend with dynamic SQLite collections, tri-state CEL policies, human-in-the-loop proposals, lifecycle hooks, custom actions, and Streamable HTTP MCP.\n"
+    );
+    let _ = writeln!(out, "## Endpoints\n");
+    let _ = writeln!(out, "- **AEP REST API:** `{origin}/v1/`");
+    let _ = writeln!(out, "- **Live OpenAPI 3.1:** `{origin}/v1/openapi.json`");
+    let _ = writeln!(out, "- **Live TypeScript Types:** `{origin}/v1/types:typescript`");
+    let _ = writeln!(out, "- **MCP Server (Streamable HTTP + SSE):** `{origin}/mcp`");
+    let _ = writeln!(out, "- **Runtime Metadata:** `{origin}/__homestead.json`\n");
+
+    let all_colls = hub.collections()?;
+    let visible_colls: Vec<_> = all_colls
+        .into_iter()
+        .filter(|c| {
+            if is_auth {
+                who.is_superuser()
+                    || who.has_exact_scope("schema:read")
+                    || who.can(homestead_core::Access::Read, &c.name)
+            } else {
+                c.policy
+                    .as_ref()
+                    .and_then(|p| p.read.as_ref())
+                    .and_then(|r| r.allow.as_deref())
+                    .is_some()
+            }
+        })
+        .collect();
+
+    if !visible_colls.is_empty() {
+        let _ = writeln!(out, "## Collections\n");
+        for c in &visible_colls {
+            let desc = if c.description.trim().is_empty() {
+                String::new()
+            } else {
+                format!(" — {}", c.description.trim())
+            };
+            let access = if is_auth {
+                format!(
+                    " (your access: `{}`)",
+                    homestead_core::access::effective_collection_access_level(&who, &c.name)
+                )
+            } else {
+                String::new()
+            };
+            let _ = writeln!(out, "### `{}`{access}{desc}\n", c.name);
+            if !c.fields.is_empty() {
+                let fields_summary: Vec<String> = c
+                    .fields
+                    .iter()
+                    .map(|f| {
+                        let req = if f.required { ", required" } else { "" };
+                        let imm = if f.immutable { ", immutable" } else { "" };
+                        format!("`{}` ({:?}{req}{imm})", f.name, f.kind)
+                    })
+                    .collect();
+                let _ = writeln!(out, "- **Fields:** {}", fields_summary.join(", "));
+            }
+            if let Some(pol) = &c.policy {
+                let mut notes = Vec::new();
+                if let Some(r) = pol.create.as_ref().and_then(|v| v.require_proposal.as_deref()) {
+                    notes.push(format!("create requires proposal when `{r}`"));
+                }
+                if let Some(r) = pol.update.as_ref().and_then(|v| v.require_proposal.as_deref()) {
+                    notes.push(format!("update requires proposal when `{r}`"));
+                }
+                if let Some(r) = pol.delete.as_ref().and_then(|v| v.require_proposal.as_deref()) {
+                    notes.push(format!("delete requires proposal when `{r}`"));
+                }
+                let redacted: Vec<&str> = pol
+                    .fields
+                    .iter()
+                    .filter(|(_, fp)| fp.read.is_some())
+                    .map(|(k, _)| k.as_str())
+                    .collect();
+                if !redacted.is_empty() {
+                    notes.push(format!("field read rules on `{}`", redacted.join("`, `")));
+                }
+                if !notes.is_empty() {
+                    let _ = writeln!(out, "- **Policy guardrails:** {}", notes.join("; "));
+                }
+            }
+            let _ = writeln!(out);
+        }
+    }
+
+    if is_auth {
+        if let Ok(actions) = hub.store.list_mcp_actions() {
+            if !actions.is_empty() {
+                let _ = writeln!(out, "## Custom Actions\n");
+                for a in actions {
+                    let tool = crate::actions_api::mcp_tool_name_for_action(&a);
+                    let desc = if a.description.trim().is_empty() {
+                        a.display_name.clone()
+                    } else {
+                        a.description.clone()
+                    };
+                    let _ = writeln!(
+                        out,
+                        "- `{tool}` (`{}`, {}): {}",
+                        a.path,
+                        a.scope.as_str(),
+                        desc
+                    );
+                }
+                let _ = writeln!(out);
+            }
+        }
+        if let Ok(prompts) = hub.store.list_mcp_prompts() {
+            if !prompts.is_empty() {
+                let _ = writeln!(out, "## MCP Prompts\n");
+                for p in prompts {
+                    let args_list: Vec<String> = p
+                        .arguments
+                        .iter()
+                        .map(|a| {
+                            if a.required {
+                                format!("`{}`*", a.name)
+                            } else {
+                                format!("`{}`", a.name)
+                            }
+                        })
+                        .collect();
+                    let args_str = if args_list.is_empty() {
+                        String::new()
+                    } else {
+                        format!(" (args: {})", args_list.join(", "))
+                    };
+                    let _ = writeln!(out, "- `{}`{args_str}: {}", p.name, p.description);
+                }
+                let _ = writeln!(out);
+            }
+        }
+    }
+
+    let _ = writeln!(out, "## Agent Protocol Notes\n");
+    let _ = writeln!(
+        out,
+        "- Mutating calls (`POST`/`PATCH`/`DELETE` or MCP write tools) may return HTTP `202 Accepted` with an AEP-151 Operation (`done: false`, `metadata.proposal`) when human review is required."
+    );
+    let _ = writeln!(
+        out,
+        "- Active MCP sessions (`Mcp-Session-Id`) are automatically subscribed to `homestead://operations/{{id}}` for push completion updates via `GET /mcp` SSE."
+    );
+    let _ = writeln!(
+        out,
+        "- Use `POST /v1/policies:explain` (or MCP `explain_policy` with `actor` omitted) to inspect your own effective permissions, redacted fields, and matched hooks."
+    );
+    let _ = writeln!(
+        out,
+        "- Use `homestead typegen --out src/homestead.d.ts` after schema changes to regenerate live TypeScript definitions."
+    );
+
+    let mut res = (StatusCode::OK, out).into_response();
+    res.headers_mut().insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("text/markdown; charset=utf-8"),
     );
     Ok(res)
 }
