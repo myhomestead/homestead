@@ -241,12 +241,21 @@ export type ProposalChange =
   | { op: "blob_delete"; path: string }
   | { op: "blueprint_apply"; manifest: string | Record<string, unknown>; options?: Record<string, unknown> };
 
+export interface ProposalComment {
+  id: string;
+  proposal_id: string;
+  author: string;
+  kind: "comment" | "request_changes" | "revision" | "undo";
+  body: string;
+  create_time: string;
+}
+
 export interface Proposal {
   path: `proposals/${string}`;
   id: string;
   operation: `operations/${string}`;
   operation_id: string;
-  status: "pending" | "approved" | "rejected" | "cancelled" | "expired";
+  status: "pending" | "needs_revision" | "approved" | "rejected" | "cancelled" | "expired";
   title: string;
   reason: string;
   policy_reason: string;
@@ -258,6 +267,9 @@ export interface Proposal {
   decided_by?: string;
   decision_note?: string;
   edited_by_approver: boolean;
+  can_undo?: boolean;
+  undone_by?: string;
+  undone_time?: string;
   create_time: string;
   update_time: string;
   expire_time: string;
@@ -265,6 +277,23 @@ export interface Proposal {
 
 export interface ProposalDetail extends Proposal {
   current_snapshots: Record<string, Resource>;
+  comments: ProposalComment[];
+}
+
+export type AgentMode = "active" | "propose_only" | "read_only" | "paused";
+
+export interface AgentWriteLimits {
+  app_id: string;
+  max_writes_per_hour?: number | null;
+  max_deletes_per_day?: number | null;
+  on_limit: "deny" | "require_proposal";
+  update_time: string;
+}
+
+export interface AgentGuardrails {
+  agent_mode: AgentMode;
+  update_time?: string;
+  write_limits?: AgentWriteLimits[];
 }
 
 export interface WaitOperationOptions {

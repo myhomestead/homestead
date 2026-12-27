@@ -133,6 +133,54 @@ pub(crate) fn complete_operation_on_tx(
     Ok(op)
 }
 
+/// Updates an in-progress (`done = 0`) operation's metadata and emits an `operations`
+/// change event so SSE subscribers wake up immediately (e.g. when a reviewer requests
+/// changes on a linked proposal or an agent submits a revision).
+pub(crate) fn update_operation_metadata_on_tx(
+    tx: &Connection,
+    id: &str,
+    patch: &[(&str, Value)],
+    now: &str,
+) -> Result<Operation> {
+    let row = get_operation_row(tx, id)?;
+    let mut meta = row.op.metadata.clone();
+    if let Some(obj) = meta.as_object_mut() {
+        for (k, v) in patch {
+            if v.is_null() {
+                obj.remove(*k);
+            } else {
+                obj.insert((*k).to_string(), v.clone());
+            }
+        }
+        obj.insert("update_time".into(), json!(now));
+    }
+    let meta_str = serde_json::to_string(&meta)
+        .map_err(|e| Error::Internal(format!("can't serialize operation metadata: {e}")))?;
+    tx.execute(
+        "UPDATE operations
+         SET metadata = ?2, update_time = ?3
+         WHERE id = ?1",
+        params![id, meta_str, now],
+    )?;
+    let op = Operation {
+        path: format!("operations/{id}"),
+        id: id.to_string(),
+        done: row.op.done,
+        metadata: meta,
+        response: row.op.response,
+        error: row.op.error,
+    };
+    let next_rev: i64 = tx
+        .query_row(
+            "SELECT COALESCE(MAX(revision), 1) + 1 FROM changes WHERE collection = 'operations' AND id = ?1",
+            params![id],
+            |r| r.get(0),
+        )
+        .unwrap_or(2);
+    append_operation_change(tx, &op, &row.actor, next_rev, "update", now)?;
+    Ok(op)
+}
+
 pub(crate) fn append_operation_change(
     tx: &Connection,
     op: &Operation,
@@ -268,7 +316,7 @@ impl Store {
             let changed = tx.execute(
                 "UPDATE proposals
                  SET status = 'cancelled', decided_by = ?2, decision_note = 'Cancelled by caller', update_time = ?3
-                 WHERE id = ?1 AND status = 'pending'",
+                 WHERE id = ?1 AND status IN ('pending', 'needs_revision')",
                 params![prop_id, who.path(), now],
             )?;
             if changed > 0 {

@@ -120,6 +120,10 @@ pub fn router_shared(hub: Arc<Hub>) -> Router {
             "/v1/homestead/ai-settings",
             get(ai::get_settings).patch(ai::patch_settings),
         )
+        .route(
+            "/v1/homestead/agent-guardrails",
+            get(permissions::get_agent_guardrails).patch(permissions::patch_agent_guardrails),
+        )
         .route("/v1/homestead/ai-models", get(ai::list_models))
         .route("/v1/homestead/ai-settings:test", post(ai::test_settings))
         .route("/v1/ai/capabilities", get(ai::get_capabilities))
@@ -235,6 +239,7 @@ pub fn router_shared(hub: Arc<Hub>) -> Router {
             "/v1/mcp/prompts/{name}",
             delete(blueprints_api::delete_mcp_prompt),
         )
+        .route("/v1/mcp/sessions", get(mcp::list_sessions))
         .route("/llms.txt", get(blueprints_api::llms_txt))
         .route(
             "/v1/links",
@@ -396,6 +401,10 @@ pub fn router_shared(hub: Arc<Hub>) -> Router {
             get(ai::get_app_policy).patch(ai::patch_app_policy),
         )
         .route(
+            "/v1/apps/{id}/guardrails",
+            get(permissions::get_app_guardrails).patch(permissions::patch_app_guardrails),
+        )
+        .route(
             "/v1/apps/{id}",
             get(auth::get_app)
                 .delete(auth::delete_app)
@@ -478,6 +487,9 @@ async fn capabilities(State(hub): State<AppState>) -> ApiResult {
         "actions": true,
         "schedules": true,
         "openai_proxy": true,
+        "proposal_revisions": true,
+        "proposal_undo": true,
+        "agent_guardrails": true,
     });
     if let Some(map) = features.as_object_mut() {
         for (k, v) in hub.extensions.capabilities_snapshot() {

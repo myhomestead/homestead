@@ -488,3 +488,108 @@ pub async fn explain_policy(
     attach_matched_hooks(&hub, &req.verb, &req.resource, &mut val)?;
     ok_json(val)
 }
+
+// ---------------------------------------------------------------------------
+// Agent Guardrails (Global Kill Switch & Per-Agent Circuit Breakers)
+// ---------------------------------------------------------------------------
+
+fn require_human_superuser(who: &Principal, action: &str) -> Result<(), ApiError> {
+    if !matches!(who, Principal::Superuser { .. }) {
+        return Err(ApiError(Error::PermissionDenied(format!(
+            "only a signed-in human superuser can {action}"
+        ))));
+    }
+    Ok(())
+}
+
+/// `GET /v1/homestead/agent-guardrails` — Returns the global `agent_mode` and per-agent limits.
+pub async fn get_agent_guardrails(State(hub): State<AppState>, Auth(who): Auth) -> ApiResult {
+    if matches!(who, Principal::Anonymous) {
+        return Err(ApiError(Error::Unauthenticated("sign in first".into())));
+    }
+    let guardrails = hub.store.agent_guardrails()?;
+    if who.is_admin() {
+        let limits = hub.store.list_agent_write_limits()?;
+        ok_json(json!({
+            "agent_mode": guardrails.agent_mode,
+            "update_time": guardrails.update_time,
+            "write_limits": limits,
+        }))
+    } else {
+        ok_json(guardrails)
+    }
+}
+
+#[derive(Deserialize)]
+struct PatchAgentGuardrailsBody {
+    agent_mode: String,
+}
+
+/// `PATCH /v1/homestead/agent-guardrails` — Updates the global `agent_mode` kill switch.
+pub async fn patch_agent_guardrails(
+    State(hub): State<AppState>,
+    Auth(who): Auth,
+    body: axum::body::Bytes,
+) -> ApiResult {
+    require_human_superuser(&who, "update global agent guardrails")?;
+    let val = parse_json(&body)?;
+    let req: PatchAgentGuardrailsBody = serde_json::from_value(val)
+        .map_err(|e| ApiError(Error::invalid(format!("invalid agent-guardrails body: {e}"))))?;
+    let mode = homestead_core::AgentMode::parse(&req.agent_mode)?;
+    let updated = hub.store.set_agent_mode(mode)?;
+    let _ = hub.store.log_auth(
+        &who.path(),
+        "guardrails.agent_mode",
+        &format!("agent_mode={}", mode.as_str()),
+    );
+    ok_json(updated)
+}
+
+/// `GET /v1/apps/{id}/guardrails` — Returns per-agent write-rate circuit breakers for `apps/{id}`.
+pub async fn get_app_guardrails(
+    State(hub): State<AppState>,
+    Auth(who): Auth,
+    Path(id): Path<String>,
+) -> ApiResult {
+    who.require_admin()?;
+    let app = hub.store.app(&id)?;
+    let limits = hub.store.get_agent_write_limits(&app.id)?;
+    ok_json(json!({
+        "app_id": app.id,
+        "client_kind": app.client_kind,
+        "write_limits": limits,
+    }))
+}
+
+/// `PATCH /v1/apps/{id}/guardrails` — Sets or clears per-agent write-rate circuit breakers.
+pub async fn patch_app_guardrails(
+    State(hub): State<AppState>,
+    Auth(who): Auth,
+    Path(id): Path<String>,
+    body: axum::body::Bytes,
+) -> ApiResult {
+    require_human_superuser(&who, "configure per-agent write limits")?;
+    let app = hub.store.app(&id)?;
+    let val = parse_json(&body)?;
+    let input: homestead_core::SetAgentWriteLimitsInput = serde_json::from_value(val)
+        .map_err(|e| ApiError(Error::invalid(format!("invalid app guardrails body: {e}"))))?;
+    if input.max_writes_per_hour.is_none()
+        && input.max_deletes_per_day.is_none()
+        && input.on_limit.is_none()
+    {
+        hub.store.delete_agent_write_limits(&app.id)?;
+        let _ = hub
+            .store
+            .log_auth(&who.path(), "guardrails.write_limits.clear", &app.path);
+        return ok_json(json!({
+            "app_id": app.id,
+            "write_limits": Value::Null,
+        }));
+    }
+    let updated = hub.store.set_agent_write_limits(&app.id, input)?;
+    let _ = hub
+        .store
+        .log_auth(&who.path(), "guardrails.write_limits.set", &app.path);
+    ok_json(updated)
+}
+

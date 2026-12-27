@@ -1,5 +1,6 @@
 import { useState, type ReactNode } from "react";
 import {
+  Activity,
   Database,
   Inbox,
   KeyRound,
@@ -44,6 +45,7 @@ const NAV_ITEMS = [
   { href: "#/data", label: "Data", icon: Database, match: "data" as const },
   { href: "#/automation", label: "Hooks & Actions", icon: Workflow, match: "prefix" as const },
   { href: "#/inbox", label: "Review Inbox", icon: Inbox, match: "prefix" as const, badgeKey: "proposals" as const },
+  { href: "#/activity", label: "Agent Activity", icon: Activity, match: "prefix" as const },
   { href: "#/access", label: "Access & Policy", icon: Shield, match: "prefix" as const },
   { href: "#/tokens", label: "API Tokens", icon: KeyRound, match: "prefix" as const },
   { href: "#/users", label: "Users & Auth", icon: Users, match: "prefix" as const },

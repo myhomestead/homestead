@@ -188,6 +188,14 @@ pub(crate) fn homestead_tools() -> Value {
             "reason": {"type": "string"},
             "derived_from": {"type": "array", "items": {"type": "string"}},
             "changes": {"type": "array", "items": {"type": "object"}}}}},
+        {"name": "revise_proposal",
+         "description": "Revise a pending or needs_revision Proposal with updated changes after reviewer feedback, returning it to pending review.",
+         "inputSchema": {"type": "object", "required": ["proposal_id", "changes"], "properties": {
+            "proposal_id": {"type": "string", "description": "Proposal ID or canonical path (e.g. proposals/pr123)"},
+            "changes": {"type": "array", "items": {"type": "object"}},
+            "title": {"type": "string"},
+            "reason": {"type": "string"},
+            "note": {"type": "string", "description": "Summary of what changed in this revision"}}}},
         {"name": "list_operations",
          "description": "List your AEP-151 Long-Running Operations (optionally filtered by done=false|true).",
          "inputSchema": {"type": "object", "properties": {
@@ -364,7 +372,7 @@ fn filter_builtin_tools_for_principal(hub: &Hub, who: &Principal, mut tools: Val
                 "create_grant" | "revoke_grant" => can_manage_grants,
                 "create_record" | "update_record" | "delete_record" | "undelete_record"
                 | "create_link" | "delete_link" => can_mutate_records,
-                "propose_changes" => can_propose,
+                "propose_changes" | "revise_proposal" => can_propose,
                 _ => true,
             }
         });
@@ -549,6 +557,51 @@ impl McpSessions {
         }
         false
     }
+
+    /// Returns a snapshot of all live (non-expired) MCP sessions for the admin Agent Activity view.
+    pub(crate) fn snapshot(&self) -> Vec<McpSessionSnapshot> {
+        let mut map = self.inner.lock().expect("mcp_sessions lock");
+        Self::prune_locked(&mut map);
+        let now = Instant::now();
+        let mut out: Vec<McpSessionSnapshot> = map
+            .iter()
+            .map(|(id, s)| McpSessionSnapshot {
+                session_id: id.clone(),
+                principal: s.principal_path.clone(),
+                subscription_count: s.subscriptions.len(),
+                subscriptions: {
+                    let mut v: Vec<String> = s.subscriptions.iter().cloned().collect();
+                    v.sort();
+                    v
+                },
+                idle_seconds: now.duration_since(s.last_active).as_secs(),
+            })
+            .collect();
+        out.sort_by_key(|s| s.idle_seconds);
+        out
+    }
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct McpSessionSnapshot {
+    pub session_id: String,
+    pub principal: String,
+    pub subscription_count: usize,
+    pub subscriptions: Vec<String>,
+    pub idle_seconds: u64,
+}
+
+/// `GET /v1/mcp/sessions` — Admin-only snapshot of live MCP sessions and subscriptions.
+pub async fn list_sessions(
+    State(hub): State<AppState>,
+    crate::auth::Auth(who): crate::auth::Auth,
+) -> crate::ApiResult {
+    if !who.is_admin() {
+        return Err(crate::ApiError(Error::PermissionDenied(
+            "only administrators can inspect live MCP sessions".into(),
+        )));
+    }
+    crate::ok_json(json!({ "results": hub.mcp_sessions.snapshot() }))
 }
 
 /// Live data/operation URIs addressable via `resources/read`, `resources/subscribe`,
@@ -685,6 +738,18 @@ pub async fn handle_get(State(hub): State<AppState>, headers: HeaderMap) -> Resp
         Ok(w) => w,
         Err(resp) => return *resp,
     };
+    if hub.store.agent_mode().unwrap_or_default() == homestead_core::AgentMode::Paused {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            axum::Json(json!({
+                "type": "about:blank",
+                "title": "Agents paused",
+                "status": 503,
+                "detail": "all agent access is currently paused by an administrator"
+            })),
+        )
+            .into_response();
+    }
     if !accepts_event_stream(&headers) {
         let res = (
             StatusCode::NOT_ACCEPTABLE,
@@ -1106,6 +1171,18 @@ pub async fn handle(
         Ok(w) => w,
         Err(resp) => return *resp,
     };
+    if hub.store.agent_mode().unwrap_or_default() == homestead_core::AgentMode::Paused {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            axum::Json(json!({
+                "type": "about:blank",
+                "title": "Agents paused",
+                "status": 503,
+                "detail": "all agent access is currently paused by an administrator"
+            })),
+        )
+            .into_response();
+    }
     let mut proto = requested_protocol_version(&headers);
     let req_session = session_id_header(&headers).map(str::to_string);
     let Ok(msg) = serde_json::from_slice::<Value>(&body) else {
@@ -2025,6 +2102,11 @@ pub(crate) async fn call_tool(
             let changes: Vec<homestead_core::ProposalChange> = serde_json::from_value(changes_val)
                 .map_err(|e| Error::invalid(format!("changes aren't valid: {e}")))?;
             let actor = hub.store.actor_context(who)?.as_agent_channel();
+            if hub.store.agent_mode()? == homestead_core::AgentMode::ReadOnly {
+                return Err(Error::PermissionDenied(
+                    "global agent guardrails are set to read_only".into(),
+                ));
+            }
             let (prop, op) = hub.store.create_proposal(
                 who,
                 &actor,
@@ -2041,6 +2123,44 @@ pub(crate) async fn call_tool(
                 .store
                 .log_auth(&who.path(), "proposal.create", &prop.path);
             serde_json::to_value(op).map_err(|e| Error::Internal(e.to_string()))
+        }
+        "revise_proposal" => {
+            let proposal_id = args
+                .get("proposal_id")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| Error::invalid("proposal_id is required"))?;
+            let changes_val = args
+                .get("changes")
+                .cloned()
+                .ok_or_else(|| Error::invalid("changes is required"))?;
+            let changes: Vec<homestead_core::ProposalChange> = serde_json::from_value(changes_val)
+                .map_err(|e| Error::invalid(format!("changes aren't valid: {e}")))?;
+            let actor = hub.store.actor_context(who)?.as_agent_channel();
+            if hub.store.agent_mode()? == homestead_core::AgentMode::ReadOnly {
+                return Err(Error::PermissionDenied(
+                    "global agent guardrails are set to read_only".into(),
+                ));
+            }
+            let (prop, op) = hub.store.revise_proposal(
+                who,
+                &actor,
+                proposal_id,
+                homestead_core::ReviseProposalInput {
+                    changes,
+                    title: args.get("title").and_then(Value::as_str).map(str::to_string),
+                    reason: args
+                        .get("reason")
+                        .and_then(Value::as_str)
+                        .map(str::to_string),
+                    note: args.get("note").and_then(Value::as_str).map(str::to_string),
+                },
+            )?;
+            let _ = hub
+                .store
+                .log_auth(&who.path(), "proposal.revise", &prop.path);
+            Ok(json!({ "proposal": prop, "operation": op }))
         }
         "list_operations" => {
             let done = args.get("done").and_then(Value::as_bool);
