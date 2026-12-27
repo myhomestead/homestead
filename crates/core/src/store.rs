@@ -304,6 +304,7 @@ pub(crate) fn ensure_schema(conn: &Connection) -> Result<()> {
         ("changes", "person", "TEXT"),
         ("changes", "parent", "TEXT NOT NULL DEFAULT ''"),
         ("changes", "path", "TEXT NOT NULL DEFAULT ''"),
+        ("agent_connections", "propose_scopes", "TEXT NOT NULL DEFAULT '[]'"),
         ("agent_connections", "write_scopes", "TEXT NOT NULL DEFAULT '[]'"),
         ("agent_connections", "blobs_read", "INTEGER NOT NULL DEFAULT 0"),
         ("agent_connections", "include_builder", "INTEGER NOT NULL DEFAULT 1"),

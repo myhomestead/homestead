@@ -30,9 +30,11 @@ use crate::{ops, AppState, Hub};
 
 const PROTOCOL_VERSIONS: &[&str] = &["2025-06-18", "2025-03-26", "2024-11-05"];
 
-pub(crate) const HOMESTEAD_INSTRUCTIONS: &str = "This is a Homestead: an AEP-compliant single-binary backend. \
-Use `describe_homestead`, `list_schemas`, `search_records`, `list_records`, `get_record`, `read_blob`, and `list_links` \
-to inspect and query structured collections, and `create_record`, `update_record`, or `create_schema` (admin) where write permission is granted.";
+pub(crate) const HOMESTEAD_INSTRUCTIONS: &str = "This is a Homestead: an AI-native, AEP-compliant single-binary backend. \
+Start with `describe_homestead` or `list_schemas` to inspect collections, your effective permissions (`read`, `propose`, `extend`, `write`), and exposed `action_*` custom actions. \
+Use `search_records`, `list_records`, `get_record`, `read_blob`, and `list_links` to query data, and `create_record`, `update_record`, `delete_record`, `propose_changes`, or `action_*` tools to act on it. \
+Mutating calls may return a pending AEP-151 Operation (`done: false`, with `metadata.proposal`) when human approval is required; active MCP sessions are automatically subscribed to `homestead://operations/{id}` for push completion updates, and `list_operations`, `get_operation`, and `cancel_operation` manage pending operations. \
+Whenever a call is denied or gated for approval, call `explain_policy` (omit `actor` to inspect your own effective decision, redacted fields, and matched hooks).";
 
 pub(crate) fn homestead_tools() -> Value {
     let read_only = json!({
@@ -178,9 +180,9 @@ pub(crate) fn homestead_tools() -> Value {
          "inputSchema": {"type": "object", "required": ["path"], "properties": {
             "path": {"type": "string", "description": "Grant path or id, e.g. grants/gr123"}}}},
         {"name": "explain_policy",
-         "description": "Dry-run policy simulator (admin only) returning effective decision, redacted_fields, sql_pushdown, and rule trace.",
-         "inputSchema": {"type": "object", "required": ["actor", "verb", "resource"], "properties": {
-            "actor": {"type": "string", "description": "Actor path, e.g. users/sam or apps/claude"},
+         "description": "Dry-run policy simulator returning effective decision, redacted_fields, matched_hooks, sql_pushdown, and rule trace. Omit `actor` (or pass \"self\") to explain your own permissions; simulating other actors requires admin.",
+         "inputSchema": {"type": "object", "required": ["verb", "resource"], "properties": {
+            "actor": {"type": "string", "description": "Optional actor path (e.g. users/sam or apps/claude). Omit or pass \"self\" to explain your own permissions."},
             "verb": {"type": "string", "enum": ["read", "create", "update", "extend", "delete"]},
             "resource": {"type": "string", "description": "Record path (notes/n1) or collection (notes)"},
             "input": {"type": "object"}}}}
@@ -211,6 +213,100 @@ pub(crate) fn homestead_tools() -> Value {
         }
     }
     list
+}
+
+fn app_has_any_mutation_scope(scopes: &[String]) -> bool {
+    scopes.iter().any(|s| {
+        if let Some((target, level)) = s.split_once(':') {
+            !matches!(target, "schema" | "blobs" | "ai" | "proposals" | "grants")
+                && matches!(level, "write" | "propose" | "extend")
+        } else {
+            false
+        }
+    })
+}
+
+fn app_can_propose_anything(scopes: &[String]) -> bool {
+    scopes.iter().any(|s| {
+        if let Some((target, level)) = s.split_once(':') {
+            !matches!(target, "ai" | "proposals" | "grants")
+                && matches!(level, "write" | "propose" | "extend")
+        } else {
+            false
+        }
+    })
+}
+
+fn filter_builtin_tools_for_principal(hub: &Hub, who: &Principal, mut tools: Value) -> Value {
+    let can_mutate_schema = !hub.store.evaluate_schema_policy(who, true).is_deny();
+    let can_read_blobs = who.can(Access::Read, "blobs");
+    let can_manage_grants = match who {
+        Principal::Superuser { .. } | Principal::User { .. } => true,
+        Principal::App { scopes, .. } => scopes.iter().any(|s| s == "grants:manage" || s == "*:write"),
+        Principal::Anonymous => false,
+    };
+    let can_mutate_records = match who {
+        Principal::Superuser { .. } | Principal::User { .. } => true,
+        Principal::App { scopes, .. } => app_has_any_mutation_scope(scopes),
+        Principal::Anonymous => false,
+    };
+    let can_propose = match who {
+        Principal::Superuser { .. } | Principal::User { .. } => true,
+        Principal::App { scopes, .. } => can_mutate_schema || app_can_propose_anything(scopes),
+        Principal::Anonymous => false,
+    };
+
+    if let Some(arr) = tools.as_array_mut() {
+        arr.retain(|item| {
+            let name = item.get("name").and_then(Value::as_str).unwrap_or("");
+            match name {
+                "create_schema" | "update_schema" | "delete_schema" => can_mutate_schema,
+                "read_blob" => can_read_blobs,
+                "create_grant" | "revoke_grant" => can_manage_grants,
+                "create_record" | "update_record" | "delete_record" => can_mutate_records,
+                "propose_changes" => can_propose,
+                _ => true,
+            }
+        });
+    }
+    tools
+}
+
+fn action_visible_to_principal(
+    who: &Principal,
+    actor: &homestead_core::ActorContext,
+    scope: homestead_core::ActionScope,
+    collection: Option<&str>,
+    allow_cel: &str,
+) -> bool {
+    if who.is_superuser() || actor.is_superuser {
+        return true;
+    }
+    if scope == homestead_core::ActionScope::Record {
+        if let Some(coll) = collection {
+            if !who.can(Access::Read, coll) {
+                return false;
+            }
+        }
+    }
+    // If allow_cel doesn't depend on a specific record or input payload, evaluate it statically.
+    let dynamic_dep = allow_cel.contains("record.") || allow_cel.contains("input.");
+    if !dynamic_dep {
+        let empty_input = json!({});
+        let eval_ctx = homestead_core::policy::PolicyEvalContext {
+            actor,
+            record: None,
+            next: None,
+            input: Some(&empty_input),
+            changed_fields: &[],
+            ref_resolver: None,
+            grant_checker: None,
+        };
+        if let Ok(allowed) = homestead_core::policy::eval_policy_condition(allow_cel, &eval_ctx) {
+            return allowed;
+        }
+    }
+    true
 }
 
 const MCP_SESSION_HEADER: &str = "mcp-session-id";
@@ -994,10 +1090,26 @@ pub async fn handle(
         }
         "ping" => rpc_ok(id, json!({})),
         "tools/list" => {
-            let mut tools_list = homestead_tools();
+            let mut tools_list = filter_builtin_tools_for_principal(&hub, &who, homestead_tools());
+            let actor = hub
+                .store
+                .actor_context(&who)
+                .ok()
+                .map(|a| a.as_agent_channel());
             if let Some(arr) = tools_list.as_array_mut() {
                 if let Ok(actions) = hub.store.list_mcp_actions() {
                     for action in actions {
+                        if let Some(ref a) = actor {
+                            if !action_visible_to_principal(
+                                &who,
+                                a,
+                                action.scope,
+                                action.collection.as_deref(),
+                                &action.allow_cel,
+                            ) {
+                                continue;
+                            }
+                        }
                         let tool_name = crate::actions_api::mcp_tool_name_for_action(&action);
                         let desc = if !action.description.trim().is_empty() {
                             action.description.clone()
@@ -1016,6 +1128,17 @@ pub async fn handle(
                 for local in hub.extensions.local_actions_snapshot() {
                     if !local.spec.expose_mcp {
                         continue;
+                    }
+                    if let Some(ref a) = actor {
+                        if !action_visible_to_principal(
+                            &who,
+                            a,
+                            local.spec.scope,
+                            local.spec.collection.as_deref(),
+                            &local.spec.allow_cel,
+                        ) {
+                            continue;
+                        }
                     }
                     let desc = if !local.spec.description.trim().is_empty() {
                         local.spec.description.clone()
@@ -1169,16 +1292,107 @@ pub(crate) async fn call_tool(hub: &Arc<Hub>, who: &Principal, name: &str, args:
     match name {
         "describe_homestead" => {
             let collections = hub.collections()?;
+            let actor = hub.store.actor_context(who)?.as_agent_channel();
             let permissions: Vec<Value> = collections
                 .iter()
                 .map(|c| {
+                    let access =
+                        homestead_core::access::effective_collection_access_level(who, &c.name);
+                    let can_propose = matches!(access, "propose" | "write");
+                    let policy_summary = c.policy.as_ref().map(|p| {
+                        let mut proposal_verbs: Vec<&str> = Vec::new();
+                        if p.create.as_ref().and_then(|v| v.require_proposal.as_ref()).is_some() {
+                            proposal_verbs.push("create");
+                        }
+                        if p.update.as_ref().and_then(|v| v.require_proposal.as_ref()).is_some() {
+                            proposal_verbs.push("update");
+                        }
+                        if p.delete.as_ref().and_then(|v| v.require_proposal.as_ref()).is_some() {
+                            proposal_verbs.push("delete");
+                        }
+                        let mut field_policies: Vec<String> = p.fields.keys().cloned().collect();
+                        field_policies.sort();
+                        json!({
+                            "default_posture": p.default_posture,
+                            "proposal_verbs": proposal_verbs,
+                            "field_policies": field_policies,
+                        })
+                    });
+                    let has_proposal_rules = access == "propose"
+                        || c.policy.as_ref().is_some_and(|p| {
+                            p.create.as_ref().and_then(|v| v.require_proposal.as_ref()).is_some()
+                                || p.update.as_ref().and_then(|v| v.require_proposal.as_ref()).is_some()
+                                || p.delete.as_ref().and_then(|v| v.require_proposal.as_ref()).is_some()
+                                || p.fields.values().any(|f| f.require_proposal.is_some())
+                        });
                     json!({
                         "collection": c.name,
+                        "access": access,
                         "can_read": who.can(Access::Read, &c.name),
+                        "can_propose": can_propose,
                         "can_write": who.can(Access::Write, &c.name),
+                        "has_proposal_rules": has_proposal_rules,
+                        "policy_summary": policy_summary,
                     })
                 })
                 .collect();
+
+            let mut actions: Vec<Value> = Vec::new();
+            if let Ok(db_actions) = hub.store.list_mcp_actions() {
+                for a in db_actions {
+                    if !action_visible_to_principal(
+                        who,
+                        &actor,
+                        a.scope,
+                        a.collection.as_deref(),
+                        &a.allow_cel,
+                    ) {
+                        continue;
+                    }
+                    actions.push(json!({
+                        "tool": crate::actions_api::mcp_tool_name_for_action(&a),
+                        "path": a.path,
+                        "name": a.name,
+                        "scope": a.scope.as_str(),
+                        "collection": a.collection,
+                        "execution_mode": a.execution_mode.as_str(),
+                        "description": a.description,
+                        "may_require_proposal": a.require_proposal_cel.is_some(),
+                    }));
+                }
+            }
+            for local in hub.extensions.local_actions_snapshot() {
+                if !local.spec.expose_mcp
+                    || !action_visible_to_principal(
+                        who,
+                        &actor,
+                        local.spec.scope,
+                        local.spec.collection.as_deref(),
+                        &local.spec.allow_cel,
+                    )
+                {
+                    continue;
+                }
+                actions.push(json!({
+                    "tool": local.spec.mcp_tool_name(),
+                    "path": format!("actions/{}", local.spec.id),
+                    "name": local.spec.name,
+                    "scope": local.spec.scope.as_str(),
+                    "collection": local.spec.collection,
+                    "execution_mode": "sync",
+                    "description": local.spec.description,
+                    "may_require_proposal": local.spec.require_proposal_cel.is_some(),
+                }));
+            }
+
+            let ai = if who.has_exact_scope("ai:use") {
+                crate::ai::AiService::capabilities_for_hub(hub, who)
+                    .ok()
+                    .and_then(|c| serde_json::to_value(c).ok())
+            } else {
+                None
+            };
+
             Ok(json!({
                 "edition": hub.edition_name(),
                 "name": hub.store.setting("homestead_name")?,
@@ -1186,8 +1400,17 @@ pub(crate) async fn call_tool(hub: &Arc<Hub>, who: &Principal, name: &str, args:
                 "typescript_url": format!("{}/v1/types:typescript", hub.origin()),
                 "collections": collections,
                 "permissions": permissions,
+                "actions": actions,
+                "ai": ai,
                 "can_read_blobs": who.can(Access::Read, "blobs"),
                 "you": who.path(),
+                "actor": {
+                    "path": actor.path,
+                    "principal": actor.principal,
+                    "is_agent": actor.is_agent,
+                    "groups": actor.groups,
+                    "scopes": actor.scopes,
+                },
             }))
         }
         "create_schema" => {
@@ -1833,15 +2056,39 @@ pub(crate) async fn call_tool(hub: &Arc<Hub>, who: &Principal, name: &str, args:
             Ok(json!({ "revoked": true, "path": path }))
         }
         "explain_policy" => {
-            who.require_admin()?;
-            let req = homestead_core::ExplainPolicyInput {
-                actor: s(args, "actor")?.to_string(),
-                verb: s(args, "verb")?.to_string(),
-                resource: s(args, "resource")?.to_string(),
-                input: args.get("input").cloned(),
+            let requested_actor = args
+                .get("actor")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim();
+            let verb = s(args, "verb")?.to_string();
+            let resource = s(args, "resource")?.to_string();
+            let input = args.get("input").cloned();
+            let caller_actor = hub.store.actor_context(who)?.as_agent_channel();
+            let res = if homestead_core::access::is_self_explain(who, &caller_actor, requested_actor)
+            {
+                hub.store.explain_policy_for_actor(
+                    who,
+                    &caller_actor,
+                    &verb,
+                    &resource,
+                    input.as_ref(),
+                )?
+            } else {
+                who.require_admin()?;
+                let req = homestead_core::ExplainPolicyInput {
+                    actor: requested_actor.to_string(),
+                    verb: verb.clone(),
+                    resource: resource.clone(),
+                    input,
+                };
+                hub.store.explain_policy(&req)?
             };
-            let res = hub.store.explain_policy(&req)?;
-            serde_json::to_value(res).map_err(|e| Error::Internal(e.to_string()))
+            let mut val =
+                serde_json::to_value(res).map_err(|e| Error::Internal(e.to_string()))?;
+            crate::permissions::attach_matched_hooks(hub, &verb, &resource, &mut val)
+                .map_err(|e| e.0)?;
+            Ok(val)
         }
         other => {
             if other.starts_with("action_") {
