@@ -426,7 +426,7 @@ fn page(
             if parent_prefix.is_some() {
                 continue;
             }
-            if !homestead_core::proposals::can_view_proposal_snapshot(who, &row.snapshot) {
+            if !hub.store.can_view_proposal_snapshot(who, &row.snapshot) {
                 continue;
             }
             if let Some(expr) = cel_filter {

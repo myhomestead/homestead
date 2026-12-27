@@ -96,12 +96,20 @@ export interface FieldPolicy {
   require_proposal?: string;
 }
 
+export interface ApprovePolicy {
+  /** CEL boolean expression deciding which non-superuser humans may approve proposals on this collection. */
+  allow?: string;
+  /** CEL boolean expression that blocks approval when true (overrides allow and superuser break-glass). */
+  deny?: string;
+}
+
 export interface CollectionPolicy {
   default_posture?: DefaultPosture;
   read?: VerbPolicy;
   create?: VerbPolicy;
   update?: VerbPolicy;
   delete?: VerbPolicy;
+  approve?: ApprovePolicy;
   fields?: Record<string, FieldPolicy>;
 }
 
@@ -264,6 +272,7 @@ export interface Proposal {
   proposed_by: string;
   acting_person?: string;
   target_owner: string;
+  approvers?: string[];
   decided_by?: string;
   decision_note?: string;
   edited_by_approver: boolean;
@@ -308,7 +317,15 @@ export interface CreateProposalRequest {
   title?: string;
   reason?: string;
   derived_from?: string[];
+  approvers?: string[];
   changes: ProposalChange[];
+}
+
+export interface ReviseProposalInput {
+  changes: ProposalChange[];
+  title?: string;
+  reason?: string;
+  note?: string;
 }
 
 export interface ApproveProposalOptions {
@@ -936,13 +953,22 @@ export interface HomesteadClient<Schema extends Record<string, Resource> = Recor
     wait<T = unknown>(path: string | Operation<T>, options?: Omit<WaitOperationOptions, "wait">): Promise<Operation<T>>;
     cancel<T = unknown>(path: string | Operation<T>): Promise<Operation<T>>;
   };
-  /** Human-in-the-loop Proposals (`GET/POST /v1/proposals`, `:approve`, `:reject`). */
+  /** Human-in-the-loop Proposals (`GET/POST /v1/proposals`, `:approve`, `:reject`, `:requestChanges`, `:revise`, `:undo`). */
   proposals: {
-    list(options?: { status?: Proposal["status"]; max_page_size?: number; maxPageSize?: number }): Promise<Proposal[]>;
+    list(options?: {
+      status?: Proposal["status"];
+      can_decide?: boolean;
+      canDecide?: boolean;
+      max_page_size?: number;
+      maxPageSize?: number;
+    }): Promise<Proposal[]>;
     get(path: string | Proposal): Promise<ProposalDetail>;
     create(input: CreateProposalRequest, options?: WaitOperationOptions): Promise<Operation | Record<string, unknown>>;
     approve(path: string | Proposal, options?: ApproveProposalOptions): Promise<{ proposal: Proposal; operation: Operation }>;
     reject(path: string | Proposal, options?: { reason?: string }): Promise<{ proposal: Proposal; operation: Operation }>;
+    requestChanges(path: string | Proposal, noteOrOptions: string | { note: string }): Promise<{ proposal: Proposal; operation: Operation }>;
+    revise(path: string | Proposal, input: ReviseProposalInput): Promise<{ proposal: Proposal; operation: Operation }>;
+    undo(path: string | Proposal): Promise<{ proposal: Proposal; undo: Record<string, unknown> }>;
   };
   /** Subject groups (`/v1/groups`). */
   groups: {

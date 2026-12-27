@@ -509,6 +509,7 @@ pub async fn delete(
                     changes: vec![homestead_core::ProposalChange::BlobDelete {
                         path: blob.path,
                     }],
+                    approvers: Vec::new(),
                     unwrap_single: true,
                 },
             )?;

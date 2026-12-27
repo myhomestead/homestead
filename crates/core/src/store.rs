@@ -322,6 +322,7 @@ pub(crate) fn ensure_schema(conn: &Connection) -> Result<()> {
         ("proposals", "undo_log_json", "TEXT"),
         ("proposals", "undone_by", "TEXT"),
         ("proposals", "undone_time", "TEXT"),
+        ("proposals", "approvers", "TEXT NOT NULL DEFAULT '[]'"),
     ] {
         add_column(conn, table, column, decl)?;
     }

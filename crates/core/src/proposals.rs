@@ -42,6 +42,7 @@ CREATE TABLE IF NOT EXISTS proposals (
     proposed_by        TEXT NOT NULL,
     acting_person      TEXT,
     target_owner       TEXT NOT NULL DEFAULT 'household',
+    approvers          TEXT NOT NULL DEFAULT '[]',
     decided_by         TEXT,
     decision_note      TEXT,
     edited_by_approver INTEGER NOT NULL DEFAULT 0,
@@ -199,6 +200,10 @@ pub struct Proposal {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub acting_person: Option<String>,
     pub target_owner: String,
+    /// Optional routing metadata naming suggested approver subjects (`users/{id}`, `groups/{id}`, `superusers/{id}`).
+    /// Exposed as `proposal.approvers` in `policy.approve` CEL expressions; does not grant authority by itself.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub approvers: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub decided_by: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -227,13 +232,15 @@ pub struct ProposalDetail {
 }
 
 /// Input for creating a proposal + linked AEP-151 operation.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct CreateProposalInput {
     pub title: String,
     pub reason: String,
     pub policy_reason: String,
     pub derived_from: Vec<String>,
     pub changes: Vec<ProposalChange>,
+    /// Optional routing hints (`users/{id}`, `groups/{id}`, `superusers/{id}`).
+    pub approvers: Vec<String>,
     /// When `true` (used by standard single-resource endpoints returning `202`),
     /// the completed `Operation.response` unwraps `results[0]` directly so
     /// `hs.<coll>.create(..., { wait: true })` resolves to the created resource.
@@ -431,6 +438,67 @@ fn decode_manifest_value(raw: &Value) -> Result<crate::ManifestV1> {
     }
 }
 
+fn normalize_approvers(raw: Vec<String>) -> Result<Vec<String>> {
+    let mut out = Vec::new();
+    for entry in raw {
+        let s = entry.trim();
+        if s.is_empty() {
+            continue;
+        }
+        let valid = s
+            .strip_prefix("users/")
+            .or_else(|| s.strip_prefix("groups/"))
+            .or_else(|| s.strip_prefix("superusers/"))
+            .is_some_and(|rest| !rest.is_empty() && !rest.contains('/'));
+        if !valid {
+            return Err(Error::invalid(format!(
+                "invalid approver subject \"{s}\": expected users/{{id}}, groups/{{id}}, or superusers/{{id}}"
+            )));
+        }
+        if !out.iter().any(|x| x == s) {
+            out.push(s.to_string());
+        }
+    }
+    if out.len() > 50 {
+        return Err(Error::invalid("proposal supports at most 50 approvers"));
+    }
+    Ok(out)
+}
+
+fn merge_json_patch_preview(base: &Value, patch: &Value) -> Value {
+    match (base, patch) {
+        (Value::Object(base_map), Value::Object(patch_map)) => {
+            let mut merged = base_map.clone();
+            for (k, v) in patch_map {
+                if v.is_null() {
+                    merged.remove(k);
+                } else if let Some(existing) = merged.get(k) {
+                    merged.insert(k.clone(), merge_json_patch_preview(existing, v));
+                } else {
+                    merged.insert(k.clone(), v.clone());
+                }
+            }
+            Value::Object(merged)
+        }
+        (_, p) => p.clone(),
+    }
+}
+
+fn proposal_cel_value(proposal: &Proposal) -> Value {
+    json!({
+        "id": proposal.id,
+        "path": proposal.path,
+        "status": proposal.status,
+        "title": proposal.title,
+        "reason": proposal.reason,
+        "policy_reason": proposal.policy_reason,
+        "proposed_by": proposal.proposed_by,
+        "acting_person": proposal.acting_person,
+        "target_owner": proposal.target_owner,
+        "approvers": proposal.approvers,
+    })
+}
+
 fn can_view_proposal_parts(who: &Principal, target_owner: &str, proposed_by: &str) -> bool {
     match who {
         Principal::Anonymous => false,
@@ -455,11 +523,30 @@ fn can_view_proposal_parts(who: &Principal, target_owner: &str, proposed_by: &st
     }
 }
 
-fn can_view_proposal(who: &Principal, p: &Proposal) -> bool {
-    can_view_proposal_parts(who, &p.target_owner, &p.proposed_by)
+fn can_view_proposal_conn(conn: &Connection, who: &Principal, p: &Proposal) -> bool {
+    if can_view_proposal_parts(who, &p.target_owner, &p.proposed_by) {
+        return true;
+    }
+    if let Principal::User { id, .. } = who {
+        let my_path = format!("users/{id}");
+        if p.acting_person.as_deref() == Some(my_path.as_str()) {
+            return true;
+        }
+        if let Some(gid) = p.target_owner.strip_prefix("groups/") {
+            if crate::groups::is_group_manager_conn(conn, &my_path, gid).unwrap_or(false) {
+                return true;
+            }
+        }
+        if require_approval_authority_conn(conn, who, p).is_ok() {
+            return true;
+        }
+    }
+    false
 }
 
-/// Checks whether `who` may view a serialized `Proposal` snapshot from the `changes` feed.
+/// Checks whether `who` may view a serialized `Proposal` snapshot from the `changes` feed
+/// without DB context (legacy helper; prefer [`Store::can_view_proposal_snapshot`] for full
+/// multi-tenant group manager and `policy.approve` visibility).
 pub fn can_view_proposal_snapshot(who: &Principal, snapshot: &Value) -> bool {
     let target_owner = snapshot
         .get("target_owner")
@@ -479,27 +566,10 @@ fn require_approval_authority_conn(
 ) -> Result<String> {
     let target_owner = proposal.target_owner.as_str();
     match who {
-        Principal::Anonymous => Err(Error::PermissionDenied(
-            "authentication required to decide proposals".into(),
-        )),
-        Principal::Superuser { id, .. } => {
-            let my_path = format!("superusers/{id}");
-            if target_owner.starts_with("users/") {
-                return Err(Error::PermissionDenied(format!(
-                    "only {target_owner} can decide proposals for their private records"
-                )));
-            }
-            Ok(my_path)
-        }
-        Principal::User { id, .. } => {
-            let my_path = format!("users/{id}");
-            if target_owner == my_path {
-                Ok(my_path)
-            } else {
-                Err(Error::PermissionDenied(
-                    "only a superuser or the record owner can decide this proposal".into(),
-                ))
-            }
+        Principal::Anonymous => {
+            return Err(Error::PermissionDenied(
+                "authentication required to decide proposals".into(),
+            ));
         }
         Principal::App { id, scopes, .. } => {
             if !scopes.iter().any(|s| s == "proposals:decide") {
@@ -523,6 +593,218 @@ fn require_approval_authority_conn(
                 return Err(Error::PermissionDenied(format!(
                     "only {target_owner} can decide proposals for their private records"
                 )));
+            }
+        }
+        Principal::Superuser { .. } | Principal::User { .. } => {}
+    }
+
+    let actor = crate::access::actor_context_conn(conn, who)?;
+    if actor.is_agent {
+        return Err(Error::PermissionDenied(
+            "agent tokens cannot approve or reject proposals".into(),
+        ));
+    }
+
+    let proposal_cel = proposal_cel_value(proposal);
+    let ref_resolver = |path: &str| -> Option<Value> {
+        get_row_by_path(conn, path).ok().map(|r| r.to_json())
+    };
+
+    let mut has_admin_only_change = false;
+    let mut any_not_allowed = false;
+    let mut any_needs_default = false;
+
+    for change in &proposal.changes {
+        let (coll_name, record_json, next_json, input_json, changed_fields) = match change {
+            ProposalChange::RecordCreate {
+                collection,
+                parent,
+                body,
+                ..
+            } => {
+                let mut next = body.clone();
+                if let Some(obj) = next.as_object_mut() {
+                    obj.entry("owner".to_string())
+                        .or_insert_with(|| Value::String(proposal.target_owner.clone()));
+                    if let Some(p) = parent.as_deref().filter(|s| !s.is_empty()) {
+                        obj.entry("parent".to_string())
+                            .or_insert_with(|| Value::String(p.to_string()));
+                    }
+                }
+                let changed = body
+                    .as_object()
+                    .map(|m| m.keys().cloned().collect())
+                    .unwrap_or_default();
+                (Some(collection.clone()), None, Some(next), None, changed)
+            }
+            ProposalChange::RecordUpdate { path, patch, .. } => {
+                let (coll, rec) = match parse_record_path_parts(path) {
+                    Ok((c, full)) => (
+                        Some(c),
+                        get_row_by_path(conn, &full).ok().map(|r| r.to_json()),
+                    ),
+                    Err(_) => (None, None),
+                };
+                let next = match &rec {
+                    Some(existing) => merge_json_patch_preview(existing, patch),
+                    None => patch.clone(),
+                };
+                let changed = patch
+                    .as_object()
+                    .map(|m| m.keys().cloned().collect())
+                    .unwrap_or_default();
+                (coll, rec, Some(next), None, changed)
+            }
+            ProposalChange::RecordDelete { path, .. }
+            | ProposalChange::RecordUndelete { path, .. } => {
+                let (coll, rec) = match parse_record_path_parts(path) {
+                    Ok((c, full)) => (
+                        Some(c),
+                        get_row_by_path(conn, &full).ok().map(|r| r.to_json()),
+                    ),
+                    Err(_) => (None, None),
+                };
+                (coll, rec, None, None, Vec::new())
+            }
+            ProposalChange::LinkCreate { from_path, .. }
+            | ProposalChange::LinkDelete { from_path, .. } => {
+                if let Ok((c, full)) = parse_record_path_parts(from_path) {
+                    let rec = get_row_by_path(conn, &full).ok().map(|r| r.to_json());
+                    (Some(c), rec, None, None, Vec::new())
+                } else if let Some(ref_idx) = parse_ref_index(from_path) {
+                    if let Some(ProposalChange::RecordCreate { collection, .. }) =
+                        proposal.changes.get(ref_idx)
+                    {
+                        (Some(collection.clone()), None, None, None, Vec::new())
+                    } else {
+                        (None, None, None, None, Vec::new())
+                    }
+                } else {
+                    (None, None, None, None, Vec::new())
+                }
+            }
+            ProposalChange::ActionInvoke {
+                collection,
+                record_id,
+                input,
+                ..
+            } => {
+                if let Some(coll) = collection {
+                    let rec = record_id.as_deref().and_then(|rid| {
+                        let p = if rid.contains('/') {
+                            rid.to_string()
+                        } else {
+                            format!("{coll}/{rid}")
+                        };
+                        get_row_by_path(conn, &p).ok().map(|r| r.to_json())
+                    });
+                    (Some(coll.clone()), rec, None, Some(input.clone()), Vec::new())
+                } else {
+                    has_admin_only_change = true;
+                    (None, None, None, Some(input.clone()), Vec::new())
+                }
+            }
+            ProposalChange::SchemaCreate { .. }
+            | ProposalChange::SchemaUpdate { .. }
+            | ProposalChange::SchemaDelete { .. }
+            | ProposalChange::BlobDelete { .. }
+            | ProposalChange::BlueprintApply { .. } => {
+                has_admin_only_change = true;
+                (None, None, None, None, Vec::new())
+            }
+        };
+
+        if let Some(coll_name) = coll_name {
+            let approve_policy = collection_for_conn(conn, &coll_name)
+                .ok()
+                .and_then(|c| c.policy)
+                .and_then(|p| p.approve);
+            if let Some(ap) = approve_policy {
+                let ctx = crate::policy::PolicyEvalContext {
+                    actor: &actor,
+                    record: record_json.as_ref(),
+                    next: next_json.as_ref(),
+                    input: input_json.as_ref(),
+                    changed_fields: &changed_fields,
+                    ref_resolver: Some(&ref_resolver),
+                    grant_checker: None,
+                };
+                match crate::policy::evaluate_approve_policy(&ap, &ctx, &proposal_cel)? {
+                    crate::policy::ApprovePolicyOutcome::Denied(rule) => {
+                        return Err(Error::PermissionDenied(format!(
+                            "approval denied by collection `{coll_name}` approve.deny policy ({rule})"
+                        )));
+                    }
+                    crate::policy::ApprovePolicyOutcome::Allowed => {}
+                    crate::policy::ApprovePolicyOutcome::NotAllowed => {
+                        any_not_allowed = true;
+                    }
+                    crate::policy::ApprovePolicyOutcome::NoRule => {
+                        any_needs_default = true;
+                    }
+                }
+            } else {
+                any_needs_default = true;
+            }
+        } else {
+            any_needs_default = true;
+        }
+    }
+
+    match who {
+        Principal::Anonymous => unreachable!(),
+        Principal::Superuser { id, .. } => {
+            let my_path = format!("superusers/{id}");
+            if target_owner.starts_with("users/") && target_owner != my_path {
+                return Err(Error::PermissionDenied(format!(
+                    "only {target_owner} can decide proposals for their private records"
+                )));
+            }
+            Ok(my_path)
+        }
+        Principal::App { .. } => Ok(who.path()),
+        Principal::User { id, .. } => {
+            let my_path = format!("users/{id}");
+            if has_admin_only_change {
+                return Err(Error::PermissionDenied(
+                    "only a superuser can decide schema, blueprint, blob, or global action proposals"
+                        .into(),
+                ));
+            }
+            if target_owner.starts_with("users/") && target_owner != my_path {
+                return Err(Error::PermissionDenied(format!(
+                    "only {target_owner} can decide proposals for their private records"
+                )));
+            }
+            // Option A direct self-approval guard: block a user from approving a proposal
+            // they submitted directly on a shared record (delegated agents have
+            // `proposed_by = apps/...` and remain approvable by their user unless blocked
+            // by an explicit `policy.approve.deny` rule).
+            if proposal.proposed_by == my_path && !target_owner.starts_with("users/") {
+                return Err(Error::PermissionDenied(
+                    "you cannot approve a proposal you submitted directly on a shared record; ask another authorized reviewer"
+                        .into(),
+                ));
+            }
+            if any_not_allowed {
+                return Err(Error::PermissionDenied(
+                    "you do not satisfy the collection's approve.allow policy for this proposal"
+                        .into(),
+                ));
+            }
+            if any_needs_default {
+                let is_owner = target_owner == my_path;
+                let is_group_mgr = target_owner
+                    .strip_prefix("groups/")
+                    .map(|gid| crate::groups::is_group_manager_conn(conn, &my_path, gid))
+                    .transpose()?
+                    .unwrap_or(false);
+                if !is_owner && !is_group_mgr {
+                    return Err(Error::PermissionDenied(
+                        "only a superuser, the record owner, a manager of the owning group, or a policy-designated approver can decide this proposal"
+                            .into(),
+                    ));
+                }
             }
             Ok(my_path)
         }
@@ -562,7 +844,7 @@ pub(crate) fn append_proposal_change_by_id(
 const PROPOSAL_SELECT: &str = "SELECT id, operation_id, status, title, reason, policy_reason, derived_from,
         changes, proposed_by, acting_person, target_owner, decided_by,
         decision_note, edited_by_approver, create_time, update_time, expire_time,
-        undo_log_json, undone_by, undone_time
+        undo_log_json, undone_by, undone_time, approvers
  FROM proposals";
 
 fn row_to_proposal(r: &rusqlite::Row<'_>) -> rusqlite::Result<Proposal> {
@@ -575,6 +857,7 @@ fn row_to_proposal(r: &rusqlite::Row<'_>) -> rusqlite::Result<Proposal> {
     let undo_log_s: Option<String> = r.get(17)?;
     let undone_by: Option<String> = r.get(18)?;
     let undone_time: Option<String> = r.get(19)?;
+    let approvers_s: String = r.get(20)?;
     let has_undo_entries = undo_log_s
         .as_deref()
         .and_then(|s| serde_json::from_str::<Vec<ProposalUndoEntry>>(s).ok())
@@ -594,6 +877,7 @@ fn row_to_proposal(r: &rusqlite::Row<'_>) -> rusqlite::Result<Proposal> {
         proposed_by: r.get(8)?,
         acting_person: r.get(9)?,
         target_owner: r.get(10)?,
+        approvers: serde_json::from_str(&approvers_s).unwrap_or_default(),
         decided_by: r.get(11)?,
         decision_note: r.get(12)?,
         edited_by_approver: edited != 0,
@@ -625,7 +909,7 @@ fn list_proposal_comments_conn(conn: &Connection, proposal_id: &str) -> Result<V
         "SELECT id, proposal_id, author, kind, body, create_time
          FROM proposal_comments
          WHERE proposal_id = ?1
-         ORDER BY create_time ASC, id ASC",
+         ORDER BY create_time ASC, rowid ASC",
     )?;
     let rows = stmt
         .query_map(params![proposal_id], |r| {
@@ -789,6 +1073,7 @@ impl Store {
 
         let (normalized_changes, final_owner, collected_policy_reasons) =
             self.validate_and_normalize_proposal_changes(who, actor, input.changes)?;
+        let approvers = normalize_approvers(input.approvers)?;
 
         let title = if input.title.trim().is_empty() {
             auto_title(&normalized_changes)
@@ -815,6 +1100,8 @@ impl Store {
             .map_err(|e| Error::Internal(format!("can't serialize derived_from: {e}")))?;
         let changes_json = serde_json::to_string(&normalized_changes)
             .map_err(|e| Error::Internal(format!("can't serialize changes: {e}")))?;
+        let approvers_json = serde_json::to_string(&approvers)
+            .map_err(|e| Error::Internal(format!("can't serialize approvers: {e}")))?;
 
         let op_meta = json!({
             "kind": "proposal_approval",
@@ -833,9 +1120,9 @@ impl Store {
         tx.execute(
             "INSERT INTO proposals (
                 id, operation_id, status, title, reason, policy_reason, derived_from,
-                changes, proposed_by, acting_person, target_owner, decided_by,
+                changes, proposed_by, acting_person, target_owner, approvers, decided_by,
                 decision_note, edited_by_approver, create_time, update_time, expire_time
-             ) VALUES (?1, ?2, 'pending', ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, NULL, NULL, 0, ?11, ?11, ?12)",
+             ) VALUES (?1, ?2, 'pending', ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, NULL, NULL, 0, ?12, ?12, ?13)",
             params![
                 prop_id,
                 op_id,
@@ -847,6 +1134,7 @@ impl Store {
                 actor.path,
                 actor.person,
                 final_owner,
+                approvers_json,
                 now,
                 expire_time
             ],
@@ -1474,6 +1762,18 @@ impl Store {
         status: Option<&str>,
         limit: i64,
     ) -> Result<Vec<Proposal>> {
+        self.list_proposals_filtered(who, status, false, limit)
+    }
+
+    /// Lists proposals visible to `who`, optionally restricted to those `who` currently has
+    /// authority to decide (`can_decide_only = true`, powering `"Pending My Approval"` queues).
+    pub fn list_proposals_filtered(
+        &self,
+        who: &Principal,
+        status: Option<&str>,
+        can_decide_only: bool,
+        limit: i64,
+    ) -> Result<Vec<Proposal>> {
         let _ = self.sweep_expired_proposals();
         let limit = limit.clamp(1, 200);
         let conn = self.conn();
@@ -1492,9 +1792,27 @@ impl Store {
             .collect::<std::result::Result<Vec<_>, _>>()?;
         Ok(all
             .into_iter()
-            .filter(|p| can_view_proposal(who, p))
+            .filter(|p| {
+                if !can_view_proposal_conn(&conn, who, p) {
+                    return false;
+                }
+                if can_decide_only {
+                    return require_approval_authority_conn(&conn, who, p).is_ok();
+                }
+                true
+            })
             .take(limit as usize)
             .collect())
+    }
+
+    /// Checks whether `who` may view a serialized `Proposal` snapshot from the `changes` feed,
+    /// including group-manager and `policy.approve` visibility for multi-tenant reviewers.
+    pub fn can_view_proposal_snapshot(&self, who: &Principal, snapshot: &Value) -> bool {
+        if let Ok(prop) = serde_json::from_value::<Proposal>(snapshot.clone()) {
+            let conn = self.conn();
+            return can_view_proposal_conn(&conn, who, &prop);
+        }
+        can_view_proposal_snapshot(who, snapshot)
     }
 
     /// Counts pending proposals visible to `who` (powers the Console Review Inbox badge).
@@ -1510,7 +1828,7 @@ impl Store {
         let id = raw_id.strip_prefix("proposals/").unwrap_or(raw_id);
         let conn = self.conn();
         let proposal = get_proposal_row(&conn, id)?;
-        if !can_view_proposal(who, &proposal) {
+        if !can_view_proposal_conn(&conn, who, &proposal) {
             return Err(Error::NotFound(format!("proposals/{id} not found")));
         }
         let comments = list_proposal_comments_conn(&conn, id)?;
@@ -1595,7 +1913,15 @@ impl Store {
                         proposal.status
                     )));
                 }
-                let effective = changes_override.as_ref().unwrap_or(&proposal.changes);
+                let effective = match changes_override.as_ref() {
+                    Some(ov) => {
+                        let mut edited_prop = proposal.clone();
+                        edited_prop.changes = ov.clone();
+                        let _ = require_approval_authority_conn(&conn, who, &edited_prop)?;
+                        ov
+                    }
+                    None => &proposal.changes,
+                };
                 if effective.len() == 1 {
                     if let ProposalChange::BlueprintApply { manifest, options } = &effective[0] {
                         Some((approver, manifest.clone(), options.clone()))
@@ -1651,6 +1977,61 @@ impl Store {
                     return Err(Error::invalid(format!(
                         "edits must contain between 1 and {MAX_CHANGES_PER_PROPOSAL} changes"
                     )));
+                }
+                // Re-verify approval authority on edited changes so a non-superuser approver
+                // cannot escalate inline edits into schema/blueprint/unauthorized changes.
+                let mut edited_prop = proposal.clone();
+                edited_prop.changes = resolved_changes.clone();
+                let _ = require_approval_authority_conn(&tx, who, &edited_prop)?;
+                if matches!(who, Principal::User { .. }) && edited_by_approver {
+                    for ch in &resolved_changes {
+                        match ch {
+                            ProposalChange::RecordCreate { body, .. } => {
+                                if let Some(o) = body.get("owner").and_then(Value::as_str) {
+                                    if o != proposal.target_owner {
+                                        return Err(Error::PermissionDenied(format!(
+                                            "approver edits cannot change target owner from \"{}\" to \"{o}\"",
+                                            proposal.target_owner
+                                        )));
+                                    }
+                                }
+                            }
+                            ProposalChange::RecordUpdate { path, patch, .. } => {
+                                if let Some(o) = patch.get("owner").and_then(Value::as_str) {
+                                    if o != proposal.target_owner {
+                                        return Err(Error::PermissionDenied(format!(
+                                            "approver edits cannot change target owner from \"{}\" to \"{o}\"",
+                                            proposal.target_owner
+                                        )));
+                                    }
+                                }
+                                if let Ok((_, full)) = parse_record_path_parts(path) {
+                                    if let Ok(rec) = get_row_by_path(&tx, &full) {
+                                        if rec.owner != proposal.target_owner {
+                                            return Err(Error::PermissionDenied(format!(
+                                                "approver edits cannot target record owned by \"{}\" (proposal target_owner is \"{}\")",
+                                                rec.owner, proposal.target_owner
+                                            )));
+                                        }
+                                    }
+                                }
+                            }
+                            ProposalChange::RecordDelete { path, .. }
+                            | ProposalChange::RecordUndelete { path, .. } => {
+                                if let Ok((_, full)) = parse_record_path_parts(path) {
+                                    if let Ok(rec) = get_row_by_path(&tx, &full) {
+                                        if rec.owner != proposal.target_owner {
+                                            return Err(Error::PermissionDenied(format!(
+                                                "approver edits cannot target record owned by \"{}\" (proposal target_owner is \"{}\")",
+                                                rec.owner, proposal.target_owner
+                                            )));
+                                        }
+                                    }
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
                 }
                 (resolved_changes, edited_by_approver)
             }
@@ -2520,6 +2901,7 @@ mod tests {
                             to_path: "$ref:0".into(),
                         },
                     ],
+                    approvers: Vec::new(),
                     unwrap_single: false,
                 },
             )
@@ -2579,6 +2961,7 @@ mod tests {
                         patch: json!({ "title": "Agent Title" }),
                         base_etag: None, // auto-captured!
                     }],
+                    approvers: Vec::new(),
                     unwrap_single: true,
                 },
             )
@@ -2660,6 +3043,7 @@ mod tests {
                         base_etag: None,
                         force: false,
                     }],
+                    approvers: Vec::new(),
                     unwrap_single: true,
                 },
             )
@@ -2693,6 +3077,7 @@ mod tests {
                             id: None,
                             body: json!({ "title": format!("Task {i}") }),
                         }],
+                        approvers: Vec::new(),
                         unwrap_single: true,
                     },
                 )
@@ -2713,6 +3098,7 @@ mod tests {
                         id: None,
                         body: json!({ "title": "Overflow" }),
                     }],
+                    approvers: Vec::new(),
                     unwrap_single: true,
                 },
             )
@@ -2774,6 +3160,7 @@ mod tests {
                             body: json!({ "title": "B", "owner": "users/sam" }),
                         },
                     ],
+                    approvers: Vec::new(),
                     unwrap_single: false,
                 },
             )
@@ -2796,6 +3183,7 @@ mod tests {
                         id: None,
                         body: json!({ "title": "Soon cancelled" }),
                     }],
+                    approvers: Vec::new(),
                     unwrap_single: true,
                 },
             )
@@ -2850,6 +3238,7 @@ mod tests {
                         id: None,
                         body: json!({ "title": "Nope" }),
                     }],
+                    approvers: Vec::new(),
                     unwrap_single: true,
                 },
             )
@@ -2931,6 +3320,7 @@ mod tests {
                             body: json!({ "title": "Order tile" }),
                         },
                     ],
+                    approvers: Vec::new(),
                     unwrap_single: false,
                 },
             )
@@ -3048,6 +3438,7 @@ mod tests {
                         id: Some("tk-bridge-1".into()),
                         body: json!({ "title": "Office chairs", "done": false }),
                     }],
+                    approvers: Vec::new(),
                     unwrap_single: false,
                 },
             )
@@ -3067,6 +3458,7 @@ mod tests {
                         id: Some("tk-bridge-2".into()),
                         body: json!({ "title": "Monitor", "done": false }),
                     }],
+                    approvers: Vec::new(),
                     unwrap_single: false,
                 },
             )
@@ -3136,6 +3528,7 @@ mod tests {
                         id: Some("tk-self".into()),
                         body: json!({ "title": "Self", "done": false }),
                     }],
+                    approvers: Vec::new(),
                     unwrap_single: false,
                 },
             )
@@ -3162,6 +3555,7 @@ mod tests {
                         id: Some("tk-priv".into()),
                         body: json!({ "title": "Private", "done": false, "owner": "users/sam" }),
                     }],
+                    approvers: Vec::new(),
                     unwrap_single: false,
                 },
             )

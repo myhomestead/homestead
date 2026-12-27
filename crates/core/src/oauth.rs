@@ -843,11 +843,11 @@ impl Store {
         connection: &str,
         expected_refresh_hash: Option<&str>,
     ) -> std::result::Result<Tokens, OAuthError> {
-        let (app_id, scope): (String, String) = conn
+        let (app_id, person, scope): (String, String, String) = conn
             .query_row(
-                "SELECT app_id, scope FROM agent_connections WHERE id = ?1 AND revoke_time IS NULL",
+                "SELECT app_id, person, scope FROM agent_connections WHERE id = ?1 AND revoke_time IS NULL",
                 params![connection],
-                |r| Ok((r.get(0)?, r.get(1)?)),
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
             )
             .optional()?
             .ok_or_else(|| oauth("invalid_grant", "this connection has ended"))?;
@@ -883,7 +883,11 @@ impl Store {
                 "this connection has ended; connect the agent again",
             ));
         }
-        let principal = format!("apps/{app_id}");
+        let principal = if person.starts_with("users/") {
+            format!("apps/{app_id}@{person}")
+        } else {
+            format!("apps/{app_id}")
+        };
         let access = crate::auth::issue_kind(conn, "agent", &principal, Some(ACCESS_SECONDS))?;
         conn.execute(
             "UPDATE tokens SET connection = ?2 WHERE hash = ?1",

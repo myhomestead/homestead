@@ -396,6 +396,7 @@ async fn mcp_blobs_links_revisions_batch_get_dry_run_and_attenuate_token() {
                         require_proposal: Some("actor.is_agent".into()),
                         ..Default::default()
                     }),
+                    approve: None,
                     fields: field_pol,
                 }),
             },

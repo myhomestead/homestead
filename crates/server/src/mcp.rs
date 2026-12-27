@@ -1644,6 +1644,7 @@ pub(crate) async fn call_tool(
                             changes: vec![homestead_core::ProposalChange::SchemaCreate {
                                 spec: Box::new(spec),
                             }],
+                            approvers: Vec::new(),
                             unwrap_single: true,
                         },
                     )?;
@@ -1704,6 +1705,7 @@ pub(crate) async fn call_tool(
                                 name: name.to_string(),
                                 patch: args.clone(),
                             }],
+                            approvers: Vec::new(),
                             unwrap_single: true,
                         },
                     )?;
@@ -1738,6 +1740,7 @@ pub(crate) async fn call_tool(
                                 name: name.to_string(),
                                 force,
                             }],
+                            approvers: Vec::new(),
                             unwrap_single: true,
                         },
                     )?;
@@ -2095,6 +2098,16 @@ pub(crate) async fn call_tool(
                         .collect()
                 })
                 .unwrap_or_default();
+            let approvers: Vec<String> = args
+                .get("approvers")
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(Value::as_str)
+                        .map(str::to_string)
+                        .collect()
+                })
+                .unwrap_or_default();
             let changes_val = args
                 .get("changes")
                 .cloned()
@@ -2116,6 +2129,7 @@ pub(crate) async fn call_tool(
                     policy_reason: String::new(),
                     derived_from,
                     changes,
+                    approvers,
                     unwrap_single: false,
                 },
             )?;
@@ -2767,6 +2781,7 @@ pub(crate) async fn call_tool(
                         manifest: manifest_val,
                         options: opts,
                     }],
+                    approvers: Vec::new(),
                     unwrap_single: true,
                 },
             )?;

@@ -1330,7 +1330,8 @@ pub fn build_openapi_with_automation(
                 "summary": "List Proposals visible to the caller",
                 "tags": ["proposals"],
                 "parameters": [
-                    { "name": "status", "in": "query", "schema": { "type": "string", "enum": ["pending", "approved", "rejected", "cancelled", "expired"] } },
+                    { "name": "status", "in": "query", "schema": { "type": "string", "enum": ["pending", "needs_revision", "approved", "rejected", "cancelled", "expired"] } },
+                    { "name": "can_decide", "in": "query", "description": "When true, return only proposals the caller currently has authority to approve or reject.", "schema": { "type": "boolean" } },
                     { "name": "max_page_size", "in": "query", "schema": { "type": "integer", "minimum": 1, "maximum": 200 } }
                 ],
                 "responses": {
@@ -1364,6 +1365,7 @@ pub fn build_openapi_with_automation(
                                     "title": { "type": "string" },
                                     "reason": { "type": "string" },
                                     "derived_from": { "type": "array", "items": { "type": "string" } },
+                                    "approvers": { "type": "array", "items": { "type": "string" }, "description": "Optional routing hints (users/{id}, groups/{id}, superusers/{id}) exposed as proposal.approvers in policy.approve CEL." },
                                     "changes": { "type": "array", "items": { "$ref": "#/components/schemas/ProposalChange" }, "minItems": 1, "maxItems": 100 }
                                 },
                                 "required": ["changes"]

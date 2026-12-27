@@ -1015,6 +1015,7 @@ async fn create_type(
                     changes: vec![homestead_core::ProposalChange::SchemaCreate {
                         spec: Box::new(spec),
                     }],
+                    approvers: Vec::new(),
                     unwrap_single: true,
                 },
             )?;
@@ -1123,6 +1124,7 @@ async fn update_type(
                         name,
                         patch: body,
                     }],
+                    approvers: Vec::new(),
                     unwrap_single: true,
                 },
             )?;
@@ -1168,6 +1170,7 @@ async fn delete_type(
                         name,
                         force: q.force,
                     }],
+                    approvers: Vec::new(),
                     unwrap_single: true,
                 },
             )?;

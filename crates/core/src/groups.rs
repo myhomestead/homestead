@@ -279,30 +279,41 @@ impl Store {
 
     /// Returns true if `subject` (or any of its transitive groups) is a `manager` of `group_id`.
     pub fn is_group_manager(&self, subject: &str, group_id: &str) -> Result<bool> {
-        let gid = bare_group_id(group_id);
-        let mut subjects = self.resolve_groups(subject)?;
-        subjects.push(subject.to_string());
-        if subjects.iter().any(|g| g == "groups/admins") {
+        let conn = self.conn();
+        is_group_manager_conn(&conn, subject, group_id)
+    }
+}
+
+pub(crate) fn is_group_manager_conn(
+    conn: &Connection,
+    subject: &str,
+    group_id: &str,
+) -> Result<bool> {
+    let gid = bare_group_id(group_id);
+    let mut subjects = resolve_groups_conn(conn, subject)?;
+    subjects.push(subject.to_string());
+    if subjects.iter().any(|g| g == "groups/admins") {
+        return Ok(true);
+    }
+    let now = timefmt::now();
+    for s in &subjects {
+        let found: Option<i64> = conn
+            .query_row(
+                "SELECT 1 FROM group_members
+                 WHERE group_id = ?1 AND member = ?2 AND role = 'manager'
+                   AND (expire_time IS NULL OR expire_time > ?3)",
+                params![gid, s, now],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if found.is_some() {
             return Ok(true);
         }
-        let now = timefmt::now();
-        let conn = self.conn();
-        for s in &subjects {
-            let found: Option<i64> = conn
-                .query_row(
-                    "SELECT 1 FROM group_members
-                     WHERE group_id = ?1 AND member = ?2 AND role = 'manager'
-                       AND (expire_time IS NULL OR expire_time > ?3)",
-                    params![gid, s, now],
-                    |r| r.get(0),
-                )
-                .optional()?;
-            if found.is_some() {
-                return Ok(true);
-            }
-        }
-        Ok(false)
     }
+    Ok(false)
+}
+
+impl Store {
 
     pub fn create_group(&self, input: CreateGroupInput) -> Result<Group> {
         let id = bare_group_id(&input.id).to_string();

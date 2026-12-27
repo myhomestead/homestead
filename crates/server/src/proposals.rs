@@ -84,6 +84,7 @@ pub async fn operation_method(
 #[derive(Deserialize, Default)]
 pub struct ListProposalsQuery {
     status: Option<String>,
+    can_decide: Option<bool>,
     max_page_size: Option<i64>,
 }
 
@@ -92,9 +93,10 @@ pub async fn list_proposals(
     Auth(who): Auth,
     Query(q): Query<ListProposalsQuery>,
 ) -> ApiResult {
-    let results = hub.store.list_proposals(
+    let results = hub.store.list_proposals_filtered(
         &who,
         q.status.as_deref(),
+        q.can_decide.unwrap_or(false),
         q.max_page_size.unwrap_or(50),
     )?;
     ok_json(json!({ "results": results }))
@@ -108,6 +110,8 @@ struct CreateProposalBody {
     reason: String,
     #[serde(default)]
     derived_from: Vec<String>,
+    #[serde(default)]
+    approvers: Vec<String>,
     changes: Vec<ProposalChange>,
 }
 
@@ -147,6 +151,7 @@ pub async fn create_proposal(
             reason: req.reason,
             policy_reason: String::new(),
             derived_from: req.derived_from,
+            approvers: req.approvers,
             changes: req.changes,
             unwrap_single: false,
         },

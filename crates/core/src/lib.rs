@@ -87,8 +87,8 @@ pub use paths::{
     ParsedResourcePath, MAX_COLLECTION_DEPTH,
 };
 pub use policy::{
-    ActorContext, ActorKind, ClientKind, CollectionPolicy, Decision, DefaultPosture, FieldPolicy,
-    PolicyExplainResult, PolicyExplainStep, VerbPolicy,
+    ActorContext, ActorKind, ApprovePolicy, ClientKind, CollectionPolicy, Decision,
+    DefaultPosture, FieldPolicy, PolicyExplainResult, PolicyExplainStep, VerbPolicy,
 };
 pub use proposals::{
     AppliedChange, ApproveProposalOptions, CreateProposalInput, Proposal, ProposalChange,
