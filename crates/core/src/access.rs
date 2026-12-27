@@ -623,6 +623,69 @@ impl Store {
         let touched = touched_fields_for_write(verb, input);
 
         let conn = self.conn();
+        let mut guardrail_proposal_reason: Option<String> = None;
+        if actor.is_agent {
+            let outcome = crate::guardrails::check_agent_guardrails_conn(
+                &conn,
+                actor,
+                verb != RecordVerb::Read,
+                verb == RecordVerb::Delete,
+            )?;
+            match outcome {
+                crate::guardrails::GuardrailOutcome::Allow => {}
+                crate::guardrails::GuardrailOutcome::Paused(msg) => {
+                    if let Some(t) = trace.as_deref_mut() {
+                        t.push(PolicyExplainStep {
+                            layer: "agent_guardrails".into(),
+                            rule: msg.clone(),
+                            result: "deny".into(),
+                            field: None,
+                        });
+                        return Ok((Decision::deny(msg), None));
+                    }
+                    return Err(Error::Problem {
+                        status: 503,
+                        title: "Agents paused".into(),
+                        detail: msg,
+                        field_errors: None,
+                    });
+                }
+                crate::guardrails::GuardrailOutcome::RateLimited(msg) => {
+                    if let Some(t) = trace.as_deref_mut() {
+                        t.push(PolicyExplainStep {
+                            layer: "agent_guardrails".into(),
+                            rule: msg.clone(),
+                            result: "deny".into(),
+                            field: None,
+                        });
+                        return Ok((Decision::deny(msg), None));
+                    }
+                    return Err(Error::ResourceExhausted(msg));
+                }
+                crate::guardrails::GuardrailOutcome::Deny(msg) => {
+                    if let Some(t) = trace.as_deref_mut() {
+                        t.push(PolicyExplainStep {
+                            layer: "agent_guardrails".into(),
+                            rule: msg.clone(),
+                            result: "deny".into(),
+                            field: None,
+                        });
+                    }
+                    return Ok((Decision::deny(msg), None));
+                }
+                crate::guardrails::GuardrailOutcome::RequireProposal(msg) => {
+                    if let Some(t) = trace.as_deref_mut() {
+                        t.push(PolicyExplainStep {
+                            layer: "agent_guardrails".into(),
+                            rule: msg.clone(),
+                            result: "require_proposal".into(),
+                            field: None,
+                        });
+                    }
+                    guardrail_proposal_reason = Some(msg);
+                }
+            }
+        }
         let ref_resolver = make_ref_resolver(&conn);
         let base_ctx = PolicyEvalContext {
             actor,
@@ -823,6 +886,10 @@ impl Store {
             }
         }
 
+        if let Some(reason) = guardrail_proposal_reason {
+            decision = decision.combine(Decision::require_proposal(reason));
+        }
+
         let restricted_read_fields = if !allowed_without_grant {
             grant_eval.allowed_fields
         } else {
@@ -938,6 +1005,65 @@ impl Store {
         let compiled = self.compiled_policy(target_collection)?;
 
         let conn = self.conn();
+        let mut guardrail_proposal_reason: Option<String> = None;
+        if actor.is_agent {
+            let outcome =
+                crate::guardrails::check_agent_guardrails_conn(&conn, actor, true, false)?;
+            match outcome {
+                crate::guardrails::GuardrailOutcome::Allow => {}
+                crate::guardrails::GuardrailOutcome::Paused(msg) => {
+                    if let Some(t) = trace.as_deref_mut() {
+                        t.push(PolicyExplainStep {
+                            layer: "agent_guardrails".into(),
+                            rule: msg.clone(),
+                            result: "deny".into(),
+                            field: None,
+                        });
+                        return Ok(Decision::deny(msg));
+                    }
+                    return Err(Error::Problem {
+                        status: 503,
+                        title: "Agents paused".into(),
+                        detail: msg,
+                        field_errors: None,
+                    });
+                }
+                crate::guardrails::GuardrailOutcome::RateLimited(msg) => {
+                    if let Some(t) = trace.as_deref_mut() {
+                        t.push(PolicyExplainStep {
+                            layer: "agent_guardrails".into(),
+                            rule: msg.clone(),
+                            result: "deny".into(),
+                            field: None,
+                        });
+                        return Ok(Decision::deny(msg));
+                    }
+                    return Err(Error::ResourceExhausted(msg));
+                }
+                crate::guardrails::GuardrailOutcome::Deny(msg) => {
+                    if let Some(t) = trace.as_deref_mut() {
+                        t.push(PolicyExplainStep {
+                            layer: "agent_guardrails".into(),
+                            rule: msg.clone(),
+                            result: "deny".into(),
+                            field: None,
+                        });
+                    }
+                    return Ok(Decision::deny(msg));
+                }
+                crate::guardrails::GuardrailOutcome::RequireProposal(msg) => {
+                    if let Some(t) = trace.as_deref_mut() {
+                        t.push(PolicyExplainStep {
+                            layer: "agent_guardrails".into(),
+                            rule: msg.clone(),
+                            result: "require_proposal".into(),
+                            field: None,
+                        });
+                    }
+                    guardrail_proposal_reason = Some(msg);
+                }
+            }
+        }
         let ref_resolver = make_ref_resolver(&conn);
         let base_ctx = PolicyEvalContext {
             actor,
@@ -1093,6 +1219,10 @@ impl Store {
             let field_dec =
                 evaluate_compiled_field_writes(comp, &touched, &full_ctx, trace);
             decision = decision.combine(field_dec);
+        }
+
+        if let Some(reason) = guardrail_proposal_reason {
+            decision = decision.combine(Decision::require_proposal(reason));
         }
 
         Ok(decision)

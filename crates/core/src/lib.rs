@@ -20,6 +20,7 @@ pub mod feed;
 pub mod filter;
 pub mod grants;
 pub mod groups;
+pub mod guardrails;
 pub mod hooks;
 pub mod ids;
 pub mod manifest;
@@ -60,6 +61,10 @@ pub use device_flow::{
 pub use error::{Error, Result};
 pub use grants::{CreateGrantInput, Grant, GrantEffect};
 pub use groups::{AddGroupMemberInput, CreateGroupInput, Group, GroupMember};
+pub use guardrails::{
+    AgentGuardrails, AgentMode, AgentWriteLimits, GuardrailOutcome, LimitAction,
+    SetAgentWriteLimitsInput,
+};
 pub use hooks::{
     next_cron_time, validate_cron_expr, Action, ActionScope, ActionSummary, AiHandlerConfig,
     AiHandlerMode, BeforeHookDecision, CreateActionInput, CreateHookInput, CreateScheduleInput,
@@ -87,7 +92,7 @@ pub use policy::{
 };
 pub use proposals::{
     AppliedChange, ApproveProposalOptions, CreateProposalInput, Proposal, ProposalChange,
-    ProposalDetail,
+    ProposalComment, ProposalDetail, ReviseProposalInput,
 };
 pub use schema::{users_collection, validate_collection_spec, Collection, Field, Kind};
 pub use search::SearchHit;

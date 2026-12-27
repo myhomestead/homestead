@@ -311,6 +311,12 @@ pub fn list_with_actor(
     collection: &str,
     mut params: ListParams,
 ) -> Result<ListResult> {
+    if let Some(a) = actor_override {
+        hub.store.enforce_agent_not_paused(a)?;
+    } else {
+        let a = hub.store.actor_context(who)?;
+        hub.store.enforce_agent_not_paused(&a)?;
+    }
     check_app_scope(who, collection, RecordVerb::Read)?;
     let coll = hub.store.collection(collection)?;
     // Validate parent query against collection nesting and enforce parent visibility on concrete parents.

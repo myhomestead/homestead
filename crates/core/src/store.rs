@@ -296,6 +296,7 @@ pub(crate) fn ensure_schema(conn: &Connection) -> Result<()> {
     conn.execute_batch(crate::proposals::SCHEMA)?;
     conn.execute_batch(crate::groups::SCHEMA)?;
     conn.execute_batch(crate::grants::SCHEMA)?;
+    conn.execute_batch(crate::guardrails::SCHEMA)?;
     conn.execute_batch(crate::hooks::SCHEMA)?;
     conn.execute_batch(crate::manifest::SCHEMA)?;
     migrate_records_for_nesting(conn)?;
@@ -318,6 +319,9 @@ pub(crate) fn ensure_schema(conn: &Connection) -> Result<()> {
         ("apps", "client_kind", "TEXT NOT NULL DEFAULT 'app'"),
         ("hooks", "ai_config_json", "TEXT"),
         ("actions", "ai_config_json", "TEXT"),
+        ("proposals", "undo_log_json", "TEXT"),
+        ("proposals", "undone_by", "TEXT"),
+        ("proposals", "undone_time", "TEXT"),
     ] {
         add_column(conn, table, column, decl)?;
     }
@@ -2026,7 +2030,7 @@ impl Store {
 
 /// Computes a JSON Merge Patch (RFC 7396) transforming `current` into `target`,
 /// explicitly nulling out keys that must be removed.
-fn diff_merge_patch(
+pub(crate) fn diff_merge_patch(
     current: &Map<String, Value>,
     target: &Map<String, Value>,
 ) -> Map<String, Value> {

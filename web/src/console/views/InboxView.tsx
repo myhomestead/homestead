@@ -9,7 +9,9 @@ import {
   ExternalLink,
   Inbox,
   Link2,
+  MessageSquare,
   RefreshCw,
+  RotateCcw,
   Trash2,
   X,
 } from "lucide-react";
@@ -27,7 +29,16 @@ import { Label } from "@/components/ui/label";
 import { Skeleton } from "@/components/ui/skeleton";
 import { Textarea } from "@/components/ui/textarea";
 
-type StatusFilter = "pending" | "approved" | "rejected" | "all";
+type StatusFilter = "pending" | "needs_revision" | "approved" | "rejected" | "all";
+
+interface ProposalComment {
+  id: string;
+  proposal_id: string;
+  author: string;
+  kind: string;
+  body: string;
+  create_time: string;
+}
 
 interface ProposalSummary {
   path: string;
@@ -45,6 +56,9 @@ interface ProposalSummary {
   decided_by?: string;
   decision_note?: string;
   edited_by_approver: boolean;
+  can_undo?: boolean;
+  undone_by?: string;
+  undone_time?: string;
   create_time: string;
   update_time: string;
   expire_time: string;
@@ -52,12 +66,15 @@ interface ProposalSummary {
 
 interface ProposalDetail extends ProposalSummary {
   current_snapshots: Record<string, Record<string, any>>;
+  comments?: ProposalComment[];
 }
 
 function statusVariant(status: string): "default" | "secondary" | "destructive" | "outline" {
   switch (status) {
     case "pending":
       return "default";
+    case "needs_revision":
+      return "outline";
     case "approved":
       return "secondary";
     case "rejected":
@@ -335,6 +352,46 @@ export function InboxView() {
     }
   };
 
+  const handleRequestChanges = async (p: ProposalSummary) => {
+    const note = notes[p.id]?.trim();
+    if (!note) {
+      toast.error("Enter a reviewer note explaining what the agent should revise.");
+      return;
+    }
+    setBusyId(p.id);
+    try {
+      await api("POST", `proposals/${encodeURIComponent(p.id)}:requestChanges`, { note });
+      toast.success(`Requested changes on "${p.title}"`);
+      setNotes((prev) => ({ ...prev, [p.id]: "" }));
+      await Promise.all([load(), loadDetail(p.id), refreshBadges()]);
+    } catch (err: any) {
+      toast.error(err?.message || "Could not request changes");
+    } finally {
+      setBusyId(null);
+    }
+  };
+
+  const handleUndo = async (p: ProposalSummary) => {
+    setBusyId(p.id);
+    try {
+      const res = await api<any>("POST", `proposals/${encodeURIComponent(p.id)}:undo`, {});
+      const u = res?.undo;
+      toast.success(
+        `Undid "${p.title}" (${u?.restored ?? 0} restored, ${u?.deleted ?? 0} deleted)`,
+      );
+      await Promise.all([load(), loadDetail(p.id), refreshTypes()]);
+    } catch (err: any) {
+      toast.error(err?.message || "Could not undo proposal");
+    } finally {
+      setBusyId(null);
+    }
+  };
+
+  const filterLabel = (st: StatusFilter) => {
+    if (st === "needs_revision") return "Needs Revision";
+    return st.charAt(0).toUpperCase() + st.slice(1);
+  };
+
   return (
     <div className="space-y-6">
       <PageHeader
@@ -349,7 +406,7 @@ export function InboxView() {
       />
 
       <div className="flex flex-wrap gap-1.5">
-        {(["pending", "approved", "rejected", "all"] as StatusFilter[]).map((st) => (
+        {(["pending", "needs_revision", "approved", "rejected", "all"] as StatusFilter[]).map((st) => (
           <Button
             key={st}
             type="button"
@@ -360,7 +417,7 @@ export function InboxView() {
               setFilter(st);
             }}
           >
-            {st.charAt(0).toUpperCase() + st.slice(1)}
+            {filterLabel(st)}
           </Button>
         ))}
       </div>
@@ -373,7 +430,7 @@ export function InboxView() {
       ) : proposals.length === 0 ? (
         <EmptyState
           icon={<Inbox className="size-8 text-muted-foreground" />}
-          title={filter === "all" ? "No proposals" : `No ${filter} proposals`}
+          title={filter === "all" ? "No proposals" : `No ${filterLabel(filter).toLowerCase()} proposals`}
           detail={
             filter === "pending"
               ? "Changes that need your approval will appear here."
@@ -386,6 +443,7 @@ export function InboxView() {
             const open = expandedId === p.id;
             const detail = details[p.id];
             const snapshots = detail?.current_snapshots || {};
+            const comments = detail?.comments || [];
             const isPending = p.status === "pending";
             const isEditing = editingId === p.id;
             const busy = busyId === p.id;
@@ -411,6 +469,11 @@ export function InboxView() {
                           <Badge variant={statusVariant(p.status)} className="text-[11px]">
                             {p.status}
                           </Badge>
+                          {p.undone_time && (
+                            <Badge variant="outline" className="text-[11px]">
+                              undone
+                            </Badge>
+                          )}
                           <Badge variant="outline" className="gap-1 font-mono text-[11px] font-normal">
                             <Bot className="size-3" />
                             {p.proposed_by}
@@ -468,11 +531,34 @@ export function InboxView() {
                       ))}
                     </div>
 
+                    {comments.length > 0 && (
+                      <div className="space-y-2 rounded-lg border border-border bg-muted/20 p-3">
+                        <div className="flex items-center gap-1.5 text-xs font-medium text-muted-foreground">
+                          <MessageSquare className="size-3.5" />
+                          Review Thread ({comments.length})
+                        </div>
+                        <div className="space-y-2">
+                          {comments.map((c) => (
+                            <div key={c.id} className="rounded-md bg-background p-2.5 text-xs">
+                              <div className="flex flex-wrap items-center gap-2 text-muted-foreground">
+                                <span className="font-mono font-medium text-foreground">{c.author}</span>
+                                <Badge variant="outline" className="text-[10px]">
+                                  {c.kind}
+                                </Badge>
+                                <span className="ml-auto">{when(c.create_time)}</span>
+                              </div>
+                              <p className="mt-1 text-foreground">{c.body}</p>
+                            </div>
+                          ))}
+                        </div>
+                      </div>
+                    )}
+
                     {isPending && (
                       <div className="space-y-3 pt-1">
                         <div className="flex flex-wrap items-center justify-between gap-2">
                           <Label htmlFor={`note-${p.id}`} className="text-xs">
-                            Reviewer note (optional)
+                            Reviewer note (optional for approve/reject, required for Request Changes)
                           </Label>
                           <Button
                             type="button"
@@ -487,7 +573,7 @@ export function InboxView() {
                         </div>
                         <Input
                           id={`note-${p.id}`}
-                          placeholder="Add a note"
+                          placeholder="Add a note or revision instructions"
                           value={notes[p.id] || ""}
                           onChange={(e) => setNotes((prev) => ({ ...prev, [p.id]: e.target.value }))}
                           className="h-8 text-xs"
@@ -527,6 +613,16 @@ export function InboxView() {
                           <Button
                             type="button"
                             size="sm"
+                            variant="secondary"
+                            disabled={busy}
+                            onClick={() => handleRequestChanges(p)}
+                          >
+                            <MessageSquare className="mr-1.5 size-3.5" />
+                            Request Changes
+                          </Button>
+                          <Button
+                            type="button"
+                            size="sm"
                             variant="outline"
                             disabled={busy}
                             onClick={() => handleReject(p)}
@@ -546,6 +642,24 @@ export function InboxView() {
                         {p.decided_by && <span>Decided by {p.decided_by}</span>}
                         {p.edited_by_approver && <Badge variant="outline">Edited before approve</Badge>}
                         {p.decision_note && <span>· &ldquo;{p.decision_note}&rdquo;</span>}
+                        {p.undone_time && (
+                          <span>
+                            · Undone by {p.undone_by} {when(p.undone_time)}
+                          </span>
+                        )}
+                        {p.status === "approved" && p.can_undo && !p.undone_time && (
+                          <Button
+                            type="button"
+                            size="sm"
+                            variant="outline"
+                            className="h-7 text-xs"
+                            disabled={busy}
+                            onClick={() => handleUndo(p)}
+                          >
+                            <RotateCcw className="mr-1.5 size-3" />
+                            Undo changes
+                          </Button>
+                        )}
                         <span className="ml-auto font-mono text-[11px]">{p.operation}</span>
                       </div>
                     )}

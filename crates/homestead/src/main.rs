@@ -65,11 +65,14 @@ Lifecycle Hooks, Actions & Workers:
   homestead invocation get <id>
   homestead invocation replay <id>
 
-Proposals:
-  homestead proposal list [--status <pending|approved|rejected|cancelled|expired>] [--limit <n>] [--json]
+Proposals & Guardrails:
+  homestead proposal list [--status <pending|needs_revision|approved|rejected|cancelled|expired>] [--limit <n>] [--json]
   homestead proposal get <id> [--json]
   homestead proposal approve <id> [--note <text>] [--force] [--json]
   homestead proposal reject <id> [--reason <text>] [--json]
+  homestead proposal request-changes <id> --note <text> [--json]
+  homestead proposal undo <id> [--json]
+  homestead guardrails [get | set --mode active|propose_only|read_only|paused | limits <app-id> [--max-writes-per-hour <n>] [--max-deletes-per-day <n>] [--on-limit deny|require_proposal]] [--json]
 
 Backups & Info:
   homestead backup [now | list | verify [--recovery-key <key>]]
@@ -187,6 +190,16 @@ async fn main() {
                     | "--resource"
                     | "--actor"
                     | "--cel"
+                    | "--cron"
+                    | "--action"
+                    | "--ai-prompt"
+                    | "--ai-tier"
+                    | "--ai-mode"
+                    | "--ai-target-collection"
+                    | "--ai-schema"
+                    | "--max-writes-per-hour"
+                    | "--max-deletes-per-day"
+                    | "--on-limit"
             ) {
                 skip = true;
                 continue;
@@ -1406,7 +1419,134 @@ async fn main() {
                         );
                     }
                 }
+                Some("request-changes") => {
+                    let raw = positional.get(2).unwrap_or_else(|| {
+                        fail("usage: homestead proposal request-changes <id> --note <text> [--json]")
+                    });
+                    let id = normalize_id(raw);
+                    let note = flag("--note")
+                        .unwrap_or_else(|| fail("--note <text> is required for request-changes"));
+                    let res = c
+                        .call(
+                            "POST",
+                            &format!("v1/proposals/{id}:requestChanges"),
+                            Some(&json!({ "note": note })),
+                        )
+                        .unwrap_or_else(|e| fail(e));
+                    if has("--json") {
+                        println!("{}", serde_json::to_string_pretty(&res).unwrap_or_default());
+                    } else {
+                        let prop = &res["proposal"];
+                        println!(
+                            "Requested changes on {} (status={})",
+                            prop["path"].as_str().unwrap_or(&format!("proposals/{id}")),
+                            prop["status"].as_str().unwrap_or("needs_revision")
+                        );
+                    }
+                }
+                Some("undo") => {
+                    let raw = positional.get(2).unwrap_or_else(|| {
+                        fail("usage: homestead proposal undo <id> [--json]")
+                    });
+                    let id = normalize_id(raw);
+                    let res = c
+                        .call("POST", &format!("v1/proposals/{id}:undo"), Some(&json!({})))
+                        .unwrap_or_else(|e| fail(e));
+                    if has("--json") {
+                        println!("{}", serde_json::to_string_pretty(&res).unwrap_or_default());
+                    } else {
+                        let undo = &res["undo"];
+                        println!(
+                            "Undid proposals/{id} (restored={}, deleted={})",
+                            undo["restored"].as_u64().unwrap_or(0),
+                            undo["deleted"].as_u64().unwrap_or(0)
+                        );
+                    }
+                }
                 Some(other) => fail(format!("unknown proposal subcommand \"{other}\"")),
+            }
+        }
+        "guardrails" => {
+            let c = client();
+            match positional.get(1).map(|s| s.as_str()) {
+                None | Some("get") => {
+                    let res = c
+                        .call("GET", "v1/homestead/agent-guardrails", None)
+                        .unwrap_or_else(|e| fail(e));
+                    if has("--json") {
+                        println!("{}", serde_json::to_string_pretty(&res).unwrap_or_default());
+                    } else {
+                        println!(
+                            "agent_mode={}",
+                            res["agent_mode"].as_str().unwrap_or("active")
+                        );
+                        if let Some(limits) = res["write_limits"].as_array() {
+                            for l in limits {
+                                println!(
+                                    "  apps/{}\twrites/hr={}\tdeletes/day={}\ton_limit={}",
+                                    l["app_id"].as_str().unwrap_or(""),
+                                    l["max_writes_per_hour"]
+                                        .as_i64()
+                                        .map(|n| n.to_string())
+                                        .unwrap_or_else(|| "-".into()),
+                                    l["max_deletes_per_day"]
+                                        .as_i64()
+                                        .map(|n| n.to_string())
+                                        .unwrap_or_else(|| "-".into()),
+                                    l["on_limit"].as_str().unwrap_or("require_proposal"),
+                                );
+                            }
+                        }
+                    }
+                }
+                Some("set") => {
+                    let mode = flag("--mode").unwrap_or_else(|| {
+                        fail("usage: homestead guardrails set --mode active|propose_only|read_only|paused")
+                    });
+                    let res = c
+                        .call(
+                            "PATCH",
+                            "v1/homestead/agent-guardrails",
+                            Some(&json!({ "agent_mode": mode })),
+                        )
+                        .unwrap_or_else(|e| fail(e));
+                    println!("{}", serde_json::to_string_pretty(&res).unwrap_or_default());
+                }
+                Some("limits") => {
+                    let app_id = positional.get(2).unwrap_or_else(|| {
+                        fail("usage: homestead guardrails limits <app-id> [--max-writes-per-hour <n>] [--max-deletes-per-day <n>] [--on-limit deny|require_proposal]")
+                    });
+                    let app_id = app_id.strip_prefix("apps/").unwrap_or(app_id);
+                    let mut body = json!({});
+                    if let Some(w) = flag("--max-writes-per-hour") {
+                        let n: i64 = w
+                            .parse()
+                            .unwrap_or_else(|_| fail("--max-writes-per-hour must be an integer"));
+                        body["max_writes_per_hour"] = json!(n);
+                    }
+                    if let Some(d) = flag("--max-deletes-per-day") {
+                        let n: i64 = d
+                            .parse()
+                            .unwrap_or_else(|_| fail("--max-deletes-per-day must be an integer"));
+                        body["max_deletes_per_day"] = json!(n);
+                    }
+                    if let Some(ol) = flag("--on-limit") {
+                        body["on_limit"] = json!(ol);
+                    }
+                    let res = if body.as_object().is_some_and(|o| o.is_empty()) {
+                        c.call("GET", &format!("v1/apps/{app_id}/guardrails"), None)
+                            .unwrap_or_else(|e| fail(e))
+                    } else {
+                        c.call(
+                            "PATCH",
+                            &format!("v1/apps/{app_id}/guardrails"),
+                            Some(&body),
+                        )
+                        .unwrap_or_else(|e| fail(e))
+                    };
+                    println!("{}", serde_json::to_string_pretty(&res).unwrap_or_default());
+                }
+                Some(other) => fail(format!("unknown guardrails subcommand \"{other}\"")),
             }
         }
         "backup" => {

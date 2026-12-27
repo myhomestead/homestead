@@ -120,6 +120,25 @@ pub async fn create_proposal(
     let req: CreateProposalBody = serde_json::from_value(val)
         .map_err(|e| ApiError(Error::invalid(format!("proposal body isn't valid: {e}"))))?;
     let actor = hub.store.actor_context(&who)?;
+    if actor.is_agent {
+        let mode = hub.store.agent_mode()?;
+        match mode {
+            homestead_core::AgentMode::Paused => {
+                return Err(ApiError(Error::Problem {
+                    status: 503,
+                    title: "Agents paused".into(),
+                    detail: "all agent access is currently paused by an administrator".into(),
+                    field_errors: None,
+                }));
+            }
+            homestead_core::AgentMode::ReadOnly => {
+                return Err(ApiError(Error::PermissionDenied(
+                    "global agent guardrails are set to read_only".into(),
+                )));
+            }
+            _ => {}
+        }
+    }
     let (prop, op) = hub.store.create_proposal(
         &who,
         &actor,
@@ -152,6 +171,12 @@ struct RejectBody {
     reason: Option<String>,
 }
 
+#[derive(Deserialize, Default)]
+struct RequestChangesBody {
+    #[serde(default, alias = "reason")]
+    note: String,
+}
+
 pub async fn proposal_method(
     State(hub): State<AppState>,
     Auth(who): Auth,
@@ -160,10 +185,14 @@ pub async fn proposal_method(
 ) -> ApiResult {
     let Some((id, method)) = id_method.split_once(':') else {
         return Err(ApiError(Error::invalid(format!(
-            "POST proposals/{id_method} needs a method, such as :approve or :reject"
+            "POST proposals/{id_method} needs a method, such as :approve, :reject, :requestChanges, :revise, or :undo"
         ))));
     };
-    let val = parse_json(&body)?;
+    let val = if body.is_empty() {
+        json!({})
+    } else {
+        parse_json(&body)?
+    };
     match method {
         "approve" => {
             let opts: ApproveProposalOptions = serde_json::from_value(val).map_err(|e| {
@@ -204,6 +233,63 @@ pub async fn proposal_method(
             ok_json(json!({
                 "proposal": prop,
                 "operation": op,
+            }))
+        }
+        "requestChanges" => {
+            let req: RequestChangesBody = serde_json::from_value(val).map_err(|e| {
+                ApiError(Error::invalid(format!(
+                    "requestChanges body isn't valid: {e}"
+                )))
+            })?;
+            let (prop, op) = hub.store.request_proposal_changes(&who, id, &req.note)?;
+            let _ = hub
+                .store
+                .log_auth(&who.path(), "proposal.request_changes", &prop.path);
+            ok_json(json!({
+                "proposal": prop,
+                "operation": op,
+            }))
+        }
+        "revise" => {
+            let req: homestead_core::ReviseProposalInput =
+                serde_json::from_value(val).map_err(|e| {
+                    ApiError(Error::invalid(format!("revise body isn't valid: {e}")))
+                })?;
+            let actor = hub.store.actor_context(&who)?;
+            if actor.is_agent {
+                match hub.store.agent_mode()? {
+                    homestead_core::AgentMode::Paused => {
+                        return Err(ApiError(Error::Problem {
+                            status: 503,
+                            title: "Agents paused".into(),
+                            detail: "all agent access is currently paused by an administrator"
+                                .into(),
+                            field_errors: None,
+                        }));
+                    }
+                    homestead_core::AgentMode::ReadOnly => {
+                        return Err(ApiError(Error::PermissionDenied(
+                            "global agent guardrails are set to read_only".into(),
+                        )));
+                    }
+                    _ => {}
+                }
+            }
+            let (prop, op) = hub.store.revise_proposal(&who, &actor, id, req)?;
+            let _ = hub
+                .store
+                .log_auth(&who.path(), "proposal.revise", &prop.path);
+            ok_json(json!({
+                "proposal": prop,
+                "operation": op,
+            }))
+        }
+        "undo" => {
+            let (prop, report) = hub.store.undo_proposal(&who, id)?;
+            let _ = hub.store.log_auth(&who.path(), "proposal.undo", &prop.path);
+            ok_json(json!({
+                "proposal": prop,
+                "undo": report,
             }))
         }
         other => Err(ApiError(Error::NotFound(format!(

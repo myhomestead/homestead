@@ -232,6 +232,8 @@ pub struct AgentManifest {
     pub cel_constraint: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ai_policy: Option<AgentAiPolicyManifest>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub write_limits: Option<crate::guardrails::SetAgentWriteLimitsInput>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -757,6 +759,7 @@ fn agent_hash(
     groups: &[String],
     cel_constraint: Option<&str>,
     ai_policy: Option<&AgentAiPolicyManifest>,
+    write_limits: Option<&crate::guardrails::SetAgentWriteLimitsInput>,
 ) -> String {
     let mut sorted_scopes = scopes.to_vec();
     sorted_scopes.sort();
@@ -772,6 +775,9 @@ fn agent_hash(
     }
     if let Some(cel) = cel_constraint.map(str::trim).filter(|s| !s.is_empty()) {
         obj.insert("cel_constraint".into(), json!(cel));
+    }
+    if let Some(wl) = write_limits {
+        obj.insert("write_limits".into(), json!(wl));
     }
     canonical_hash(&Value::Object(obj))
 }
@@ -1718,6 +1724,7 @@ impl Store {
                 &spec.groups,
                 spec.cel_constraint.as_deref(),
                 spec.ai_policy.as_ref(),
+                spec.write_limits.as_ref(),
             );
             match self.app(id) {
                 Err(Error::NotFound(_)) => items.push(PlanItem {
@@ -1753,6 +1760,13 @@ impl Store {
                     } else {
                         None
                     };
+                    let live_wl = self.get_agent_write_limits(id)?.map(|wl| {
+                        crate::guardrails::SetAgentWriteLimitsInput {
+                            max_writes_per_hour: wl.max_writes_per_hour,
+                            max_deletes_per_day: wl.max_deletes_per_day,
+                            on_limit: Some(wl.on_limit),
+                        }
+                    });
                     let live_groups = self.direct_groups_for_member(&format!("apps/{id}"))?;
                     let live_h = agent_hash(
                         &live.display_name,
@@ -1761,6 +1775,7 @@ impl Store {
                         &live_groups,
                         spec.cel_constraint.as_deref(),
                         live_ai_spec.as_ref(),
+                        live_wl.as_ref(),
                     );
                     if live_h == desired_h {
                         items.push(PlanItem {
@@ -2571,6 +2586,11 @@ impl Store {
             } else if !is_new {
                 self.set_app_ai_policy(id, Some(false), Some(None), Some(None))?;
             }
+            if let Some(wl) = &spec.write_limits {
+                self.set_agent_write_limits(id, wl.clone())?;
+            } else if !is_new {
+                self.delete_agent_write_limits(id)?;
+            }
             // Reconcile group memberships for this app/agent.
             let desired_groups: HashSet<String> =
                 normalize_group_ids(&spec.groups).into_iter().collect();
@@ -2595,6 +2615,7 @@ impl Store {
                         &spec.groups,
                         spec.cel_constraint.as_deref(),
                         spec.ai_policy.as_ref(),
+                        spec.write_limits.as_ref(),
                     ),
                     orphaned: false,
                 },
@@ -3170,6 +3191,13 @@ impl Store {
                 None
             };
             let agent_groups = self.direct_groups_for_member(&format!("apps/{}", a.id))?;
+            let write_limits = self.get_agent_write_limits(&a.id)?.map(|wl| {
+                crate::guardrails::SetAgentWriteLimitsInput {
+                    max_writes_per_hour: wl.max_writes_per_hour,
+                    max_deletes_per_day: wl.max_deletes_per_day,
+                    on_limit: Some(wl.on_limit),
+                }
+            });
             agents.insert(
                 a.id,
                 AgentManifest {
@@ -3179,6 +3207,7 @@ impl Store {
                     groups: agent_groups,
                     cel_constraint: None,
                     ai_policy,
+                    write_limits,
                 },
             );
         }

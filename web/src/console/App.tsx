@@ -16,6 +16,7 @@ import { InboxView } from "./views/InboxView";
 import { AccessView } from "./views/AccessView";
 import { UsersAuthView } from "./views/UsersAuthView";
 import { AutomationView } from "./views/AutomationView";
+import { ActivityView } from "./views/ActivityView";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Button } from "@/components/ui/button";
 import { Skeleton } from "@/components/ui/skeleton";
@@ -207,6 +208,8 @@ function ConsoleRouter() {
     content = <TokensView />;
   } else if (path === "/inbox") {
     content = <InboxView />;
+  } else if (path === "/activity") {
+    content = <ActivityView />;
   } else if (path === "/access") {
     content = <AccessView />;
   } else if (path === "/automation") {

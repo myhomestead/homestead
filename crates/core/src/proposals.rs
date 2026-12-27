@@ -13,14 +13,15 @@ use serde_json::{json, Map, Value};
 
 use crate::access::RecordVerb;
 use crate::operations::{
-    complete_operation_on_tx, insert_operation_on_tx, problem_error, Operation,
+    complete_operation_on_tx, insert_operation_on_tx, problem_error,
+    update_operation_metadata_on_tx, Operation,
 };
 use crate::policy::{ActorContext, Decision};
 use crate::schema::Collection;
 use crate::store::{
-    collection_for_conn, create_in_parent_on_tx, delete_collection_on_tx, get_row_by_path,
-    link_on_tx, register_collection_on_tx, set_deleted_by_path_on_tx, unlink_on_tx,
-    update_by_path_on_tx, update_collection_on_tx, Resource, Store,
+    collection_for_conn, create_in_parent_on_tx, delete_collection_on_tx, diff_merge_patch,
+    get_row_by_path, link_on_tx, register_collection_on_tx, set_deleted_by_path_on_tx,
+    unlink_on_tx, update_by_path_on_tx, update_collection_on_tx, Resource, Store, UndoReport,
 };
 use crate::{ids, timefmt, Access, Error, Principal, Result};
 
@@ -44,12 +45,26 @@ CREATE TABLE IF NOT EXISTS proposals (
     decided_by         TEXT,
     decision_note      TEXT,
     edited_by_approver INTEGER NOT NULL DEFAULT 0,
+    undo_log_json      TEXT,
+    undone_by          TEXT,
+    undone_time        TEXT,
     create_time        TEXT NOT NULL,
     update_time        TEXT NOT NULL,
     expire_time        TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS proposals_by_status ON proposals (status, create_time DESC);
 CREATE INDEX IF NOT EXISTS proposals_by_proposer ON proposals (proposed_by, status);
+
+CREATE TABLE IF NOT EXISTS proposal_comments (
+    id          TEXT PRIMARY KEY,
+    proposal_id TEXT NOT NULL,
+    author      TEXT NOT NULL,
+    kind        TEXT NOT NULL DEFAULT 'comment',
+    body        TEXT NOT NULL,
+    create_time TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS proposal_comments_by_proposal
+    ON proposal_comments (proposal_id, create_time ASC, id ASC);
 "#;
 
 /// One atomic mutation inside a `Proposal`.
@@ -124,6 +139,49 @@ pub enum ProposalChange {
     },
 }
 
+/// A comment or review-loop event attached to a `Proposal`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ProposalComment {
+    pub id: String,
+    pub proposal_id: String,
+    pub author: String,
+    /// `"comment" | "request_changes" | "revision" | "undo"`.
+    pub kind: String,
+    pub body: String,
+    pub create_time: String,
+}
+
+/// Internal undo entry recorded atomically when a proposal is approved.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case")]
+enum ProposalUndoEntry {
+    DeleteCreated {
+        path: String,
+    },
+    RestoreRecord {
+        path: String,
+        prior_data: Map<String, Value>,
+        prior_owner: String,
+        prior_deleted: bool,
+    },
+    UndeleteRecord {
+        path: String,
+    },
+    DeleteUndeleted {
+        path: String,
+    },
+    UnlinkCreated {
+        from_path: String,
+        relation: String,
+        to_path: String,
+    },
+    RelinkDeleted {
+        from_path: String,
+        relation: String,
+        to_path: String,
+    },
+}
+
 /// A staged Proposal resource (`proposals/{id}`).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Proposal {
@@ -146,18 +204,26 @@ pub struct Proposal {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub decision_note: Option<String>,
     pub edited_by_approver: bool,
+    #[serde(default)]
+    pub can_undo: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub undone_by: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub undone_time: Option<String>,
     pub create_time: String,
     pub update_time: String,
     pub expire_time: String,
 }
 
 /// Detailed view returned by `GET /v1/proposals/{id}` including live snapshots
-/// for targeted records so UIs can render exact before/after diffs.
+/// for targeted records and the review comment thread.
 #[derive(Debug, Clone, Serialize)]
 pub struct ProposalDetail {
     #[serde(flatten)]
     pub proposal: Proposal,
     pub current_snapshots: Map<String, Value>,
+    #[serde(default)]
+    pub comments: Vec<ProposalComment>,
 }
 
 /// Input for creating a proposal + linked AEP-151 operation.
@@ -172,6 +238,18 @@ pub struct CreateProposalInput {
     /// the completed `Operation.response` unwraps `results[0]` directly so
     /// `hs.<coll>.create(..., { wait: true })` resolves to the created resource.
     pub unwrap_single: bool,
+}
+
+/// Input for revising a proposal (`POST /v1/proposals/{id}:revise`).
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct ReviseProposalInput {
+    pub changes: Vec<ProposalChange>,
+    #[serde(default)]
+    pub title: Option<String>,
+    #[serde(default)]
+    pub reason: Option<String>,
+    #[serde(default)]
+    pub note: Option<String>,
 }
 
 /// Options accepted by `POST /v1/proposals/{id}:approve`.
@@ -481,18 +559,33 @@ pub(crate) fn append_proposal_change_by_id(
     append_proposal_change(tx, &prop, actor, revision, change_op, now)
 }
 
+const PROPOSAL_SELECT: &str = "SELECT id, operation_id, status, title, reason, policy_reason, derived_from,
+        changes, proposed_by, acting_person, target_owner, decided_by,
+        decision_note, edited_by_approver, create_time, update_time, expire_time,
+        undo_log_json, undone_by, undone_time
+ FROM proposals";
+
 fn row_to_proposal(r: &rusqlite::Row<'_>) -> rusqlite::Result<Proposal> {
     let id: String = r.get(0)?;
     let operation_id: String = r.get(1)?;
+    let status: String = r.get(2)?;
     let derived_s: String = r.get(6)?;
     let changes_s: String = r.get(7)?;
     let edited: i64 = r.get(13)?;
+    let undo_log_s: Option<String> = r.get(17)?;
+    let undone_by: Option<String> = r.get(18)?;
+    let undone_time: Option<String> = r.get(19)?;
+    let has_undo_entries = undo_log_s
+        .as_deref()
+        .and_then(|s| serde_json::from_str::<Vec<ProposalUndoEntry>>(s).ok())
+        .is_some_and(|v| !v.is_empty());
+    let can_undo = status == "approved" && undone_time.is_none() && has_undo_entries;
     Ok(Proposal {
         path: format!("proposals/{id}"),
         id,
         operation: format!("operations/{operation_id}"),
         operation_id,
-        status: r.get(2)?,
+        status,
         title: r.get(3)?,
         reason: r.get(4)?,
         policy_reason: r.get(5)?,
@@ -504,6 +597,9 @@ fn row_to_proposal(r: &rusqlite::Row<'_>) -> rusqlite::Result<Proposal> {
         decided_by: r.get(11)?,
         decision_note: r.get(12)?,
         edited_by_approver: edited != 0,
+        can_undo,
+        undone_by,
+        undone_time,
         create_time: r.get(14)?,
         update_time: r.get(15)?,
         expire_time: r.get(16)?,
@@ -516,15 +612,67 @@ pub(crate) fn get_proposal_row_conn(conn: &Connection, id: &str) -> Result<Propo
 
 fn get_proposal_row(conn: &Connection, id: &str) -> Result<Proposal> {
     conn.query_row(
-        "SELECT id, operation_id, status, title, reason, policy_reason, derived_from,
-                changes, proposed_by, acting_person, target_owner, decided_by,
-                decision_note, edited_by_approver, create_time, update_time, expire_time
-         FROM proposals WHERE id = ?1",
+        &format!("{PROPOSAL_SELECT} WHERE id = ?1"),
         params![id],
         row_to_proposal,
     )
     .optional()?
     .ok_or_else(|| Error::NotFound(format!("proposals/{id} not found")))
+}
+
+fn list_proposal_comments_conn(conn: &Connection, proposal_id: &str) -> Result<Vec<ProposalComment>> {
+    let mut stmt = conn.prepare(
+        "SELECT id, proposal_id, author, kind, body, create_time
+         FROM proposal_comments
+         WHERE proposal_id = ?1
+         ORDER BY create_time ASC, id ASC",
+    )?;
+    let rows = stmt
+        .query_map(params![proposal_id], |r| {
+            Ok(ProposalComment {
+                id: r.get(0)?,
+                proposal_id: r.get(1)?,
+                author: r.get(2)?,
+                kind: r.get(3)?,
+                body: r.get(4)?,
+                create_time: r.get(5)?,
+            })
+        })?
+        .collect::<std::result::Result<Vec<_>, _>>()?;
+    Ok(rows)
+}
+
+fn insert_proposal_comment_on_tx(
+    tx: &Connection,
+    proposal_id: &str,
+    author: &str,
+    kind: &str,
+    body: &str,
+    now: &str,
+) -> Result<ProposalComment> {
+    let id = ids::generate("pc");
+    tx.execute(
+        "INSERT INTO proposal_comments (id, proposal_id, author, kind, body, create_time)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+        params![id, proposal_id, author, kind, body, now],
+    )?;
+    Ok(ProposalComment {
+        id,
+        proposal_id: proposal_id.to_string(),
+        author: author.to_string(),
+        kind: kind.to_string(),
+        body: body.to_string(),
+        create_time: now.to_string(),
+    })
+}
+
+fn next_proposal_change_revision(tx: &Connection, prop_id: &str) -> i64 {
+    tx.query_row(
+        "SELECT COALESCE(MAX(revision), 1) + 1 FROM changes WHERE collection = 'proposals' AND id = ?1",
+        params![prop_id],
+        |r| r.get(0),
+    )
+    .unwrap_or(2)
 }
 
 fn merge_schema_patch(existing: &Collection, patch: &Value) -> Result<Collection> {
@@ -575,7 +723,7 @@ impl Store {
         let expired: Vec<(String, String)> = {
             let mut stmt = tx.prepare(
                 "SELECT id, operation_id FROM proposals
-                 WHERE status = 'pending' AND expire_time <= ?1",
+                 WHERE status IN ('pending', 'needs_revision') AND expire_time <= ?1",
             )?;
             let rows = stmt
                 .query_map(params![now], |r| Ok((r.get(0)?, r.get(1)?)))?
@@ -595,7 +743,8 @@ impl Store {
                 "UPDATE proposals SET status = 'expired', update_time = ?2 WHERE id = ?1",
                 params![prop_id, now],
             )?;
-            append_proposal_change_by_id(&tx, prop_id, "system", 2, "update", &now)?;
+            let rev = next_proposal_change_revision(&tx, prop_id);
+            append_proposal_change_by_id(&tx, prop_id, "system", rev, "update", &now)?;
             let _ = complete_operation_on_tx(&tx, op_id, None, Some(&err), &now)?;
         }
         tx.commit()?;
@@ -624,9 +773,10 @@ impl Store {
         }
         let _ = self.sweep_expired_proposals();
 
-        // Enforce runaway-agent cap: max 50 pending proposals per proposed_by principal.
+        // Enforce runaway-agent cap: max 50 open proposals per proposed_by principal.
         let pending_count: i64 = self.conn().query_row(
-            "SELECT COUNT(*) FROM proposals WHERE proposed_by = ?1 AND status = 'pending'",
+            "SELECT COUNT(*) FROM proposals
+             WHERE proposed_by = ?1 AND status IN ('pending', 'needs_revision')",
             params![actor.path],
             |r| r.get(0),
         )?;
@@ -637,10 +787,104 @@ impl Store {
             )));
         }
 
-        // Validate every change, check policy (Deny rejects immediately), capture base_etags,
-        // and verify single target_owner boundary.
-        let mut normalized_changes = Vec::with_capacity(input.changes.len());
-        let mut created_owners: Vec<Option<String>> = vec![None; input.changes.len()];
+        let (normalized_changes, final_owner, collected_policy_reasons) =
+            self.validate_and_normalize_proposal_changes(who, actor, input.changes)?;
+
+        let title = if input.title.trim().is_empty() {
+            auto_title(&normalized_changes)
+        } else {
+            input.title.trim().to_string()
+        };
+        let policy_reason = if !input.policy_reason.trim().is_empty() {
+            input.policy_reason.trim().to_string()
+        } else if !collected_policy_reasons.is_empty() {
+            collected_policy_reasons.join("; ")
+        } else {
+            "explicit proposal".to_string()
+        };
+
+        let prop_id = ids::generate("pr");
+        let op_id = ids::generate("op");
+        let now_dt = Utc::now();
+        let now = now_dt.format("%Y-%m-%dT%H:%M:%SZ").to_string();
+        let expire_time = (now_dt + Duration::days(DEFAULT_TTL_DAYS))
+            .format("%Y-%m-%dT%H:%M:%SZ")
+            .to_string();
+
+        let derived_json = serde_json::to_string(&input.derived_from)
+            .map_err(|e| Error::Internal(format!("can't serialize derived_from: {e}")))?;
+        let changes_json = serde_json::to_string(&normalized_changes)
+            .map_err(|e| Error::Internal(format!("can't serialize changes: {e}")))?;
+
+        let op_meta = json!({
+            "kind": "proposal_approval",
+            "proposal": format!("proposals/{prop_id}"),
+            "status": "pending",
+            "actor": actor.path,
+            "reason": policy_reason,
+            "title": title,
+            "unwrap_single": input.unwrap_single,
+            "create_time": now,
+            "update_time": now,
+        });
+
+        let mut conn = self.conn();
+        let tx = conn.transaction()?;
+        tx.execute(
+            "INSERT INTO proposals (
+                id, operation_id, status, title, reason, policy_reason, derived_from,
+                changes, proposed_by, acting_person, target_owner, decided_by,
+                decision_note, edited_by_approver, create_time, update_time, expire_time
+             ) VALUES (?1, ?2, 'pending', ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, NULL, NULL, 0, ?11, ?11, ?12)",
+            params![
+                prop_id,
+                op_id,
+                title,
+                input.reason.trim(),
+                policy_reason,
+                derived_json,
+                changes_json,
+                actor.path,
+                actor.person,
+                final_owner,
+                now,
+                expire_time
+            ],
+        )?;
+        let op = insert_operation_on_tx(
+            &tx,
+            &op_id,
+            "proposal_approval",
+            &actor.path,
+            &op_meta,
+            Some(&prop_id),
+            &now,
+        )?;
+        let prop = get_proposal_row(&tx, &prop_id)?;
+        append_proposal_change(&tx, &prop, &actor.path, 1, "create", &now)?;
+        let proposal_outbox = crate::hooks::enqueue_proposal_hooks_on_tx(
+            &tx,
+            crate::hooks::HookEvent::AfterProposalCreate,
+            &prop,
+            actor,
+        )?;
+        tx.commit()?;
+        drop(conn);
+        self.notify_latest_change();
+        if !proposal_outbox.is_empty() {
+            self.notify_outbox_invocations(&proposal_outbox);
+        }
+        Ok((prop, op))
+    }
+
+    fn validate_and_normalize_proposal_changes(
+        &self,
+        who: &Principal,
+        actor: &ActorContext,
+        raw_changes: Vec<ProposalChange>,
+    ) -> Result<(Vec<ProposalChange>, String, Vec<String>)> {
+        let mut normalized_changes = Vec::with_capacity(raw_changes.len());
+        let mut created_owners: Vec<Option<String>> = vec![None; raw_changes.len()];
         let mut target_owner: Option<String> = None;
         let mut collected_policy_reasons: Vec<String> = Vec::new();
         let mut pending_schema_creates: Vec<String> = Vec::new();
@@ -658,8 +902,8 @@ impl Store {
             }
         };
 
-        let input_len = input.changes.len();
-        for (idx, change) in input.changes.into_iter().enumerate() {
+        let input_len = raw_changes.len();
+        for (idx, change) in raw_changes.into_iter().enumerate() {
             match change {
                 ProposalChange::RecordCreate {
                     collection,
@@ -1143,90 +1387,7 @@ impl Store {
         }
 
         let final_owner = target_owner.unwrap_or_else(|| "household".into());
-        let title = if input.title.trim().is_empty() {
-            auto_title(&normalized_changes)
-        } else {
-            input.title.trim().to_string()
-        };
-        let policy_reason = if !input.policy_reason.trim().is_empty() {
-            input.policy_reason.trim().to_string()
-        } else if !collected_policy_reasons.is_empty() {
-            collected_policy_reasons.join("; ")
-        } else {
-            "explicit proposal".to_string()
-        };
-
-        let prop_id = ids::generate("pr");
-        let op_id = ids::generate("op");
-        let now_dt = Utc::now();
-        let now = now_dt.format("%Y-%m-%dT%H:%M:%SZ").to_string();
-        let expire_time = (now_dt + Duration::days(DEFAULT_TTL_DAYS))
-            .format("%Y-%m-%dT%H:%M:%SZ")
-            .to_string();
-
-        let derived_json = serde_json::to_string(&input.derived_from)
-            .map_err(|e| Error::Internal(format!("can't serialize derived_from: {e}")))?;
-        let changes_json = serde_json::to_string(&normalized_changes)
-            .map_err(|e| Error::Internal(format!("can't serialize changes: {e}")))?;
-
-        let op_meta = json!({
-            "kind": "proposal_approval",
-            "proposal": format!("proposals/{prop_id}"),
-            "actor": actor.path,
-            "reason": policy_reason,
-            "title": title,
-            "unwrap_single": input.unwrap_single,
-            "create_time": now,
-            "update_time": now,
-        });
-
-        let mut conn = self.conn();
-        let tx = conn.transaction()?;
-        tx.execute(
-            "INSERT INTO proposals (
-                id, operation_id, status, title, reason, policy_reason, derived_from,
-                changes, proposed_by, acting_person, target_owner, decided_by,
-                decision_note, edited_by_approver, create_time, update_time, expire_time
-             ) VALUES (?1, ?2, 'pending', ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, NULL, NULL, 0, ?11, ?11, ?12)",
-            params![
-                prop_id,
-                op_id,
-                title,
-                input.reason.trim(),
-                policy_reason,
-                derived_json,
-                changes_json,
-                actor.path,
-                actor.person,
-                final_owner,
-                now,
-                expire_time
-            ],
-        )?;
-        let op = insert_operation_on_tx(
-            &tx,
-            &op_id,
-            "proposal_approval",
-            &actor.path,
-            &op_meta,
-            Some(&prop_id),
-            &now,
-        )?;
-        let prop = get_proposal_row(&tx, &prop_id)?;
-        append_proposal_change(&tx, &prop, &actor.path, 1, "create", &now)?;
-        let proposal_outbox = crate::hooks::enqueue_proposal_hooks_on_tx(
-            &tx,
-            crate::hooks::HookEvent::AfterProposalCreate,
-            &prop,
-            actor,
-        )?;
-        tx.commit()?;
-        drop(conn);
-        self.notify_latest_change();
-        if !proposal_outbox.is_empty() {
-            self.notify_outbox_invocations(&proposal_outbox);
-        }
-        Ok((prop, op))
+        Ok((normalized_changes, final_owner, collected_policy_reasons))
     }
 
     fn check_link_endpoint_for_proposal(
@@ -1316,12 +1477,7 @@ impl Store {
         let _ = self.sweep_expired_proposals();
         let limit = limit.clamp(1, 200);
         let conn = self.conn();
-        let mut sql = String::from(
-            "SELECT id, operation_id, status, title, reason, policy_reason, derived_from,
-                    changes, proposed_by, acting_person, target_owner, decided_by,
-                    decision_note, edited_by_approver, create_time, update_time, expire_time
-             FROM proposals WHERE 1=1",
-        );
+        let mut sql = format!("{PROPOSAL_SELECT} WHERE 1=1");
         let mut params_vec: Vec<rusqlite::types::Value> = Vec::new();
         if let Some(st) = status.map(str::trim).filter(|s| !s.is_empty()) {
             sql.push_str(" AND status = ?");
@@ -1347,7 +1503,8 @@ impl Store {
         Ok(list.len() as i64)
     }
 
-    /// Fetches a single proposal plus live current snapshots of any targeted existing records.
+    /// Fetches a single proposal plus live current snapshots of any targeted existing records
+    /// and its review comment thread.
     pub fn get_proposal_detail(&self, who: &Principal, raw_id: &str) -> Result<ProposalDetail> {
         let _ = self.sweep_expired_proposals();
         let id = raw_id.strip_prefix("proposals/").unwrap_or(raw_id);
@@ -1356,6 +1513,7 @@ impl Store {
         if !can_view_proposal(who, &proposal) {
             return Err(Error::NotFound(format!("proposals/{id} not found")));
         }
+        let comments = list_proposal_comments_conn(&conn, id)?;
         let mut snapshots = Map::new();
         for ch in &proposal.changes {
             let path = match ch {
@@ -1375,6 +1533,7 @@ impl Store {
         Ok(ProposalDetail {
             proposal,
             current_snapshots: snapshots,
+            comments,
         })
     }
 
@@ -1506,6 +1665,7 @@ impl Store {
         let mut created_paths: Vec<Option<String>> = vec![None; changes_to_apply.len()];
         let mut results_json: Vec<Value> = Vec::with_capacity(changes_to_apply.len());
         let mut applied: Vec<AppliedChange> = Vec::with_capacity(changes_to_apply.len());
+        let mut undo_entries: Vec<ProposalUndoEntry> = Vec::new();
         let mut blobs_to_unlink: Vec<String> = Vec::new();
         let mut enqueued_outbox: Vec<crate::hooks::Invocation> = Vec::new();
         let mut deferred_op_completion = false;
@@ -1553,7 +1713,11 @@ impl Store {
                         None,
                         &outbox_ctx,
                     )?);
-                    created_paths[idx] = Some(res.path());
+                    let created_path = res.path();
+                    undo_entries.push(ProposalUndoEntry::DeleteCreated {
+                        path: created_path.clone(),
+                    });
+                    created_paths[idx] = Some(created_path);
                     results_json.push(res.to_json());
                     applied.push(AppliedChange::Record {
                         op: "create",
@@ -1566,7 +1730,8 @@ impl Store {
                     base_etag,
                 } => {
                     let (coll, full_path) = parse_record_path_parts(path)?;
-                    let before_snap = get_row_by_path(&tx, &full_path).ok().map(|r| r.to_json());
+                    let before_rec = get_row_by_path(&tx, &full_path).ok();
+                    let before_snap = before_rec.as_ref().map(|r| r.to_json());
                     let resolved_patch = resolve_refs_in_value(patch, &created_paths, idx)?;
                     let changed_fields: Vec<String> = resolved_patch
                         .as_object()
@@ -1581,6 +1746,14 @@ impl Store {
                         actor_str,
                         person_opt,
                     )?;
+                    if let Some(prev) = before_rec {
+                        undo_entries.push(ProposalUndoEntry::RestoreRecord {
+                            path: full_path.clone(),
+                            prior_data: prev.data,
+                            prior_owner: prev.owner,
+                            prior_deleted: prev.delete_time.is_some(),
+                        });
+                    }
                     let outbox_ctx = crate::hooks::OutboxEventContext::from_actor(
                         approver_actor.clone(),
                         changed_fields,
@@ -1610,6 +1783,9 @@ impl Store {
                     let res = set_deleted_by_path_on_tx(
                         &tx, &full_path, if_match, actor_str, person_opt, true, *force,
                     )?;
+                    undo_entries.push(ProposalUndoEntry::UndeleteRecord {
+                        path: full_path.clone(),
+                    });
                     let outbox_ctx = crate::hooks::OutboxEventContext::from_actor(
                         approver_actor.clone(),
                         Vec::new(),
@@ -1634,6 +1810,9 @@ impl Store {
                     let res = set_deleted_by_path_on_tx(
                         &tx, &full_path, if_match, actor_str, person_opt, false, false,
                     )?;
+                    undo_entries.push(ProposalUndoEntry::DeleteUndeleted {
+                        path: full_path.clone(),
+                    });
                     results_json.push(res.to_json());
                     applied.push(AppliedChange::Record {
                         op: "create",
@@ -1648,6 +1827,11 @@ impl Store {
                     let from = resolve_path_ref(from_path, &created_paths, idx)?;
                     let to = resolve_path_ref(to_path, &created_paths, idx)?;
                     link_on_tx(&tx, &from, relation, &to, actor_str)?;
+                    undo_entries.push(ProposalUndoEntry::UnlinkCreated {
+                        from_path: from.clone(),
+                        relation: relation.clone(),
+                        to_path: to.clone(),
+                    });
                     results_json.push(json!({
                         "from_path": from,
                         "relation": relation,
@@ -1663,6 +1847,11 @@ impl Store {
                     let from = resolve_path_ref(from_path, &created_paths, idx)?;
                     let to = resolve_path_ref(to_path, &created_paths, idx)?;
                     unlink_on_tx(&tx, &from, relation, &to)?;
+                    undo_entries.push(ProposalUndoEntry::RelinkDeleted {
+                        from_path: from.clone(),
+                        relation: relation.clone(),
+                        to_path: to.clone(),
+                    });
                     results_json.push(json!({
                         "deleted": true,
                         "from_path": from,
@@ -1770,6 +1959,15 @@ impl Store {
             json!({ "results": results_json })
         };
 
+        let undo_log_json = if undo_entries.is_empty() {
+            None
+        } else {
+            Some(
+                serde_json::to_string(&undo_entries)
+                    .map_err(|e| Error::Internal(format!("can't serialize undo log: {e}")))?,
+            )
+        };
+
         tx.execute(
             "UPDATE proposals
              SET status = 'approved',
@@ -1777,7 +1975,8 @@ impl Store {
                  decided_by = ?3,
                  decision_note = ?4,
                  edited_by_approver = ?5,
-                 update_time = ?6
+                 undo_log_json = ?6,
+                 update_time = ?7
              WHERE id = ?1",
             params![
                 id,
@@ -1785,6 +1984,7 @@ impl Store {
                 approver,
                 opts.note.as_deref().map(str::trim),
                 if edited { 1 } else { 0 },
+                undo_log_json,
                 now
             ],
         )?;
@@ -1801,7 +2001,8 @@ impl Store {
             )?
         };
         let updated_prop = get_proposal_row(&tx, id)?;
-        append_proposal_change(&tx, &updated_prop, &approver, 2, "update", &now)?;
+        let rev = next_proposal_change_revision(&tx, id);
+        append_proposal_change(&tx, &updated_prop, &approver, rev, "update", &now)?;
         enqueued_outbox.extend(crate::hooks::enqueue_proposal_hooks_on_tx(
             &tx,
             crate::hooks::HookEvent::AfterProposalDecide,
@@ -1828,7 +2029,7 @@ impl Store {
         Ok((updated_prop, op, applied))
     }
 
-    /// Rejects a pending proposal and completes its linked AEP-151 Operation with a `403` error.
+    /// Rejects a pending or `needs_revision` proposal and completes its linked AEP-151 Operation with a `403` error.
     /// Hard-blocked for agent tokens and apps without explicit `proposals:decide` scope.
     pub fn reject_proposal(
         &self,
@@ -1842,7 +2043,7 @@ impl Store {
         let tx = conn.transaction()?;
         let proposal = get_proposal_row(&tx, id)?;
         let decider = require_approval_authority_conn(&tx, who, &proposal)?;
-        if proposal.status != "pending" {
+        if proposal.status != "pending" && proposal.status != "needs_revision" {
             return Err(Error::FailedPrecondition(format!(
                 "proposals/{id} is already {}",
                 proposal.status
@@ -1863,7 +2064,8 @@ impl Store {
         let err = problem_error(403, "Proposal rejected", clean_reason);
         let op = complete_operation_on_tx(&tx, &proposal.operation_id, None, Some(&err), &now)?;
         let updated_prop = get_proposal_row(&tx, id)?;
-        append_proposal_change(&tx, &updated_prop, &decider, 2, "update", &now)?;
+        let rev = next_proposal_change_revision(&tx, id);
+        append_proposal_change(&tx, &updated_prop, &decider, rev, "update", &now)?;
         let decider_actor = ActorContext::from_principal(who, false);
         let proposal_outbox = crate::hooks::enqueue_proposal_hooks_on_tx(
             &tx,
@@ -1878,6 +2080,328 @@ impl Store {
             self.notify_outbox_invocations(&proposal_outbox);
         }
         Ok((updated_prop, op))
+    }
+
+    /// Transitions a `pending` proposal to `needs_revision` with reviewer feedback, keeping
+    /// the linked AEP-151 Operation open (`done: false`) and waking up SSE subscribers on both
+    /// `proposals/{id}` and `operations/{id}`.
+    pub fn request_proposal_changes(
+        &self,
+        who: &Principal,
+        raw_id: &str,
+        note: &str,
+    ) -> Result<(Proposal, Operation)> {
+        let clean_note = note.trim();
+        if clean_note.is_empty() {
+            return Err(Error::invalid(
+                "requestChanges requires a non-empty `note` explaining what to revise",
+            ));
+        }
+        let _ = self.sweep_expired_proposals();
+        let id = raw_id.strip_prefix("proposals/").unwrap_or(raw_id);
+        let mut conn = self.conn();
+        let tx = conn.transaction()?;
+        let proposal = get_proposal_row(&tx, id)?;
+        let reviewer = require_approval_authority_conn(&tx, who, &proposal)?;
+        if proposal.status != "pending" && proposal.status != "needs_revision" {
+            return Err(Error::FailedPrecondition(format!(
+                "proposals/{id} is already {}",
+                proposal.status
+            )));
+        }
+
+        let now = timefmt::now();
+        tx.execute(
+            "UPDATE proposals
+             SET status = 'needs_revision', decision_note = ?2, update_time = ?3
+             WHERE id = ?1",
+            params![id, clean_note, now],
+        )?;
+        insert_proposal_comment_on_tx(&tx, id, &reviewer, "request_changes", clean_note, &now)?;
+        let op = update_operation_metadata_on_tx(
+            &tx,
+            &proposal.operation_id,
+            &[
+                ("status", json!("needs_revision")),
+                ("revision_note", json!(clean_note)),
+                ("reviewer", json!(reviewer)),
+            ],
+            &now,
+        )?;
+        let updated_prop = get_proposal_row(&tx, id)?;
+        let rev = next_proposal_change_revision(&tx, id);
+        append_proposal_change(&tx, &updated_prop, &reviewer, rev, "update", &now)?;
+        tx.commit()?;
+        drop(conn);
+        self.notify_latest_change();
+        Ok((updated_prop, op))
+    }
+
+    /// Revises a `needs_revision` (or `pending`) proposal with updated changes, returning it
+    /// to `pending` status for human re-review. Only the original proposer or a superuser may revise.
+    pub fn revise_proposal(
+        &self,
+        who: &Principal,
+        actor: &ActorContext,
+        raw_id: &str,
+        input: ReviseProposalInput,
+    ) -> Result<(Proposal, Operation)> {
+        if input.changes.is_empty() {
+            return Err(Error::invalid("revised proposal must contain at least one change"));
+        }
+        if input.changes.len() > MAX_CHANGES_PER_PROPOSAL {
+            return Err(Error::invalid(format!(
+                "proposal supports at most {MAX_CHANGES_PER_PROPOSAL} changes"
+            )));
+        }
+        let _ = self.sweep_expired_proposals();
+        let id = raw_id.strip_prefix("proposals/").unwrap_or(raw_id);
+
+        // Verify ownership and status before running policy checks.
+        let existing = {
+            let conn = self.conn();
+            let p = get_proposal_row(&conn, id)?;
+            let is_proposer = p.proposed_by == who.path() || p.proposed_by == actor.path;
+            let is_su = matches!(who, Principal::Superuser { .. });
+            if !is_proposer && !is_su {
+                return Err(Error::PermissionDenied(format!(
+                    "only the original proposer ({}) or a superuser can revise proposals/{id}",
+                    p.proposed_by
+                )));
+            }
+            if p.status != "needs_revision" && p.status != "pending" {
+                return Err(Error::FailedPrecondition(format!(
+                    "proposals/{id} is {} and cannot be revised",
+                    p.status
+                )));
+            }
+            p
+        };
+
+        let (normalized_changes, final_owner, _policy_reasons) =
+            self.validate_and_normalize_proposal_changes(who, actor, input.changes)?;
+        if final_owner != existing.target_owner {
+            return Err(Error::invalid(format!(
+                "revised proposal cannot change target owner from \"{}\" to \"{final_owner}\"",
+                existing.target_owner
+            )));
+        }
+
+        let new_title = input
+            .title
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| existing.title.clone());
+        let new_reason = input
+            .reason
+            .as_deref()
+            .map(str::trim)
+            .map(str::to_string)
+            .unwrap_or_else(|| existing.reason.clone());
+        let changes_json = serde_json::to_string(&normalized_changes)
+            .map_err(|e| Error::Internal(format!("can't serialize revised changes: {e}")))?;
+
+        let now = timefmt::now();
+        let mut conn = self.conn();
+        let tx = conn.transaction()?;
+        let current = get_proposal_row(&tx, id)?;
+        if current.status != "needs_revision" && current.status != "pending" {
+            return Err(Error::FailedPrecondition(format!(
+                "proposals/{id} is {} and cannot be revised",
+                current.status
+            )));
+        }
+        tx.execute(
+            "UPDATE proposals
+             SET status = 'pending',
+                 title = ?2,
+                 reason = ?3,
+                 changes = ?4,
+                 update_time = ?5
+             WHERE id = ?1",
+            params![id, new_title, new_reason, changes_json, now],
+        )?;
+        let comment_body = input
+            .note
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("Submitted revised proposal");
+        insert_proposal_comment_on_tx(&tx, id, &actor.path, "revision", comment_body, &now)?;
+        let op = update_operation_metadata_on_tx(
+            &tx,
+            &current.operation_id,
+            &[
+                ("status", json!("pending")),
+                ("revision_note", Value::Null),
+                ("title", json!(new_title)),
+            ],
+            &now,
+        )?;
+        let updated_prop = get_proposal_row(&tx, id)?;
+        let rev = next_proposal_change_revision(&tx, id);
+        append_proposal_change(&tx, &updated_prop, &actor.path, rev, "update", &now)?;
+        tx.commit()?;
+        drop(conn);
+        self.notify_latest_change();
+        Ok((updated_prop, op))
+    }
+
+    /// Reverts all record and link mutations applied by an approved proposal inside one
+    /// atomic SQLite transaction (1-click per-proposal Undo).
+    pub fn undo_proposal(&self, who: &Principal, raw_id: &str) -> Result<(Proposal, UndoReport)> {
+        let id = raw_id.strip_prefix("proposals/").unwrap_or(raw_id);
+        let mut conn = self.conn();
+        let tx = conn.transaction()?;
+        let proposal = get_proposal_row(&tx, id)?;
+        let actor = require_approval_authority_conn(&tx, who, &proposal)?;
+        if proposal.status != "approved" {
+            return Err(Error::FailedPrecondition(format!(
+                "only approved proposals can be undone (proposals/{id} is {})",
+                proposal.status
+            )));
+        }
+        if proposal.undone_time.is_some() {
+            return Err(Error::FailedPrecondition(format!(
+                "proposals/{id} has already been undone"
+            )));
+        }
+        let undo_raw: Option<String> = tx.query_row(
+            "SELECT undo_log_json FROM proposals WHERE id = ?1",
+            params![id],
+            |r| r.get(0),
+        )?;
+        let entries: Vec<ProposalUndoEntry> = undo_raw
+            .as_deref()
+            .and_then(|s| serde_json::from_str(s).ok())
+            .unwrap_or_default();
+        if entries.is_empty() {
+            return Err(Error::FailedPrecondition(format!(
+                "proposals/{id} has no reversible record or link changes"
+            )));
+        }
+
+        let mut report = UndoReport {
+            restored: 0,
+            deleted: 0,
+            records: Vec::new(),
+        };
+        let person_opt = Some(actor.as_str());
+
+        for entry in entries.into_iter().rev() {
+            match entry {
+                ProposalUndoEntry::DeleteCreated { path }
+                | ProposalUndoEntry::DeleteUndeleted { path } => {
+                    if let Ok(cur) = get_row_by_path(&tx, &path) {
+                        if cur.delete_time.is_none() {
+                            let _ = set_deleted_by_path_on_tx(
+                                &tx, &path, None, &actor, person_opt, true, false,
+                            )?;
+                            report.deleted += 1;
+                            report.records.push(path);
+                        }
+                    }
+                }
+                ProposalUndoEntry::UndeleteRecord { path } => {
+                    if let Ok(cur) = get_row_by_path(&tx, &path) {
+                        if cur.delete_time.is_some() {
+                            let _ = set_deleted_by_path_on_tx(
+                                &tx, &path, None, &actor, person_opt, false, false,
+                            )?;
+                            report.restored += 1;
+                            report.records.push(path);
+                        }
+                    }
+                }
+                ProposalUndoEntry::RestoreRecord {
+                    path,
+                    prior_data,
+                    prior_owner,
+                    prior_deleted,
+                } => {
+                    if let Ok(cur) = get_row_by_path(&tx, &path) {
+                        if prior_deleted {
+                            if cur.delete_time.is_none() {
+                                let _ = set_deleted_by_path_on_tx(
+                                    &tx, &path, None, &actor, person_opt, true, false,
+                                )?;
+                                report.deleted += 1;
+                                report.records.push(path);
+                            }
+                        } else {
+                            let mut changed = false;
+                            if cur.delete_time.is_some() {
+                                let _ = set_deleted_by_path_on_tx(
+                                    &tx, &path, None, &actor, person_opt, false, false,
+                                )?;
+                                changed = true;
+                            }
+                            let mut patch = diff_merge_patch(&cur.data, &prior_data);
+                            if cur.owner != prior_owner {
+                                patch.insert("owner".into(), Value::String(prior_owner));
+                            }
+                            if !patch.is_empty() {
+                                let _ = update_by_path_on_tx(
+                                    &tx,
+                                    &path,
+                                    Value::Object(patch),
+                                    None,
+                                    &actor,
+                                    person_opt,
+                                )?;
+                                changed = true;
+                            }
+                            if changed {
+                                report.restored += 1;
+                                report.records.push(path);
+                            }
+                        }
+                    }
+                }
+                ProposalUndoEntry::UnlinkCreated {
+                    from_path,
+                    relation,
+                    to_path,
+                } => {
+                    let _ = unlink_on_tx(&tx, &from_path, &relation, &to_path);
+                }
+                ProposalUndoEntry::RelinkDeleted {
+                    from_path,
+                    relation,
+                    to_path,
+                } => {
+                    let _ = link_on_tx(&tx, &from_path, &relation, &to_path, &actor);
+                }
+            }
+        }
+
+        let now = timefmt::now();
+        tx.execute(
+            "UPDATE proposals
+             SET undone_by = ?2, undone_time = ?3, update_time = ?3
+             WHERE id = ?1",
+            params![id, actor, now],
+        )?;
+        insert_proposal_comment_on_tx(
+            &tx,
+            id,
+            &actor,
+            "undo",
+            &format!(
+                "Undid proposal changes ({} restored, {} deleted)",
+                report.restored, report.deleted
+            ),
+            &now,
+        )?;
+        let updated_prop = get_proposal_row(&tx, id)?;
+        let rev = next_proposal_change_revision(&tx, id);
+        append_proposal_change(&tx, &updated_prop, &actor, rev, "update", &now)?;
+        tx.commit()?;
+        drop(conn);
+        self.notify_latest_change();
+        Ok((updated_prop, report))
     }
 }
 
