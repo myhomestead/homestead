@@ -3516,6 +3516,8 @@ function buildClientCore({
       list: async (opts = {}) => {
         const q = new URLSearchParams();
         if (opts && opts.status) q.set("status", String(opts.status));
+        if (opts && typeof opts.can_decide === "boolean") q.set("can_decide", String(opts.can_decide));
+        else if (opts && typeof opts.canDecide === "boolean") q.set("can_decide", String(opts.canDecide));
         if (opts && typeof opts.max_page_size === "number") q.set("max_page_size", String(opts.max_page_size));
         else if (opts && typeof opts.maxPageSize === "number") q.set("max_page_size", String(opts.maxPageSize));
         const qs = q.toString();
@@ -3527,6 +3529,12 @@ function buildClientCore({
         maybeWaitOperation(await request("POST", "proposals", input), opts),
       approve: (path, opts = {}) => request("POST", `${proposalPath(path)}:approve`, opts || {}),
       reject: (path, opts = {}) => request("POST", `${proposalPath(path)}:reject`, opts || {}),
+      requestChanges: (path, noteOrOpts = {}) => {
+        const body = typeof noteOrOpts === "string" ? { note: noteOrOpts } : (noteOrOpts || {});
+        return request("POST", `${proposalPath(path)}:requestChanges`, body);
+      },
+      revise: (path, input = {}) => request("POST", `${proposalPath(path)}:revise`, input || {}),
+      undo: (path) => request("POST", `${proposalPath(path)}:undo`, {}),
     },
     groups: {
       list: async () => {

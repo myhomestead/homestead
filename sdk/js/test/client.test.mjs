@@ -584,6 +584,12 @@ test("AEP-151 operations, proposals, Option B 202 return, isOperation, and { wai
       );
     }
     if (method === "GET" && u.pathname === "/v1/proposals") {
+      if (u.searchParams.get("can_decide") === "true") {
+        return new Response(
+          JSON.stringify({ results: [{ path: "proposals/pr-batch", id: "pr-batch", status: "pending", approvers: ["users/bob"] }] }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
       return new Response(
         JSON.stringify({ results: [{ path: "proposals/pr-batch", id: "pr-batch", status: "pending" }] }),
         { status: 200, headers: { "content-type": "application/json" } },
@@ -598,6 +604,25 @@ test("AEP-151 operations, proposals, Option B 202 return, isOperation, and { wai
     if (method === "POST" && u.pathname === "/v1/proposals/pr-batch:reject") {
       return new Response(
         JSON.stringify({ proposal: { path: "proposals/pr-batch", status: "rejected" }, operation: { path: "operations/op-batch", done: true } }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      );
+    }
+    if (method === "POST" && u.pathname === "/v1/proposals/pr-batch:requestChanges") {
+      const body = JSON.parse(init.body || "{}");
+      return new Response(
+        JSON.stringify({ proposal: { path: "proposals/pr-batch", status: "needs_revision", decision_note: body.note }, operation: { path: "operations/op-batch", done: false } }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      );
+    }
+    if (method === "POST" && u.pathname === "/v1/proposals/pr-batch:revise") {
+      return new Response(
+        JSON.stringify({ proposal: { path: "proposals/pr-batch", status: "pending" }, operation: { path: "operations/op-batch", done: false } }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      );
+    }
+    if (method === "POST" && u.pathname === "/v1/proposals/pr-batch:undo") {
+      return new Response(
+        JSON.stringify({ proposal: { path: "proposals/pr-batch", status: "approved", undone_by: "users/bob" }, undo: { deleted: 1, restored: 0 } }),
         { status: 200, headers: { "content-type": "application/json" } },
       );
     }
@@ -637,13 +662,26 @@ test("AEP-151 operations, proposals, Option B 202 return, isOperation, and { wai
 
   const batchOp = await hs.proposals.create({
     title: "Batch",
+    approvers: ["users/bob"],
     changes: [{ op: "record_create", collection: "tasks", body: { title: "One" } }],
   });
   assert.equal(hs.isOperation(batchOp), true);
   const props = await hs.proposals.list({ status: "pending" });
   assert.equal(props.length, 1);
+  const actionable = await hs.proposals.list({ status: "pending", canDecide: true });
+  assert.deepEqual(actionable[0].approvers, ["users/bob"]);
+  const reqChanges = await hs.proposals.requestChanges("pr-batch", "Split line items");
+  assert.equal(reqChanges.proposal.status, "needs_revision");
+  assert.equal(reqChanges.proposal.decision_note, "Split line items");
+  const revised = await hs.proposals.revise("pr-batch", {
+    changes: [{ op: "record_create", collection: "tasks", body: { title: "Revised" } }],
+    note: "Updated",
+  });
+  assert.equal(revised.proposal.status, "pending");
   const approved = await hs.proposals.approve("proposals/pr-batch", { note: "LGTM" });
   assert.equal(approved.proposal.status, "approved");
+  const undone = await hs.proposals.undo("pr-batch");
+  assert.equal(undone.undo.deleted, 1);
   const rejected = await hs.proposals.reject("pr-batch", { reason: "No" });
   assert.equal(rejected.proposal.status, "rejected");
 });

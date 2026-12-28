@@ -523,6 +523,36 @@ impl Store {
         actor = actor.with_resolved_groups(merged_groups.into_iter().collect(), client_groups);
         Ok(actor)
     }
+}
+
+/// Resolves an [`ActorContext`] (including transitive groups) on an existing SQLite connection/tx.
+pub(crate) fn actor_context_conn(
+    conn: &rusqlite::Connection,
+    who: &Principal,
+) -> Result<ActorContext> {
+    if who.is_anonymous() {
+        return Ok(ActorContext::from_principal(who, false));
+    }
+    let is_agent = match who {
+        Principal::App { id, .. } => !crate::auth::is_non_agent_app_conn(conn, id)?,
+        _ => false,
+    };
+    let mut actor = ActorContext::from_principal(who, is_agent);
+    let mut merged_groups: BTreeSet<String> = actor.groups.iter().cloned().collect();
+    if let Ok(db_groups) = crate::groups::resolve_groups_conn(conn, &actor.principal) {
+        for g in db_groups {
+            merged_groups.insert(g);
+        }
+    }
+    let client_groups = match actor.client.as_deref() {
+        Some(c) => crate::groups::resolve_groups_conn(conn, c).unwrap_or_default(),
+        None => Vec::new(),
+    };
+    actor = actor.with_resolved_groups(merged_groups.into_iter().collect(), client_groups);
+    Ok(actor)
+}
+
+impl Store {
 
     /// True when `collection` exists, is not the protected `users` collection, and defines
     /// an explicit CEL `allow` rule for `verb` (making opt-in anonymous evaluation eligible).

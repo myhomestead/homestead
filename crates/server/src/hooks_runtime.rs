@@ -1466,6 +1466,7 @@ async fn deliver_async_ai_invocation(hub: Arc<Hub>, inv: Invocation) {
                                         id: None,
                                         body,
                                     }],
+                                    approvers: Vec::new(),
                                     unwrap_single: true,
                                 },
                             ) {

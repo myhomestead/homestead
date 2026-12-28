@@ -613,6 +613,7 @@ pub async fn create_in_parent_or_propose(
                     id: id.map(str::to_string),
                     body: final_body,
                 }],
+                approvers: Vec::new(),
                 unwrap_single: true,
             },
         )?;
@@ -925,6 +926,7 @@ pub async fn update_by_path_or_propose(
                     patch: final_patch,
                     base_etag,
                 }],
+                approvers: Vec::new(),
                 unwrap_single: true,
             },
         )?;
@@ -1157,6 +1159,7 @@ pub async fn delete_by_path_or_propose(
                     base_etag,
                     force,
                 }],
+                approvers: Vec::new(),
                 unwrap_single: true,
             },
         )?;
@@ -1271,6 +1274,7 @@ pub fn undelete_by_path_or_propose(
                         path: canonical,
                         base_etag,
                     }],
+                    approvers: Vec::new(),
                     unwrap_single: true,
                 },
             )?;
@@ -1544,6 +1548,7 @@ pub fn link_create_or_propose(
                         relation: relation.to_string(),
                         to_path: canonical_to,
                     }],
+                    approvers: Vec::new(),
                     unwrap_single: true,
                 },
             )?;
@@ -1636,6 +1641,7 @@ pub fn link_delete_or_propose(
                         relation: relation.to_string(),
                         to_path: canonical_to,
                     }],
+                    approvers: Vec::new(),
                     unwrap_single: true,
                 },
             )?;

@@ -727,6 +727,7 @@ pub(crate) async fn invoke_local_action(
                     record_id: record_id.map(str::to_string),
                     input,
                 }],
+                approvers: Vec::new(),
                 unwrap_single: true,
             },
         )?;

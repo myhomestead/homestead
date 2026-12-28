@@ -459,6 +459,7 @@ pub fn users_collection() -> Collection {
                 allow: Some("actor.is_superuser".into()),
                 ..Default::default()
             }),
+            approve: None,
             fields: fields_policy,
         }),
     }

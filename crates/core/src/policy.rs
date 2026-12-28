@@ -469,6 +469,26 @@ impl FieldPolicy {
     }
 }
 
+/// Per-collection CEL approval rules governing who may approve, reject,
+/// request changes on, or undo proposals touching this collection.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct ApprovePolicy {
+    /// Optional CEL boolean expression: if `true`, a non-agent human caller is allowed to decide the proposal.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub allow: Option<String>,
+    /// Optional CEL boolean expression: if `true`, explicitly denies approval (overrides allow, group managers, and superuser break-glass).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deny: Option<String>,
+}
+
+impl ApprovePolicy {
+    pub fn is_empty(&self) -> bool {
+        self.allow.as_deref().is_none_or(|s| s.trim().is_empty())
+            && self.deny.as_deref().is_none_or(|s| s.trim().is_empty())
+    }
+}
+
 /// Per-collection CEL access and proposal rules stored on `collections.policy`.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
@@ -483,6 +503,8 @@ pub struct CollectionPolicy {
     pub update: Option<VerbPolicy>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub delete: Option<VerbPolicy>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub approve: Option<ApprovePolicy>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub fields: BTreeMap<String, FieldPolicy>,
 }
@@ -506,6 +528,7 @@ impl CollectionPolicy {
             && self.create.as_ref().is_none_or(VerbPolicy::is_empty)
             && self.update.as_ref().is_none_or(VerbPolicy::is_empty)
             && self.delete.as_ref().is_none_or(VerbPolicy::is_empty)
+            && self.approve.as_ref().is_none_or(ApprovePolicy::is_empty)
             && self.fields.values().all(FieldPolicy::is_empty)
     }
 
@@ -575,6 +598,18 @@ impl CollectionPolicy {
                 })?;
             }
         }
+        if let Some(ap) = &self.approve {
+            if let Some(allow) = ap.allow.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                parse_policy_expr(allow).map_err(|e| {
+                    Error::invalid(format!("invalid policy approve.allow rule: {e}"))
+                })?;
+            }
+            if let Some(deny) = ap.deny.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                parse_policy_expr(deny).map_err(|e| {
+                    Error::invalid(format!("invalid policy approve.deny rule: {e}"))
+                })?;
+            }
+        }
         for (field, fp) in &self.fields {
             crate::filter::check_path(field)?;
             if let Some(r) = fp.read.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
@@ -614,6 +649,13 @@ impl CollectionPolicy {
                 require_proposal: compile_opt(vp.require_proposal.as_deref())?,
             })
         };
+        let approve = match self.approve.as_ref() {
+            Some(ap) => CompiledApprovePolicy {
+                allow: compile_opt(ap.allow.as_deref())?,
+                deny: compile_opt(ap.deny.as_deref())?,
+            },
+            None => CompiledApprovePolicy::default(),
+        };
         let mut fields = BTreeMap::new();
         for (name, fp) in &self.fields {
             if fp.is_empty() {
@@ -634,6 +676,7 @@ impl CollectionPolicy {
             create: compile_verb(self.create.as_ref())?,
             update: compile_verb(self.update.as_ref())?,
             delete: compile_verb(self.delete.as_ref())?,
+            approve,
             fields,
         })
     }
@@ -660,6 +703,13 @@ impl CompiledVerbPolicy {
 }
 
 #[derive(Debug, Clone, Default)]
+#[allow(dead_code)]
+pub(crate) struct CompiledApprovePolicy {
+    pub allow: Option<(String, PolicyExpr)>,
+    pub deny: Option<(String, PolicyExpr)>,
+}
+
+#[derive(Debug, Clone, Default)]
 pub(crate) struct CompiledFieldPolicy {
     pub read: Option<(String, PolicyExpr)>,
     pub write: Option<(String, PolicyExpr)>,
@@ -674,6 +724,8 @@ pub(crate) struct CompiledCollectionPolicy {
     pub create: CompiledVerbPolicy,
     pub update: CompiledVerbPolicy,
     pub delete: CompiledVerbPolicy,
+    #[allow(dead_code)]
+    pub approve: CompiledApprovePolicy,
     pub fields: BTreeMap<String, CompiledFieldPolicy>,
 }
 
@@ -1355,7 +1407,15 @@ pub(crate) enum PolicyExpr {
     BoolAtom(Atom),
 }
 
-const ALLOWED_ROOTS: &[&str] = &["actor", "record", "parent", "next", "input", "changed_fields"];
+const ALLOWED_ROOTS: &[&str] = &[
+    "actor",
+    "record",
+    "parent",
+    "next",
+    "input",
+    "changed_fields",
+    "proposal",
+];
 
 fn validate_path(raw: &str) -> Result<Vec<String>> {
     let segs: Vec<String> = raw.split('.').map(str::to_string).collect();
@@ -1653,7 +1713,7 @@ fn expr_references_record_or_next(expr: &PolicyExpr) -> bool {
     let atom_has = |a: &Atom| match a {
         Atom::Path(p) => matches!(
             p.first().map(String::as_str),
-            Some("record" | "parent" | "next" | "input" | "changed_fields")
+            Some("record" | "parent" | "next" | "input" | "changed_fields" | "proposal")
         ),
         Atom::List(items) => items.iter().any(|x| {
             matches!(
@@ -1661,7 +1721,7 @@ fn expr_references_record_or_next(expr: &PolicyExpr) -> bool {
                 Atom::Path(p)
                     if matches!(
                         p.first().map(String::as_str),
-                        Some("record" | "parent" | "next" | "input" | "changed_fields")
+                        Some("record" | "parent" | "next" | "input" | "changed_fields" | "proposal")
                     )
             )
         }),
@@ -1677,7 +1737,7 @@ fn expr_references_record_or_next(expr: &PolicyExpr) -> bool {
         PolicyExpr::Method { target, arg, .. } => {
             matches!(
                 target.first().map(String::as_str),
-                Some("record" | "parent" | "next" | "input" | "changed_fields")
+                Some("record" | "parent" | "next" | "input" | "changed_fields" | "proposal")
             ) || atom_has(arg)
         }
         PolicyExpr::Func { name, args } => {
@@ -1691,7 +1751,12 @@ fn looks_like_resource_path(s: &str) -> bool {
     crate::paths::parse_resource_path(s).is_ok()
 }
 
-fn resolve_path(segs: &[String], ctx: &PolicyEvalContext<'_>, actor_val: &Value) -> Value {
+fn resolve_path(
+    segs: &[String],
+    ctx: &PolicyEvalContext<'_>,
+    actor_val: &Value,
+    proposal_val: Option<&Value>,
+) -> Value {
     if segs.is_empty() {
         return Value::Null;
     }
@@ -1735,6 +1800,7 @@ fn resolve_path(segs: &[String], ctx: &PolicyEvalContext<'_>, actor_val: &Value)
             "record" => ctx.record,
             "next" => ctx.next.or(ctx.record),
             "input" => ctx.input,
+            "proposal" => proposal_val.or(ctx.input),
             _ => None,
         };
         match root {
@@ -1766,9 +1832,14 @@ fn resolve_path(segs: &[String], ctx: &PolicyEvalContext<'_>, actor_val: &Value)
     cur
 }
 
-fn resolve_atom(atom: &Atom, ctx: &PolicyEvalContext<'_>, actor_val: &Value) -> Value {
+fn resolve_atom(
+    atom: &Atom,
+    ctx: &PolicyEvalContext<'_>,
+    actor_val: &Value,
+    proposal_val: Option<&Value>,
+) -> Value {
     match atom {
-        Atom::Path(p) => resolve_path(p, ctx, actor_val),
+        Atom::Path(p) => resolve_path(p, ctx, actor_val, proposal_val),
         Atom::Str(s) | Atom::Timestamp(s) => Value::String(s.clone()),
         Atom::Num(n) => serde_json::Number::from_f64(*n)
             .map(Value::Number)
@@ -1778,7 +1849,7 @@ fn resolve_atom(atom: &Atom, ctx: &PolicyEvalContext<'_>, actor_val: &Value) -> 
         Atom::List(items) => Value::Array(
             items
                 .iter()
-                .map(|a| resolve_atom(a, ctx, actor_val))
+                .map(|a| resolve_atom(a, ctx, actor_val, proposal_val))
                 .collect(),
         ),
     }
@@ -1819,35 +1890,90 @@ fn compare_values(op: CmpOp, a: &Value, b: &Value) -> bool {
 }
 
 pub(crate) fn eval_expr(expr: &PolicyExpr, ctx: &PolicyEvalContext<'_>) -> bool {
-    let actor_val = ctx.actor.to_cel_value();
-    eval_expr_inner(expr, ctx, &actor_val)
+    eval_expr_with_proposal(expr, ctx, None)
 }
 
-fn eval_expr_inner(expr: &PolicyExpr, ctx: &PolicyEvalContext<'_>, actor_val: &Value) -> bool {
+pub(crate) fn eval_expr_with_proposal(
+    expr: &PolicyExpr,
+    ctx: &PolicyEvalContext<'_>,
+    proposal_val: Option<&Value>,
+) -> bool {
+    let actor_val = ctx.actor.to_cel_value();
+    eval_expr_inner(expr, ctx, &actor_val, proposal_val)
+}
+
+/// Result of evaluating a collection's `policy.approve` rules against a deciding actor and proposal.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum ApprovePolicyOutcome {
+    /// An explicit `approve.deny` rule matched; overrides everything including superusers.
+    Denied(String),
+    /// An explicit `approve.allow` rule matched.
+    Allowed,
+    /// An explicit `approve.allow` rule was defined and evaluated to `false`.
+    NotAllowed,
+    /// No `approve.allow` rule is configured (fall back to default authority).
+    NoRule,
+}
+
+/// Evaluates `ApprovePolicy` against `ctx` and `proposal`.
+pub(crate) fn evaluate_approve_policy(
+    policy: &ApprovePolicy,
+    ctx: &PolicyEvalContext<'_>,
+    proposal: &Value,
+) -> Result<ApprovePolicyOutcome> {
+    if let Some(deny_src) = policy.deny.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        let deny_expr = parse_policy_expr(deny_src)?;
+        if eval_expr_with_proposal(&deny_expr, ctx, Some(proposal)) {
+            return Ok(ApprovePolicyOutcome::Denied(deny_src.to_string()));
+        }
+    }
+    if let Some(allow_src) = policy
+        .allow
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let allow_expr = parse_policy_expr(allow_src)?;
+        if eval_expr_with_proposal(&allow_expr, ctx, Some(proposal)) {
+            return Ok(ApprovePolicyOutcome::Allowed);
+        }
+        return Ok(ApprovePolicyOutcome::NotAllowed);
+    }
+    Ok(ApprovePolicyOutcome::NoRule)
+}
+
+fn eval_expr_inner(
+    expr: &PolicyExpr,
+    ctx: &PolicyEvalContext<'_>,
+    actor_val: &Value,
+    proposal_val: Option<&Value>,
+) -> bool {
     match expr {
         PolicyExpr::Or(a, b) => {
-            eval_expr_inner(a, ctx, actor_val) || eval_expr_inner(b, ctx, actor_val)
+            eval_expr_inner(a, ctx, actor_val, proposal_val)
+                || eval_expr_inner(b, ctx, actor_val, proposal_val)
         }
         PolicyExpr::And(a, b) => {
-            eval_expr_inner(a, ctx, actor_val) && eval_expr_inner(b, ctx, actor_val)
+            eval_expr_inner(a, ctx, actor_val, proposal_val)
+                && eval_expr_inner(b, ctx, actor_val, proposal_val)
         }
-        PolicyExpr::Not(a) => !eval_expr_inner(a, ctx, actor_val),
+        PolicyExpr::Not(a) => !eval_expr_inner(a, ctx, actor_val, proposal_val),
         PolicyExpr::Cmp { op, left, right } => {
-            let l = resolve_atom(left, ctx, actor_val);
-            let r = resolve_atom(right, ctx, actor_val);
+            let l = resolve_atom(left, ctx, actor_val, proposal_val);
+            let r = resolve_atom(right, ctx, actor_val, proposal_val);
             compare_values(*op, &l, &r)
         }
         PolicyExpr::In { item, list } => {
-            let needle = resolve_atom(item, ctx, actor_val);
-            let haystack = resolve_atom(list, ctx, actor_val);
+            let needle = resolve_atom(item, ctx, actor_val, proposal_val);
+            let haystack = resolve_atom(list, ctx, actor_val, proposal_val);
             match haystack {
                 Value::Array(arr) => arr.iter().any(|v| values_equal(v, &needle)),
                 _ => false,
             }
         }
         PolicyExpr::Method { target, name, arg } => {
-            let lhs = resolve_path(target, ctx, actor_val);
-            let rhs = resolve_atom(arg, ctx, actor_val);
+            let lhs = resolve_path(target, ctx, actor_val, proposal_val);
+            let rhs = resolve_atom(arg, ctx, actor_val, proposal_val);
             match name.as_str() {
                 "contains" => match (&lhs, &rhs) {
                     (Value::Array(arr), v) => arr.iter().any(|x| values_equal(x, v)),
@@ -1867,7 +1993,7 @@ fn eval_expr_inner(expr: &PolicyExpr, ctx: &PolicyEvalContext<'_>, actor_val: &V
         }
         PolicyExpr::Func { name, args } => match name.as_str() {
             "in_group" => {
-                let Some(group_name) = resolve_atom(&args[1], ctx, actor_val)
+                let Some(group_name) = resolve_atom(&args[1], ctx, actor_val, proposal_val)
                     .as_str()
                     .map(str::to_string)
                 else {
@@ -1876,7 +2002,7 @@ fn eval_expr_inner(expr: &PolicyExpr, ctx: &PolicyEvalContext<'_>, actor_val: &V
                 ctx.actor.in_group(&group_name)
             }
             "is_owner" => {
-                let target = resolve_atom(&args[1], ctx, actor_val);
+                let target = resolve_atom(&args[1], ctx, actor_val, proposal_val);
                 let resolved_owner: Option<String> = match &target {
                     Value::Object(obj) => obj.get("owner").and_then(Value::as_str).map(str::to_string),
                     Value::String(path) if looks_like_resource_path(path) => ctx
@@ -1893,8 +2019,8 @@ fn eval_expr_inner(expr: &PolicyExpr, ctx: &PolicyEvalContext<'_>, actor_val: &V
                 let Some(checker) = ctx.grant_checker else {
                     return false;
                 };
-                let target = resolve_atom(&args[1], ctx, actor_val);
-                let verb = resolve_atom(&args[2], ctx, actor_val);
+                let target = resolve_atom(&args[1], ctx, actor_val, proposal_val);
+                let verb = resolve_atom(&args[2], ctx, actor_val, proposal_val);
                 let Some(verb_str) = verb.as_str() else {
                     return false;
                 };
@@ -1907,7 +2033,9 @@ fn eval_expr_inner(expr: &PolicyExpr, ctx: &PolicyEvalContext<'_>, actor_val: &V
             }
             _ => false,
         },
-        PolicyExpr::BoolAtom(a) => resolve_atom(a, ctx, actor_val).as_bool().unwrap_or(false),
+        PolicyExpr::BoolAtom(a) => resolve_atom(a, ctx, actor_val, proposal_val)
+            .as_bool()
+            .unwrap_or(false),
     }
 }
 
@@ -2006,6 +2134,7 @@ mod tests {
                 deny: None,
                 require_proposal: Some("actor.is_agent".into()),
             }),
+            approve: None,
             fields: BTreeMap::from([
                 (
                     "ssn".into(),
@@ -2123,5 +2252,77 @@ mod tests {
             ..Default::default()
         };
         assert!(bad_read_prop.validate().is_err());
+    }
+
+    #[test]
+    fn evaluates_approve_policy_allow_deny_and_proposal_root() {
+        let mut alice = human_admin();
+        alice.kind = ActorKind::User;
+        alice.path = "users/alice".into();
+        alice.user = Some("users/alice".into());
+        alice.principal = "users/alice".into();
+        alice.person = Some("users/alice".into());
+        alice.role = None;
+        alice.groups = vec!["groups/finance".into()];
+
+        let proposal = json!({
+            "id": "prop_1",
+            "path": "proposals/prop_1",
+            "status": "pending",
+            "proposed_by": "apps/agent",
+            "acting_person": "users/alice",
+            "target_owner": "groups/acme",
+            "approvers": ["users/bob"],
+        });
+        let next = json!({
+            "amount": 500,
+            "department": "departments/eng",
+        });
+        let resolver = |p: &str| -> Option<Value> {
+            if p == "departments/eng" {
+                Some(json!({ "path": "departments/eng", "manager": "users/alice" }))
+            } else {
+                None
+            }
+        };
+        let ctx = PolicyEvalContext {
+            actor: &alice,
+            record: None,
+            next: Some(&next),
+            input: None,
+            changed_fields: &[],
+            ref_resolver: Some(&resolver),
+            grant_checker: None,
+        };
+
+        // `allow` with ref traversal succeeds
+        let ap_allow = ApprovePolicy {
+            allow: Some("actor.principal == next.department.manager".into()),
+            deny: None,
+        };
+        assert_eq!(
+            evaluate_approve_policy(&ap_allow, &ctx, &proposal).unwrap(),
+            ApprovePolicyOutcome::Allowed
+        );
+
+        // `deny` referencing `proposal.acting_person` overrides `allow`
+        let ap_four_eyes = ApprovePolicy {
+            allow: Some("'groups/finance' in actor.groups".into()),
+            deny: Some("actor.principal == proposal.acting_person".into()),
+        };
+        assert!(matches!(
+            evaluate_approve_policy(&ap_four_eyes, &ctx, &proposal).unwrap(),
+            ApprovePolicyOutcome::Denied(_)
+        ));
+
+        // No `allow` rule returns NoRule when `deny` does not match
+        let ap_only_deny = ApprovePolicy {
+            allow: None,
+            deny: Some("actor.principal == proposal.proposed_by".into()),
+        };
+        assert_eq!(
+            evaluate_approve_policy(&ap_only_deny, &ctx, &proposal).unwrap(),
+            ApprovePolicyOutcome::NoRule
+        );
     }
 }
