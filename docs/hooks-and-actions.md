@@ -1,487 +1,194 @@
-# Homestead Lifecycle Hooks, Custom Actions & Workers
+# Hooks, Custom Actions & Proactive Schedules
 
-> **Status:** Active reference (implemented across `homestead-core`, `homestead-server`, CLI, Console UI, and `@myhomestead/sdk`)
-> **Scope:** Language-agnostic custom code execution across CRUD object lifecycles (`before_*` / `after_*`), typed Custom Actions (`:{action}`), Pull Workers and Direct HTTP transports, transactional outbox durability, and unified REST / SDK / CLI / MCP exposure.
+Homestead lets you attach custom business logic, background workflows, and AI automation to your collections **without an embedded JS VM** and without sacrificing security or durability.
 
----
+Everything shares one unified automation runtime—configurable via `homestead.yaml`, the Console **Hooks & Actions** (`#/automation`) view, CLI, or REST API:
 
-## 1. Goals & Design Principles
-
-Homestead is a single-binary, AI-native AEP backend. Applications and agents need custom business logic both **inside standard CRUD lifecycles** (validation, computed/enriched fields, external checks, approval escalation, post-commit side effects) and as **explicit domain verbs** (e.g., `invoices/{id}:void`, `orders:reconcile`).
-
-This design follows six core principles:
-
-1. **Zero embedded VM in Homestead:** `homestead` never executes untrusted user code in-process. Custom logic runs in external processes or serverless HTTP endpoints over a tiny, standard **HTTP + JSON** protocol—working identically in TypeScript, Python, Go, Rust, Ruby, or plain `curl`.
-2. **One runtime contract, two transports:** Both **Pull Workers** (outbound long-poll/SSE connections requiring no public URL or tunnel) and **Direct HTTP** endpoints (serverless / edge functions with HMAC-SHA256 signatures) share the exact same JSON invocation and decision schema.
-3. **Uniform across every client surface:** Every CRUD write from REST, SDK, CLI, and MCP (`create_record`, `update_record`, `delete_record`) flows through the same `ops::*_or_propose` pipeline, so lifecycle hooks enforce identical invariants for humans, apps, and AI agents.
-4. **Kubernetes-style Admission + Transactional Outbox:**
-   - Synchronous `before_*` hooks run *outside* the SQLite write lock with bounded timeouts, explicit failure policies (`fail_closed` | `fail_open`), and four structured decisions (`allow`, `mutate`, `reject`, `require_proposal`).
-   - Asynchronous `after_*` hooks are enqueued inside the **same SQLite transaction** as the record mutation, guaranteeing at-least-once durable delivery with leases, retries, exponential backoff, and a dead-letter queue.
-5. **Self-describing for humans and AI agents:** Hooks and actions are durable AEP resources (`/v1/hooks`, `/v1/actions`, `/v1/workers`), surfaced in `GET /v1/types/{collection}`, OpenAPI 3.1, `POST /v1/policies:explain`, and MCP `tools/list`.
-6. **Agentic security by default:** Only `superusers` (never `is_agent == true`) can manage workers, hooks, or actions. Invocations receive short-lived, least-privilege tokens—never blanket superuser credentials—and carry recursion metadata to prevent infinite trigger loops.
-
-> **Zero embedded VM:** `crates/homestead` stays completely free of embedded JS runtimes (`oxc`, `rquickjs`). Custom logic runs either in-process via Rust's `Homestead::builder` traits or out-of-process over Pull Workers and signed HTTP webhooks.
+- **Lifecycle Hooks (`hooks/{id}`):** Run synchronously before writes (`before_create`, `before_update`, `before_delete`) to validate, enrich, reject, or escalate to a Proposal—or asynchronously after commits (`after_create`, `after_update`, `after_delete`) and proposal events (`after_proposal_create`, `after_proposal_decide`) via a durable transactional outbox.
+- **Custom Actions (`actions/{id}`):** Register typed domain verbs (`POST /v1/invoices/{id}:void`, `POST /v1/orders:reconcile`) with JSON Schema inputs/outputs and CEL permissions—automatically surfaced in OpenAPI 3.1, `@myhomestead/sdk`, CLI, and MCP (`action_*` tools).
+- **Proactive Schedules (`schedules/{id}`):** Run cron-scheduled automations (daily digests, stale-ticket triage, periodic reconciliations) against an Action, Pull Worker, HTTP endpoint, or built-in AI prompt.
 
 ---
 
-## 2. CRUD Write Pipeline
+## 1. Three Execution Transports (Including Zero-Worker AI)
 
-Every record write (`create`, `update`, `delete`) passes through one deterministic pipeline in `crates/server/src/ops.rs`:
+Choose the transport that fits each hook, action, or schedule:
 
-```text
-Caller (REST / SDK / CLI / MCP)
-  │
-  ▼
-1. Auth & Permissions v2 (CEL)
-     • Evaluates `allow` / `deny` / `require_proposal`
-     • Checks recursion depth limit (`trigger_depth <= max_trigger_depth`)
-  │
-  ▼
-2. Schema Validation (Pass 1)
-     • Validates caller payload shape & field types against collection schema
-  │
-  ▼
-3. Synchronous `before_*` Hooks (ordered by `priority ASC, id ASC`)
-     • Filters enabled hooks matching (collection, event, filter_cel, loop rules)
-     • Dispatches via Pull Worker or Direct HTTP with bounded `timeout_ms`
-     • Each hook returns ONE structured decision:
-         - `allow`            → continue unchanged
-         - `mutate`           → apply RFC 7396 JSON Merge Patch to `next`
-         - `reject`           → abort immediately with RFC 9457 Problem Details
-         - `require_proposal` → mark write as needing human approval (records reason)
-     • If any hook returned `mutate`, re-run Schema Validation (Pass 2)
-  │
-  ▼
-4. Proposal Gate
-     • Triggered if CEL policy OR any `before_*` hook returned `require_proposal`
-     • Creates a `Proposal` + AEP-151 `Operation` (`done: false`) storing the
-       *final mutated payload* and `base_etag` (for updates/deletes)
-     • Returns `202 Accepted` with `Operation` (auto-subscribed on MCP SSE)
-  │
-  ▼
-5. Atomic SQLite Commit + Transactional Outbox
-     • Single SQLite transaction:
-         a. Writes record (with `If-Match` / revision check if applicable)
-         b. Appends `changes` row
-         c. Inserts matching `after_*` rows into `invocations` (status = `pending`)
-     • Wakes in-memory worker/SSE watch bus after commit
-  │
-  ▼
-6. Asynchronous `after_*` Delivery
-     • Pull Workers lease & complete invocations, or Direct HTTP dispatcher POSTs
-     • Retries with exponential backoff + jitter; terminal failures enter `dead_letter`
-```
+| Transport | When to Use It | Infrastructure Needed |
+| --- | --- | --- |
+| **Built-in AI (`ai`)** | Auto-categorizing records, summarizing reports, triaging incoming data, or proposing AI-drafted updates with zero worker code. | **None** — runs directly through Homestead's brokered AI service (`Ollama` / `LM Studio` / cloud). |
+| **Pull Worker (`pull`)** | Custom code in TypeScript, Python, Go, Rust, or any language running on your laptop, VPS, or private network. | Outbound long-poll connection (`hbw_` token) — **zero public ports or tunnels required**. |
+| **Direct HTTP (`http`)** | Serverless / edge webhooks (Cloudflare Workers, AWS Lambda, internal services) with HMAC-SHA256 signatures. | HTTPS endpoint reachable from Homestead. |
 
-### Proposals + `before_*` Timing
-
-- **`before_*` runs before creating the proposal.** This ensures the human reviewer in the Console inbox sees the normalized/enriched payload (e.g., computed `total_cents`, resolved `invoice_number`, or sanitized text) rather than raw incomplete input.
-- **Optimistic conflict protection on approval:** For `update` and `delete` proposals, the proposal records the record's `etag` at proposal-creation time (`base_etag`). When a human approves the proposal, Homestead enforces `If-Match: base_etag` inside the commit transaction, failing cleanly with `409 Conflict` if the record changed while awaiting approval.
-- **Approval commit:** Approving a proposal writes the approved payload and atomically enqueues `after_*` outbox invocations. By default `before_*` hooks are **not** re-run on approval (preventing duplicate side effects or re-escalation), unless a hook explicitly sets `recheck_on_approval: true`.
+*(Embedding Homestead in Rust? You can also attach zero-network in-process hooks and actions via [`Homestead::builder`](library-api.md).)*
 
 ---
 
-## 3. Resource & SQLite Data Model
+## 2. Lifecycle Hooks (`before_*`, `after_*` & Proposal Hooks)
 
-All entities follow AEP-122 paths (`workers/{id}`, `hooks/{id}`, `actions/{id}`, `invocations/{id}`) with lowercase letter-prefixed IDs and RFC 3339 `_time` timestamps.
+### Supported Events
 
-### 3.1 `workers`
+| Event | Timing | Typical Use |
+| --- | --- | --- |
+| `before_create`, `before_update`, `before_delete` | Synchronous (outside SQLite write lock) | Validate invariants, compute fields (`mutate`), reject bad input (`reject`), or dynamically escalate to human review (`require_proposal`). |
+| `after_create`, `after_update`, `after_delete` | Asynchronous (transactional outbox) | Trigger payouts, send emails/Slack messages, sync external APIs, or run AI enrichment. Supports `collection: "*"` for global audit hooks. |
+| `after_proposal_create`, `after_proposal_decide` | Asynchronous (transactional outbox) | Notify external systems when an agent proposes a change or when a human approves/rejects/revises it. |
 
-Represents a registered external worker identity (used by Pull Workers to authenticate and maintain live presence).
+### Zero-Worker AI Hook Example
 
-```sql
-CREATE TABLE IF NOT EXISTS workers (
-    id                 TEXT PRIMARY KEY,          -- lowercase slug, e.g. "billing-service"
-    display_name       TEXT NOT NULL DEFAULT '',
-    description        TEXT NOT NULL DEFAULT '',
-    disabled           INTEGER NOT NULL DEFAULT 0,
-    last_heartbeat_time TEXT,
-    metadata_json      TEXT NOT NULL DEFAULT '{}', -- SDK version, language, host info
-    create_time        TEXT NOT NULL,
-    update_time        TEXT NOT NULL
-);
+Auto-categorize incoming expenses on creation using a structured JSON Schema—no worker process required:
+
+```sh
+homestead hook create \
+  --id auto-categorize-expense \
+  --collection expenses \
+  --event before_create \
+  --ai-prompt 'Pick the best category for merchant "{{next.merchant}}" ($ {{next.amount}}).' \
+  --ai-tier fast \
+  --ai-mode mutate \
+  --ai-schema '{"type":"object","required":["category"],"properties":{"category":{"type":"string","enum":["meals","travel","software","hardware","other"]}}}'
 ```
 
-- Worker authentication uses opaque revocable tokens in the existing `tokens` table with `kind = 'worker'`, prefix `hbw_`, and `principal = 'workers/{id}'`.
-- A worker is considered **online** if it has an active `:poll` connection or `last_heartbeat_time` within the liveness window (default `30s`).
+**AI handler modes (`--ai-mode` / `ai.mode`):**
+- `output` — store/return the generated text or JSON (default for actions and `after_*` hooks).
+- `mutate` — apply the model's structured JSON output as a merge patch to `next` (for `before_*` hooks).
+- `propose` — automatically create a human-reviewed **Proposal** in `target_collection` (ideal for proactive AI hooks and schedules that draft work for humans to approve).
+- `record_create` — insert a new record into `target_collection` directly.
 
-### 3.2 `hooks`
+Prompt templates support `{{path.to.field}}` interpolation against the invocation payload (e.g. `{{next.merchant}}`, `{{record.title}}`, `{{input.topic}}`), and `blob_fields` lets vision models inspect attached `blobs/{id}` PDFs and images by reference.
 
-Durable lifecycle bindings attached to a collection and CRUD event.
+### Pull Worker Hook Example (`@myhomestead/sdk`)
 
-```sql
-CREATE TABLE IF NOT EXISTS hooks (
-    id                   TEXT PRIMARY KEY,        -- e.g. "invoice-totals"
-    display_name         TEXT NOT NULL DEFAULT '',
-    description          TEXT NOT NULL DEFAULT '',
-    collection           TEXT NOT NULL,           -- target collection key, e.g. "invoices", "users/notes", "gift-cards/transactions" (or "*" for audit hooks on after_*)
-    event                TEXT NOT NULL,           -- "before_create" | "before_update" | "before_delete"
-                                                  -- | "after_create" | "after_update" | "after_delete"
-    priority             INTEGER NOT NULL DEFAULT 100, -- ascending execution order for before_*
-    enabled              INTEGER NOT NULL DEFAULT 1,
-    filter_cel           TEXT,                    -- optional CEL predicate (e.g. "actor.is_agent == true")
+```sh
+# 1. Create a worker identity and save its one-time hbw_ token
+homestead worker create payout-worker --name "Payout Worker"
 
-    -- Target transport
-    transport            TEXT NOT NULL,           -- "pull" | "http"
-    worker_id            TEXT,                    -- required when transport = "pull"
-    http_url             TEXT,                    -- required when transport = "http"
-    http_secret_hash     TEXT,                    -- optional encrypted/stored HMAC signing secret reference
-    http_headers_json    TEXT NOT NULL DEFAULT '{}',
-
-    -- Reliability & timeout
-    timeout_ms           INTEGER NOT NULL DEFAULT 5000,   -- sync default 5000ms (max 30000ms); async default 30000ms
-    failure_policy       TEXT NOT NULL DEFAULT 'fail_closed', -- "fail_closed" | "fail_open" (before_* only)
-    max_attempts         INTEGER NOT NULL DEFAULT 5,      -- async after_* retry cap (1..20)
-    recheck_on_approval  INTEGER NOT NULL DEFAULT 0,      -- before_* only
-
-    -- Security & loop control
-    token_mode           TEXT NOT NULL DEFAULT 'none',    -- "none" | "scoped" | "delegated_actor"
-    token_scopes_json    TEXT NOT NULL DEFAULT '[]',      -- e.g. ["audit_events:write", "invoices:read"]
-    allow_self_trigger   INTEGER NOT NULL DEFAULT 0,
-
-    -- Introspection metadata (surfaced to OpenAPI, /v1/types, MCP, policies:explain)
-    mutates_fields_json  TEXT NOT NULL DEFAULT '[]',      -- declared fields this before_* hook may mutate
-    can_require_proposal INTEGER NOT NULL DEFAULT 0,
-
-    create_time          TEXT NOT NULL,
-    update_time          TEXT NOT NULL
-);
-CREATE INDEX IF NOT EXISTS hooks_by_collection_event
-    ON hooks (collection, event, enabled, priority, id);
-CREATE INDEX IF NOT EXISTS hooks_by_worker
-    ON hooks (worker_id);
+# 2. Attach an after_update hook with a CEL filter
+homestead hook create \
+  --id expense-payout \
+  --collection expenses \
+  --event after_update \
+  --worker payout-worker \
+  --filter-cel 'next.status == "approved" && next.payout_status != "paid"' \
+  --token-mode scoped \
+  --scopes "expenses:write,payouts:write"
 ```
 
-**Notes:**
-- `collection` accepts top-level collections (`invoices`, `users`), parent-qualified nested collection keys (`users/notes`, `gift-cards/transactions`, `projects/milestones/tasks`), or `"*"` for `after_*` hooks.
-- `collection = "*"` is allowed for `after_*` hooks (e.g., global audit/analytics pipelines), but disallowed for `before_*` hooks (preventing accidental global write latency or lockouts on system collections like `users`).
-- Private `http_signing_secrets` (stored in a dedicated private table `hook_secrets`, never returned in `GET /v1/hooks` responses or `changes`) hold raw HMAC keys for `http` transport signing.
+```ts
+import { createClient } from "@myhomestead/sdk";
 
-### 3.3 `actions`
+const hs = createClient({ url: "http://localhost:8787" });
+const worker = hs.worker("payout-worker", { token: process.env.HOMESTEAD_WORKER_TOKEN });
 
-Durable typed Custom Actions exposed over REST, SDK, CLI, OpenAPI, and MCP.
+worker.afterUpdate("expenses", async (ctx) => {
+  // Deduplicate retries using the immutable `ctx.invocation_id`
+  await ctx.hs!.collection("payouts").create({
+    invocation_id: ctx.invocation_id,
+    expense: ctx.record.path,
+    amount: ctx.record.amount,
+    status: "paid",
+  });
+});
 
-```sql
-CREATE TABLE IF NOT EXISTS actions (
-    id                   TEXT PRIMARY KEY,        -- e.g. "invoices-void"
-    name                 TEXT NOT NULL,           -- AEP custom method name, e.g. "void" (slug)
-    scope                TEXT NOT NULL,           -- "collection" | "record" | "global"
-    collection           TEXT,                    -- required for "collection" and "record" scopes
-    display_name         TEXT NOT NULL DEFAULT '',
-    description          TEXT NOT NULL DEFAULT '',
-    enabled              INTEGER NOT NULL DEFAULT 1,
-    execution_mode       TEXT NOT NULL DEFAULT 'sync', -- "sync" | "async" (async returns AEP-151 Operation)
-
-    -- Typed schemas (JSON Schema Draft 2020-12)
-    input_schema_json    TEXT NOT NULL DEFAULT '{"type":"object","properties":{}}',
-    output_schema_json   TEXT NOT NULL DEFAULT '{"type":"object"}',
-
-    -- Target transport
-    transport            TEXT NOT NULL,           -- "pull" | "http"
-    worker_id            TEXT,
-    http_url             TEXT,
-    http_headers_json    TEXT NOT NULL DEFAULT '{}',
-    timeout_ms           INTEGER NOT NULL DEFAULT 15000,
-    max_attempts         INTEGER NOT NULL DEFAULT 3,      -- async actions only
-
-    -- Authorization (Permissions v2 CEL)
-    allow_cel            TEXT NOT NULL DEFAULT 'false',   -- e.g. "actor.is_authenticated && record.owner == actor.id"
-    require_proposal_cel TEXT,                            -- e.g. "actor.is_agent == true"
-    expose_mcp           INTEGER NOT NULL DEFAULT 1,      -- publish in MCP tools/list when permitted
-
-    -- Invocation credentials
-    token_mode           TEXT NOT NULL DEFAULT 'delegated_actor', -- "none" | "scoped" | "delegated_actor"
-    token_scopes_json    TEXT NOT NULL DEFAULT '[]',
-
-    create_time          TEXT NOT NULL,
-    update_time          TEXT NOT NULL,
-    UNIQUE(scope, collection, name)
-);
-CREATE INDEX IF NOT EXISTS actions_by_collection ON actions (collection, enabled);
-CREATE INDEX IF NOT EXISTS actions_by_worker ON actions (worker_id);
+await worker.start();
 ```
 
-### 3.4 `invocations` (Transactional Outbox + Audit Log)
+### Proposals + `before_*` Timing (`recheck_on_approval`)
 
-Unified execution log and durable work queue for both `after_*` hooks, async `actions`, and (optionally sampled/recorded) sync `before_*` / sync `actions` runs.
-
-```sql
-CREATE TABLE IF NOT EXISTS invocations (
-    id                TEXT PRIMARY KEY,           -- prefix "inv", e.g. "inv8k2m..."
-    kind              TEXT NOT NULL,              -- "before_create" | "before_update" | "before_delete"
-                                                  -- | "after_create" | "after_update" | "after_delete"
-                                                  -- | "action"
-    mode              TEXT NOT NULL,              -- "sync" | "async"
-    target_kind       TEXT NOT NULL,              -- "hook" | "action"
-    target_id         TEXT NOT NULL,              -- hooks/{id} or actions/{id}
-    transport         TEXT NOT NULL,              -- "pull" | "http"
-    worker_id         TEXT,                       -- routing key for pull workers
-    operation_id      TEXT,                       -- linked operations/{id} for async actions
-
-    status            TEXT NOT NULL,              -- "pending" | "leased" | "succeeded" | "failed" | "dead_letter" | "timed_out"
-    attempt           INTEGER NOT NULL DEFAULT 0,
-    max_attempts      INTEGER NOT NULL DEFAULT 1,
-    next_attempt_time TEXT NOT NULL,              -- backoff schedule for async retries
-    lease_token       TEXT,                       -- random lease fencing token
-    lease_expire_time TEXT,
-
-    collection        TEXT,
-    record_id         TEXT,
-    actor_path        TEXT NOT NULL,
-    trigger_depth     INTEGER NOT NULL DEFAULT 0,
-    origin_hook       TEXT,
-
-    payload_json      TEXT NOT NULL,              -- JSON envelope sent to worker (excluding ephemeral token)
-    result_json       TEXT,                       -- worker decision/output
-    error_json        TEXT,                       -- RFC 9457 error on failure
-    duration_ms       INTEGER,
-
-    create_time       TEXT NOT NULL,
-    update_time       TEXT NOT NULL,
-    complete_time     TEXT
-);
-CREATE INDEX IF NOT EXISTS invocations_pull_queue
-    ON invocations (worker_id, status, next_attempt_time, create_time)
-    WHERE transport = 'pull' AND status IN ('pending', 'leased');
-CREATE INDEX IF NOT EXISTS invocations_http_queue
-    ON invocations (status, next_attempt_time, create_time)
-    WHERE transport = 'http' AND mode = 'async' AND status IN ('pending', 'leased');
-CREATE INDEX IF NOT EXISTS invocations_by_target
-    ON invocations (target_kind, target_id, create_time DESC);
-```
+1. `before_*` hooks run **before** creating a Proposal so reviewers see the normalized/enriched payload in the Review Inbox.
+2. When a human approves a Proposal, Homestead enforces `If-Match: base_etag` to prevent overwriting concurrent edits, commits the change, and atomically enqueues matching `after_*` hooks in the same SQLite transaction.
+3. By default, `before_*` hooks do not re-run on approval. Set `recheck_on_approval: true` on a hook (for example, a spending-cap validator) to force it to re-verify right before commit.
 
 ---
 
-## 4. Wire Protocol (Language-Agnostic Contract)
+## 3. Typed Custom Actions (`actions/{id}`)
 
-Both **Pull Workers** and **Direct HTTP** endpoints receive the exact same JSON envelope and return the exact same JSON response.
+Custom Actions expose explicit domain operations with JSON Schema validation and Permissions v2 CEL rules:
 
-### 4.1 Invocation Request Envelope
+| Scope | HTTP Endpoint | MCP Tool Name |
+| --- | --- | --- |
+| `collection` | `POST /v1/{collection}:{name}` | `action_<collection>_<name>` |
+| `record` | `POST /v1/{collection}/{id}:{name}` | `action_<collection>_<name>` |
+| `global` | `POST /v1/actions/{id}:invoke` | `action_<id>` |
 
-#### For Lifecycle Hooks (`before_*` / `after_*`)
+```sh
+# Create a zero-worker AI action on the `expenses` collection
+homestead action create \
+  --id summarize-expenses \
+  --name summarize \
+  --scope collection \
+  --collection expenses \
+  --allow-cel 'actor.is_authenticated' \
+  --ai-tier smart \
+  --ai-prompt 'Summarize the latest expenses and call out anything unusual.'
 
-```json
-{
-  "invocation_id": "inv_01j...",
-  "lease_token": "lease_9f3...",
-  "kind": "before_create",
-  "hook": "hooks/invoice-totals",
-  "attempt": 1,
-  "deadline_time": "2026-12-19T23:55:05Z",
-  "collection": "invoices",
-  "record_id": null,
-  "actor": {
-    "principal": "users/u8f3k",
-    "client": "apps/billing-agent",
-    "is_agent": true,
-    "is_superuser": false,
-    "groups": ["groups/finance-agents"]
-  },
-  "before": null,
-  "next": {
-    "owner": "users/u8f3k",
-    "items": [{ "qty": 2, "unit_cents": 2100 }]
-  },
-  "changed_fields": ["owner", "items"],
-  "trigger_depth": 0,
-  "origin_hook": null,
-  "api_base_url": "http://127.0.0.1:8080",
-  "token": "hbi_..."
-}
+# Invoke via CLI (or via REST, SDK, or MCP)
+homestead action invoke expenses:summarize
 ```
 
-- For nested collection records (e.g. `gift-cards/transactions`), `collection` is the parent-qualified key (`"gift-cards/transactions"`), `parent` contains the parent resource path (`"gift-cards/gc1"`), and `path` contains the full canonical resource path (`"gift-cards/gc1/transactions/tx1"`, present on `before_update`, `before_delete`, and all `after_*` events).
-- On `after_create` / `after_update` / `after_delete`, `record` contains the committed snapshot (with `id`, `path`, `etag`, `create_time`, `update_time`), `before` contains the pre-change snapshot (for `update`/`delete`), and `changed_fields` lists top-level changed keys.
-- `token` is omitted (`null`) when `token_mode == "none"`.
+- **Tri-state approvals:** Set `--require-proposal-cel 'actor.is_agent'` on any sensitive action (like `invoices/{id}:refund`). When an agent invokes it, Homestead returns `202 Accepted` + an AEP-151 Operation and only dispatches the worker once a human approves.
+- **Sync vs. Async:** `execution_mode: "sync"` returns `200 OK` with `{ output }`; `execution_mode: "async"` returns `202 Accepted` + an AEP-151 Operation completed when the worker finishes.
+- **Automatic discovery:** Actions with `expose_mcp: true` appear in MCP `tools/list` (filtered by caller permissions) and emit `notifications/tools/list_changed` when updated, and appear automatically in live OpenAPI 3.1 (`/v1/openapi.json`).
 
-#### For Custom Actions (`action`)
+---
 
-```json
-{
-  "invocation_id": "inv_01j...",
-  "lease_token": "lease_9f3...",
-  "kind": "action",
-  "action": "actions/invoices-void",
-  "action_name": "void",
-  "scope": "record",
-  "attempt": 1,
-  "deadline_time": "2026-12-19T23:55:15Z",
-  "collection": "invoices",
-  "record_id": "inv_42",
-  "record": { "path": "invoices/inv_42", "id": "inv_42", "total_cents": 4200, "status": "open" },
-  "input": { "reason": "duplicate charge" },
-  "actor": {
-    "principal": "users/u8f3k",
-    "is_agent": false,
-    "is_superuser": false,
-    "groups": []
-  },
-  "trigger_depth": 0,
-  "api_base_url": "http://127.0.0.1:8080",
-  "token": "hbi_..."
-}
+## 4. Proactive Cron Schedules (`schedules/{id}`)
+
+Run recurring background tasks or proactive AI agents directly from Homestead—no external cron daemon or Celery beat required:
+
+```sh
+# Every Monday at 09:00 UTC, draft a weekly digest proposal via built-in AI
+homestead schedule create \
+  --id weekly-digest \
+  --name "Weekly Expense Digest" \
+  --cron "0 9 * * 1" \
+  --ai-tier smart \
+  --ai-mode propose \
+  --ai-target-collection digests \
+  --ai-prompt "Draft a concise weekly summary of team expenses for Monday standup."
+
+# Manage or test-fire schedules anytime
+homestead schedule list
+homestead schedule trigger weekly-digest
+homestead schedule disable weekly-digest
 ```
 
-### 4.2 Worker Response Payloads
+Schedules can target an existing **Custom Action** (`--action`), a **Pull Worker** (`--worker`), an **HTTP endpoint** (`--url`), or a **built-in AI prompt** (`--ai-prompt`), and can be declared directly in `homestead.yaml` under `schedules:`.
 
-#### `before_*` Hook Decisions
+---
 
-```json
-// 1. Allow unchanged
-{ "decision": "allow" }
+## 5. Wire Protocol, Retries & Security Reference
 
-// 2. Mutate (RFC 7396 JSON Merge Patch applied to `next`, then schema-revalidated)
-{
-  "decision": "mutate",
-  "patch": { "total_cents": 4200, "invoice_number": "INV-2026-0042" }
-}
+### CRUD Write Pipeline Order
 
-// 3. Reject (aborts CRUD write with RFC 9457 Problem Details)
-{
-  "decision": "reject",
-  "status": 422,
-  "title": "Invalid invoice",
-  "detail": "Invoice total must be greater than zero",
-  "field_errors": { "items": "at least one positive line item is required" }
-}
+1. **Auth, Guardrails & Permissions v2 (CEL)** + recursion depth check (`trigger_depth <= 5`).
+2. **Schema Validation (Pass 1).**
+3. **Synchronous `before_*` Hooks** (ordered by `priority ASC, id ASC`): each returns `{ "decision": "allow" }`, `{ "decision": "mutate", "patch": {...} }`, `{ "decision": "reject", "status": 422, "title": "...", "detail": "..." }`, or `{ "decision": "require_proposal", "title": "...", "reason": "...", "patch"?: {...} }`. Any `mutate` re-runs schema validation.
+4. **Proposal Gate:** If policy, guardrail, or any `before_*` hook requested approval, stage a Proposal + AEP-151 Operation and return `202 Accepted`.
+5. **Atomic SQLite Commit + Transactional Outbox:** Write the record, append `changes`, and insert matching `after_*` invocations in one SQLite transaction.
+6. **Async Delivery:** Pull Workers, HTTP dispatcher, or AI runner execute outbox jobs with exponential backoff retries (`max_attempts`) and a dead-letter queue replayable via `homestead invocation replay <id>`.
 
-// 4. Dynamically escalate to AEP-151 Proposal & Review Inbox
-{
-  "decision": "require_proposal",
-  "title": "Approve high-value agent invoice",
-  "reason": "Agent-created invoice exceeds $500 autonomous limit",
-  "patch": { "total_cents": 75000 }
-}
-```
+### Invocation Payload & Deduplication
 
-*(Note: `require_proposal` may optionally include `patch` so the hook can both enrich the record and escalate it in one step.)*
+Pull Workers and Direct HTTP endpoints receive the exact same JSON envelope (`invocation_id`, `lease_token`, `kind`, `attempt`, `deadline_time`, `collection`, `record_id`, `parent`, `path`, `actor`, `before`, `next`/`record`, `changed_fields`, `api_base_url: "http://127.0.0.1:8787"`, and optional scoped `token`).
 
-#### `after_*` Hook Completion
+- **At-least-once delivery:** Async retries always carry the **same immutable `invocation_id`** (`X-Homestead-Invocation-Id` header for HTTP; `ctx.invocation_id` for Pull Workers). Use it as your idempotency key so retries never duplicate external charges or emails.
+- **HTTP signing & SSRF protection:** Direct HTTP calls include `X-Homestead-Timestamp` and `X-Homestead-Signature: t=<ts>,v1=<hex hmac-sha256(secret, "{ts}.{raw_body}")>`. URLs must be `https://` by default (set `HOMESTEAD_ALLOW_LOCAL_HOOK_URLS=1` for local dev); link-local metadata IPs are blocked.
+- **Fast-fail Pull Workers:** If no Pull Worker is online for a `fail_closed` sync hook, Homestead fails fast with `503 Service Unavailable` rather than blocking until `timeout_ms`.
 
-```json
-{ "status": "ok", "output": { "email_id": "msg_123" } }
-```
+### Least Privilege & Loop Prevention
 
-#### Custom Action Completion
+- **Superuser-only management:** Agents (`actor.is_agent == true`) are unconditionally blocked (`403`) from managing workers, hooks, actions, schedules, or invocations.
+- **Scoped invocation tokens (`hbi_`):** Choose `token_mode: "none"` (default for pure validators), `"scoped"` (limited strictly to `token_scopes`, never superuser), or `"delegated_actor"` (attenuated intersection of the calling actor and `token_scopes`).
+- **Recursion guard:** Every `hbi_` token tracks `origin_hook` and `trigger_depth`. Hooks skip self-triggering by default (`allow_self_trigger: false`), and chains exceeding `max_trigger_depth` (default `5`) abort cleanly.
 
-```json
-{ "output": { "voided": true, "refund_id": "re_99" } }
-```
-
-### 4.3 Transport 1: Pull Workers
-
-Pull Workers connect outbound using `Authorization: Bearer hbw_...`:
+### Management Endpoints
 
 | Method & Path | Purpose |
 | --- | --- |
-| `POST /v1/workers/{id}:poll` | Long-polls (default `wait_ms: 25000`, `max_items: 1..16`) for pending sync or async invocations targeting `workers/{id}`. Woken instantaneously by an in-memory `tokio::sync::Notify` / `watch` signal—zero polling latency. Also updates `last_heartbeat_time`. Returns `200` with `{ "invocations": [...] }`. |
-| `POST /v1/invocations/{id}:heartbeat` | Extends `lease_expire_time` for long-running async jobs (requires matching `lease_token`). |
-| `POST /v1/invocations/{id}:complete` | Submits the worker decision/output (requires matching `lease_token`). For sync calls, resolves the waiting in-memory `oneshot` channel immediately; for async actions, completes the linked AEP-151 `Operation`. |
-| `POST /v1/invocations/{id}:fail` | Reports an execution error (`retryable: true | false`, `detail`, optional `status`). Retryable async jobs reschedule with exponential backoff + jitter (`min(2^attempt * 1s, 5m)`). |
-
-**Sync Dispatch Fast Path (Pull Workers):**
-1. When a `before_*` hook or sync `action` fires for `transport = "pull"`, Homestead checks whether `workers/{id}` has an active poller or recent heartbeat.
-2. If no worker is online and `failure_policy == "fail_closed"`, Homestead fails fast (`503 Service Unavailable`, RFC 9457 Problem Details naming the unavailable hook/worker) without waiting the full `timeout_ms`. If `failure_policy == "fail_open"`, it logs a warning invocation and treats the hook as `allow`.
-3. Otherwise, Homestead registers an in-memory `oneshot::Sender` keyed by `invocation_id`, notifies the worker's poll channel, and awaits the `oneshot` bounded by `timeout_ms`.
-
-### 4.4 Transport 2: Direct HTTP
-
-For `transport = "http"`, Homestead sends `POST <http_url>` with:
-- `Content-Type: application/json`
-- `X-Homestead-Invocation-Id: inv_01j...`
-- `X-Homestead-Delivery-Attempt: 1`
-- `X-Homestead-Timestamp: 1797753305`
-- `X-Homestead-Signature: t=1797753305,v1=<hex hmac-sha256(secret, "{timestamp}.{raw_body}")>`
-
-**HTTP response mapping:**
-- `2xx` with JSON body → parsed as decision (`before_*`), output (`action`), or acknowledgement (`after_*`).
-- `4xx` (except `408`/`429`) → non-retryable failure (for `before_*` with `fail_closed`, surfaces as `502 Bad Gateway` unless body is valid `{ "decision": "reject", ... }`; for `after_*`, moves directly to `dead_letter`).
-- `408`, `429`, `5xx`, connection error, or timeout → retryable for async `after_*`/actions; applies `failure_policy` (`fail_closed` → `503`/`504`, `fail_open` → `allow`) for sync `before_*`.
-- **SSRF protection:** Direct HTTP URLs must be `https://` by default; `http://127.0.0.1` / `localhost` allowed only when explicitly permitted by server config (`HOMESTEAD_ALLOW_LOCAL_HOOK_URLS=1` or dev mode). Link-local metadata IPs (`169.254.169.254`, etc.) are blocked by default.
-
-### 4.5 Delivery Semantics, Lease Sizing & Worker Deduplication
-
-Async hooks (`after_*`) and async Custom Actions use **at-least-once delivery**:
-
-- **Lease alignment with `timeout_ms`:** When leasing an async HTTP invocation, Homestead automatically sizes `lease_expire_time` to at least `ceil(timeout_ms / 1000) + 30s` (up to 360 s) so a slow HTTP target never has its lease reclaimed while the socket is still in flight. Pull Workers can extend long jobs via `POST /v1/invocations/{id}:heartbeat`.
-- **When retries happen:** If the server crashes mid-delivery, a worker lease expires without `:complete`/`:fail`, or a worker/HTTP target returns a retryable error (`408`, `429`, `5xx`, network error, or `{ "retryable": true }`), Homestead increments `attempt` and redelivers the **same** invocation ID with exponential backoff until `max_attempts` is reached (then marks it `dead_letter`).
-- **How workers deduplicate side effects:** Every delivery of the same logical event carries the **same immutable invocation ID**:
-  - **Direct HTTP:** read the `X-Homestead-Invocation-Id` header (and `X-Homestead-Delivery-Attempt` for attempt count).
-  - **Pull Workers:** read `invocation.id` (and `invocation.attempt`).
-  - Record processed invocation IDs in a durable table or pass `invocation.id` as the upstream provider's idempotency key (e.g., Stripe `Idempotency-Key`, email message ID) so retries never duplicate external side effects.
-
----
-
-## 5. Security, Least Privilege & Loop Prevention
-
-### 5.1 Anti-Escalation (Aligned with Auth v2)
-- All management endpoints (`/v1/workers*`, `/v1/hooks*`, `/v1/actions*`, `/v1/invocations*` admin replay/cancel) require `actor.is_superuser == true` **and** unconditionally return `403 Forbidden` whenever `actor.is_agent == true`.
-- A prompt-injected agent can **never** register a hook, alter a hook's `http_url`, mint a worker token, or weaken `failure_policy`.
-
-### 5.2 Scoped Invocation Tokens (`kind = "hook_invocation"`, prefix `hbi_`)
-- Minted per invocation with `expire_time = deadline_time + 30s` (and revoked immediately on `:complete`/`:fail` for sync invocations).
-- Three explicit modes configured on each hook/action:
-  - `none`: No token minted (safest default for pure `before_*` validators/mutators).
-  - `scoped`: Mints an app-style scoped token limited strictly to `token_scopes` (e.g., `["audit_events:write"]`). `is_superuser` is always `false`.
-  - `delegated_actor`: Attenuates the calling actor's identity intersected with `token_scopes`—preserving row-level ownership, groups, and `is_agent` flags so a hook acting on behalf of an agent cannot escalate past what that agent/user could do.
-
-### 5.3 Recursion & Infinite Loop Protection
-- Every `hbi_` token stores `origin_hook` (e.g. `hooks/invoice-totals`) and `trigger_depth` (caller's `trigger_depth + 1`) on the token record (and in `ActorContext`).
-- **Self-trigger suppression:** When evaluating hooks for a write initiated by a token with `origin_hook == H`, hook `H` is automatically skipped unless `H.allow_self_trigger == true`.
-- **Global depth cap:** Default `max_trigger_depth = 5` (configurable up to `16`).
-  - If a write exceeds `max_trigger_depth` while firing `before_*` hooks, Homestead aborts with `422 Unprocessable Entity` (`detail: "hook trigger depth limit (5) exceeded"`).
-  - Async `after_*` chains exceeding `max_trigger_depth` are not enqueued and are logged in `invocations` with `status = "failed"` and a clear recursion diagnostic.
-
----
-
-## 6. Custom Actions Across REST, OpenAPI, SDK, CLI & MCP
-
-### 6.1 AEP HTTP Routes
-
-| Scope | Endpoint | Behavior |
-| --- | --- | --- |
-| Collection action | `POST /v1/{collection}:{action_name}` | Evaluates `allow_cel` / `require_proposal_cel`, validates body against `input_schema`, invokes worker (`200 OK` for `sync`, `202 Accepted` + AEP-151 `Operation` for `async` or proposal). |
-| Record action | `POST /v1/{collection}/{id}:{action_name}` | Loads record (enforcing `Read` visibility first so invisible records return `404`), evaluates CEL with `{ actor, record, input }`, validates `input_schema`, invokes worker. |
-| Global action | `POST /v1/actions/{id}:invoke` | Same flow without a parent collection/record. |
-
-### 6.2 Permissions v2 & Proposals Integration
-- Action CEL expressions (`allow_cel`, `require_proposal_cel`) use the exact same compiled CEL engine as collection policies, with bindings:
-  - `actor` (`id`, `principal`, `is_agent`, `is_superuser`, `groups`, `client`)
-  - `input` (validated action request body)
-  - `record` (for `record`-scoped actions)
-- If `require_proposal_cel` evaluates to `true`, Homestead creates a `Proposal` with a new `ProposalChange::ActionInvoke { action_id, collection, record_id, input }` variant and returns `202 Accepted` + `operations/{id}`. When a human approves the proposal, Homestead dispatches the action to its worker and completes the operation with the action's output!
-
-### 6.3 Automatic MCP, OpenAPI, SDK & CLI Exposure
-- **MCP (`crates/server/src/mcp.rs`):**
-  - Enabled actions with `expose_mcp == true` are dynamically added to `tools/list` as `action_<collection>_<name>` (or `action_<id>` for global actions), using the action's `description` and `input_schema` directly as the MCP tool's `inputSchema`.
-  - Creating/updating/deleting an action emits `notifications/tools/list_changed` to connected MCP SSE sessions.
-  - Calling the MCP tool invokes the exact same action handler (including Permissions v2, `require_proposal` → auto-subscribed AEP-151 `Operation`, and async `Operation` completion notifications).
-- **OpenAPI 3.1 (`/v1/openapi.json`):**
-  - Dynamically includes `POST /v1/{collection}:{action_name}` and `POST /v1/{collection}/{id}:{action_name}` paths with their real `input_schema` and `output_schema`.
-  - Collection schemas include an `x-homestead-hooks` extension listing attached `before_*` / `after_*` hooks (`id`, `event`, `mutates_fields`, `can_require_proposal`, `failure_policy`).
-- **Introspection (`/v1/types/{collection}` & `/v1/policies:explain`):**
-  - `GET /v1/types/{collection}` returns `hooks` and `actions` metadata for that collection.
-  - `POST /v1/policies:explain` includes `matched_hooks` (which `before_*` hooks will run for the simulated write and whether any declare `can_require_proposal`).
-- **JS/TS SDK (`sdk/js/homestead.js`):**
-  - Client invocation: `await client.collection("invoices").action("void", "inv_42", { reason })` (automatically supports `waitForOperation` on `202 Accepted`).
-  - Worker runtime helper: `client.worker("billing-service", { token })` with `.beforeCreate(col, fn)`, `.beforeUpdate(col, fn)`, `.beforeDelete(col, fn)`, `.afterCreate(col, fn)`, `.afterUpdate(col, fn)`, `.afterDelete(col, fn)`, `.action(name, fn)`, `.start()` (concurrency, heartbeats, graceful `SIGINT` shutdown, and per-invocation `hb` client).
-- **CLI (`homestead`):**
-  - `homestead worker create|list|rotate-token|delete`
-  - `homestead hook create|list|enable|disable|delete`
-  - `homestead action create|list|invoke|delete`
-  - `homestead invocation list|get|replay`
-
----
-
-## 7. Management API Summary
-
-All management endpoints require `superusers` auth (`is_agent == false`):
-
-| Method & Path | Description |
-| --- | --- |
-| `POST /v1/workers` / `GET /v1/workers` / `GET /v1/workers/{id}` / `PATCH /v1/workers/{id}` / `DELETE /v1/workers/{id}` | Manage worker identities and inspect online status (`online: bool`, `last_heartbeat_time`). Creating a worker returns its one-time `hbw_` token. |
-| `POST /v1/workers/{id}:rotateToken` | Revoke old worker token(s) and issue a new one-time `hbw_` token. |
-| `POST /v1/hooks` / `GET /v1/hooks` / `GET /v1/hooks/{id}` / `PATCH /v1/hooks/{id}` / `DELETE /v1/hooks/{id}` | CRUD for lifecycle hooks (`before_*` / `after_*`). |
-| `POST /v1/actions` / `GET /v1/actions` / `GET /v1/actions/{id}` / `PATCH /v1/actions/{id}` / `DELETE /v1/actions/{id}` | CRUD for Custom Actions. |
-| `GET /v1/invocations` / `GET /v1/invocations/{id}` | Inspect execution history, latency, payloads, decisions, and dead-letter errors (filterable by `target_id`, `status`, `collection`, `worker_id`). |
-| `POST /v1/invocations/{id}:replay` | Re-enqueue a `failed` or `dead_letter` async invocation for immediate retry. |
-
+| `GET/POST /v1/workers`, `GET/PATCH/DELETE /v1/workers/{id}`, `POST /v1/workers/{id}:rotateToken` | Manage Pull Worker identities and `hbw_` tokens |
+| `POST /v1/workers/{id}:poll`, `POST /v1/invocations/{id}:{heartbeat,complete,fail}` | Pull Worker execution protocol |
+| `GET/POST /v1/hooks`, `GET/PATCH/DELETE /v1/hooks/{id}` | Manage CRUD and proposal lifecycle hooks |
+| `GET/POST /v1/actions`, `GET/PATCH/DELETE /v1/actions/{id}` | Manage typed Custom Actions |
+| `GET/POST /v1/schedules`, `GET/PATCH/DELETE /v1/schedules/{id}`, `POST /v1/schedules/{id}:trigger` | Manage proactive cron schedules |
+| `GET /v1/invocations`, `GET /v1/invocations/{id}`, `POST /v1/invocations/{id}:replay` | Inspect execution logs and replay dead-letter jobs |

@@ -25,7 +25,11 @@ const DOC_GROUPS = [
     items: [
       {
         slug: 'getting-started',
-        summary: 'Install single-binary Homestead, create collections, connect the JS/TS SDK or MCP agent, and deploy.',
+        summary: 'Install single-binary Homestead, run homestead up / dev / serve, connect the JS/TS SDK or MCP agent, and deploy.',
+      },
+      {
+        slug: 'blueprints-and-static-hosting',
+        summary: 'Declarative homestead.yaml Blueprints (homestead up, dev, apply, export), static frontend hosting (--public-dir), cookie isolation, and zero-config SDK.',
       },
       {
         slug: 'expense-approval-agent',
@@ -33,7 +37,7 @@ const DOC_GROUPS = [
       },
       {
         slug: 'architecture',
-        summary: 'Single-binary Rust architecture: SQLite store, AEP REST pipeline, SSE streams, MCP server, and workspace crates.',
+        summary: 'Single-binary Rust architecture: SQLite store, AEP REST pipeline, SSE streams, MCP server, schedules, AI proxy, and workspace crates.',
       },
     ],
   },
@@ -42,19 +46,19 @@ const DOC_GROUPS = [
     items: [
       {
         slug: 'aep-client-sdk',
-        summary: 'AEP REST API, live OpenAPI 3.1, @myhomestead/sdk, OAuth 2.1 PKCE, CEL queries, :batchGet, ?expand=, and offline sync.',
+        summary: 'AEP REST API, live OpenAPI 3.1, zero-config @myhomestead/sdk, OAuth 2.1 PKCE, CEL queries, :batchGet, ?expand=, and offline sync.',
       },
       {
         slug: 'auth-v2',
-        summary: 'Isolated superusers, built-in users collection, Argon2id passwords, WebAuthn passkeys, OAuth2/OIDC, and RFC 8628 device flow.',
+        summary: 'Isolated superusers & cookies (hs_admin vs hs_session), built-in users collection, Argon2id passwords, WebAuthn passkeys, OAuth2/OIDC, and RFC 8628 device flow.',
       },
       {
         slug: 'permissions-v2',
-        summary: 'Nested groups, expiring grants, collection and field-level CEL policies, read redaction, token attenuation, and policies:explain.',
+        summary: 'Nested groups & group managers, expiring grants, collection & field CEL policies (including policy.approve and opt-in public access), read redaction, token attenuation, and policies:explain.',
       },
       {
         slug: 'hooks-and-actions',
-        summary: 'Language-agnostic before_*/after_* lifecycle hooks, typed Custom Actions, Pull Workers, signed HTTP webhooks, and transactional outbox.',
+        summary: 'CRUD & proposal lifecycle hooks, typed Custom Actions, proactive cron schedules, zero-worker AI handlers, Pull Workers, signed HTTP webhooks, and transactional outbox.',
       },
       {
         slug: 'library-api',
@@ -67,15 +71,15 @@ const DOC_GROUPS = [
     items: [
       {
         slug: 'agents',
-        summary: 'Streamable HTTP MCP server (/mcp), 22 built-in tools + dynamic action_* tools, Claude Code plugin, SSE proposal wakeups, CEL cookbook, and subagent token attenuation.',
+        summary: 'Streamable HTTP MCP server (/mcp), 36 built-in permission-filtered tools + dynamic action_* tools, Claude Code plugin, SSE proposal wakeups, revision loops, and subagent token attenuation.',
       },
       {
         slug: 'access-and-proposals',
-        summary: 'Tri-state authorization (Allow / RequireProposal / Deny), AEP-151 Long-Running Operations (202 Accepted), and human-in-the-loop Proposals.',
+        summary: 'Tri-state authorization (Allow / RequireProposal / Deny), AEP-151 Operations (202 Accepted), HITL revision loop, 1-click undo, multi-tenant policy.approve, and agent guardrails kill switch.',
       },
       {
         slug: 'app-ai-service',
-        summary: 'Brokered local-first AI service (Ollama, LM Studio, or optional cloud) with logical tiers (fast, smart, vision), privacy locks, and quotas.',
+        summary: 'Brokered local-first AI service (Ollama, LM Studio, or optional cloud) with logical tiers (fast, smart, vision), OpenAI-compatible proxy (/v1/ai/openai/v1/*), privacy locks, and quotas.',
       },
     ],
   },
@@ -88,7 +92,7 @@ const DOC_GROUPS = [
       },
       {
         slug: 'troubleshooting',
-        summary: 'Common fixes for ports, passkeys, recovery keys, HTTPS reverse proxies, and local AI setup.',
+        summary: 'Common fixes for ports, static hosting console at /_/, passkeys, guardrails, proposals, Pull Workers, and local AI setup.',
       },
     ],
   },
@@ -98,7 +102,7 @@ function rewriteForStarlight(content, { isExample = false } = {}) {
   let out = content;
   if (isExample) {
     out = out.replace(
-      /\]\(([a-zA-Z0-9._-]+\.(?:mjs|js|ts|json))\)/g,
+      /\]\(([a-zA-Z0-9._-]+\.(?:mjs|js|ts|json|ya?ml))\)/g,
       (_, file) => `](${REPO_BLOB_BASE}/examples/expense-approval-agent/${file})`,
     );
   }
@@ -118,7 +122,7 @@ function rewriteForRawMarkdown(content, { isExample = false } = {}) {
   let out = content;
   if (isExample) {
     out = out.replace(
-      /\]\(([a-zA-Z0-9._-]+\.(?:mjs|js|ts|json))\)/g,
+      /\]\(([a-zA-Z0-9._-]+\.(?:mjs|js|ts|json|ya?ml))\)/g,
       (_, file) => `](${REPO_BLOB_BASE}/examples/expense-approval-agent/${file})`,
     );
   }
@@ -198,15 +202,16 @@ if (uncategorized.length > 0) {
 
 const llmsTxt = `# Homestead
 
-> Open-source, self-hosted Backend-as-a-Service (BaaS) in a single Rust binary backed by one SQLite database—built for both web/mobile apps and AI agents. Define collections once to get an AEP REST API, live OpenAPI 3.1, typed JS/TS SDK, real-time SSE, Auth v2, tri-state CEL permissions with field redaction and human-in-the-loop proposals, language-agnostic Pull Workers & Custom Actions, and a native OAuth 2.1 Streamable HTTP MCP server.
+> Open-source, self-hosted Backend-as-a-Service (BaaS) in a single Rust binary backed by one SQLite database—built for both web/mobile apps and AI agents. Define collections, policies, hooks, schedules, and static frontends in \`homestead.yaml\` or via API to get an AEP REST API, live OpenAPI 3.1, zero-config JS/TS SDK, real-time SSE, Auth v2, tri-state CEL permissions with field redaction, human-in-the-loop proposals (with revision loops, 1-click undo, multi-tenant approvals, and runtime guardrails), Pull Workers & zero-worker AI hooks/schedules, an OpenAI-compatible AI proxy, and a native OAuth 2.1 Streamable HTTP MCP server.
 
 ## Quick Facts for Agents
-- Default local endpoints: Data UI \`http://localhost:8787/\`, AEP REST \`http://localhost:8787/v1/\`, Live OpenAPI 3.1 \`http://localhost:8787/v1/openapi.json\`, Streamable HTTP MCP \`http://localhost:8787/mcp\`.
+- Default local endpoints: Console \`http://localhost:8787/\` (or \`/_/\` when hosting a frontend at \`/\`), AEP REST \`http://localhost:8787/v1/\`, Live OpenAPI 3.1 \`http://localhost:8787/v1/openapi.json\`, OpenAI proxy \`http://localhost:8787/v1/ai/openai/v1/\`, Streamable HTTP MCP \`http://localhost:8787/mcp\`.
+- Declarative setup: run \`homestead dev --open --typegen src/homestead.d.ts\` or \`homestead up <dir|github:owner/repo>\` with \`homestead.yaml\`.
 - Connect Claude Code via MCP: \`claude mcp add --transport http homestead http://localhost:8787/mcp\`
 - Install Claude Code plugin (MCP + skill): \`/plugin marketplace add myhomestead/homestead\` then \`/plugin install homestead@homestead\`.
-- Generate live TypeScript types from running server: \`homestead typegen --out src/homestead.d.ts\`.
-- Tri-state writes: mutating calls return \`200 OK\` (committed), \`202 Accepted\` (AEP-151 Operation + pending Proposal; check \`hs.isOperation(res)\` or pass \`{ wait: true }\`), or \`403 Forbidden\`.
-- Policy JSON shape: \`{ default_posture, read, create, update, delete, fields }\` where \`fields.<name>\` is top-level (not nested inside \`read\`).
+- Live project context & types: \`homestead context\`, \`homestead typegen --out src/homestead.d.ts\`, and \`homestead explain --verb update --resource <path>\`.
+- Tri-state writes: mutating calls return \`200 OK\` (committed), \`202 Accepted\` (AEP-151 Operation + pending Proposal; check \`hs.isOperation(res)\` or pass \`{ wait: true }\`), or \`403 Forbidden\`. Reviewers can also \`requestChanges\` (moving proposals to \`needs_revision\` for \`revise_proposal\`), \`undo\`, or flip \`homestead guardrails set --mode active|propose_only|read_only|paused\`.
+- Policy JSON shape: \`{ default_posture, read, create, update, delete, approve, fields }\` where \`fields.<name>\` and \`approve.{allow,deny}\` are top-level.
 - Complete single-file documentation bundle: [llms-full.txt](${SITE_URL}/llms-full.txt)
 
 ${llmsSections.join('\n\n')}

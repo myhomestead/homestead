@@ -1,8 +1,6 @@
 # Homestead SDK (`@myhomestead/sdk`)
 
-An AEP-native, zero-dependency Client SDK for Node 22+, Bun, Deno, Vite, Next.js,
-CLIs, and Pull Workers. See the [AEP Client SDK Guide](https://myhomestead.dev/docs/aep-client-sdk/)
-and the runnable [Expense Approval Agent example](https://github.com/myhomestead/homestead/tree/main/examples/expense-approval-agent).
+An AEP-native, zero-dependency Client SDK for browsers, Node 22+, Bun, Deno, Vite, Next.js, CLIs, and Pull Workers. See the [API & JavaScript SDK Guide](https://myhomestead.dev/docs/aep-client-sdk/) and the runnable [Expense Approval Agent example](https://github.com/myhomestead/homestead/tree/main/examples/expense-approval-agent).
 
 ## Install
 
@@ -16,7 +14,10 @@ npm install @myhomestead/sdk
 import { createClient } from "@myhomestead/sdk";
 import type { CollectionRecordMap } from "./homestead.d.ts"; // from `homestead typegen`
 
-// Token mode (scripts, Node/Bun, server-side, agents, local dev)
+// Zero-config inside a Homestead-hosted browser app (--public-dir or Blueprint):
+// const hs = createClient<CollectionRecordMap>();
+
+// Token mode (scripts, Node/Bun, server-side, agents, local dev):
 const hs = createClient<CollectionRecordMap>({
   url: "http://localhost:8787",
   token: process.env.HOMESTEAD_TOKEN,
@@ -29,6 +30,9 @@ for await (const expense of hs.collection("expenses").iterate({
 })) {
   console.log(expense.path, expense.merchant, expense.amount);
 }
+
+// Nested sub-collections
+const subtasks = hs.parent("projects/pr1").collection("tasks");
 
 // AEP-134 Merge Patch + AEP-154 ETag optimistic concurrency retry loop
 await hs.collection("expenses").mutate("expenses/exp-coffee", (e) => ({
@@ -44,19 +48,16 @@ const single = await hs.get("notes/nt-1", { expand: ["author"] });
 await hs.links.create("notes/nt-1", "from_document", "documents/doc-1");
 const thumbUrl = hs.blobs.url("blobs/bl-1", { variant: "thumb", format: "webp" });
 
-// Real-time SSE watch + global FTS5 search
+// Real-time SSE watch + global hybrid (FTS5 + semantic) search
 const stop = hs.collection("expenses").watch((ev) => console.log(ev.op, ev.record));
 const hits = await hs.search("apple");
 ```
 
-For browser apps, pass `auth: { mode: "oauth", clientName: "My App" }` to use
-Homestead's built-in **OAuth 2.1 + PKCE S256** flow with automatic refresh-token
-rotation, or sign in end-users with `hs.auth.signInWithPassword(...)`.
+For external browser apps, pass `auth: { mode: "oauth", clientName: "My App" }` to use Homestead's built-in **OAuth 2.1 + PKCE S256** flow with automatic refresh-token rotation, or sign in end-users with `hs.auth.signInWithPassword(...)`.
 
-## 2. Human-in-the-Loop Proposals & Operations
+## 2. Human-in-the-Loop Proposals, Revisions & Operations
 
-When a Permissions v2 policy or `before_*` hook returns `RequireProposal`, mutating
-methods return an AEP-151 `Operation` (`done: false`):
+When a Permissions v2 policy, `before_*` hook, or guardrail returns `RequireProposal`, mutating methods return an AEP-151 `Operation` (`done: false`):
 
 ```ts
 const res = await hs.collection("expenses").update("exp-laptop", { status: "approved" });
@@ -65,6 +66,12 @@ if (hs.isOperation(res)) {
   const done = await hs.operations.wait(res);
   console.log("Final result:", done.response);
 }
+
+// Reviewer helpers: "Pending My Approval" queue, revision loop, and 1-click undo
+const pending = await hs.proposals.list({ status: "pending", canDecide: true });
+await hs.proposals.requestChanges(pending[0], "Attach the receipt blob first");
+await hs.proposals.approve(pending[0], { note: "Verified" });
+await hs.proposals.undo(pending[0]);
 ```
 
 ## 3. Pull Workers (Lifecycle Hooks & Custom Actions)
@@ -76,7 +83,7 @@ const worker = hs.worker("payout-worker", { token: process.env.HOMESTEAD_WORKER_
 
 worker.afterUpdate("expenses", async (ctx) => {
   // Deduplicate repeated deliveries using `ctx.invocation_id`
-  await ctx.hs.collection("payouts").create({
+  await ctx.hs!.collection("payouts").create({
     invocation_id: ctx.invocation_id,
     expense: ctx.record.path,
     amount: ctx.record.amount,
@@ -87,7 +94,6 @@ worker.afterUpdate("expenses", async (ctx) => {
 await worker.start();
 ```
 
-See the [Hooks & Custom Actions Guide](https://myhomestead.dev/docs/hooks-and-actions/) for delivery semantics,
-`recheck_on_approval`, lease heartbeats, and dead-letter replay.
+See the [Hooks, Custom Actions & Schedules Guide](https://myhomestead.dev/docs/hooks-and-actions/) for zero-worker AI hooks, cron schedules, `recheck_on_approval`, lease heartbeats, and dead-letter replay.
 
 Test: `npm --prefix sdk/js test` (Node 22+).

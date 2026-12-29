@@ -1,94 +1,93 @@
-# Backups, recovery and moving
+# Backups & Recovery
 
-## The recovery key
+Homestead stores all of your structured data in one SQLite database (`homestead.db`) and uploaded files beside it (`homestead.db.files/`). Built-in backups produce **encrypted, deduplicated snapshots** that are safe to store in any local folder, external drive, or cloud-synced directory (iCloud Drive, Dropbox, Google Drive, OneDrive, S3/rclone).
 
-The admin gets a recovery key when they set up (`XXXX-XXXX-…`, 160 random
-bits). It's shown once, to write down. It does two jobs:
+---
 
-- **Getting back in.** `POST /v1/sessions:recover {recovery_key}` signs in
-  the first admin when every device and passkey is gone. It allows 5 tries
-  an hour, and every use is logged and shown to the admins.
-- **Opening backups.** It's the only way to decrypt one.
+## 1. The Emergency Recovery Key
 
-The hub keeps only an Argon2id hash of the key. Making a new key
-(`POST /v1/homestead:createRecoveryKey`) replaces the old one. Backups made
-earlier still need the old key.
+During setup—or anytime in **Settings → Backups** (`#/settings`)—generate an emergency recovery key (`XXXX-XXXX-...`, 160 random bits). It is displayed **once** so you can save it in a password manager or print it.
 
-## Backups
+Your recovery key serves two purposes:
+1. **Decrypting backups:** It is the only key that can decrypt and restore your `.hsbackup` snapshots.
+2. **Emergency account recovery:** `POST /v1/sessions:recover` (`{ "recovery_key": "..." }`) lets a superuser regain access if every passkey and device is lost (rate-limited to 5 attempts/hour and logged to `/v1/auth-events`).
 
-Backups use an encrypted, deduplicated repository inside your backup folder
-(Format 2, with full backward compatibility for Format 1 portable files).
-Everything is encrypted with XChaCha20-Poly1305 in 1 MB chunks using a random
-data key wrapped with a key derived from your recovery key (Argon2id). Chunks
-are numbered and authenticated with the header as AAD, so a cut-off, reordered,
-or tampered backup fails verification and restore instead of half-restoring.
-See `crates/core/src/backup.rs` for the format.
+Homestead stores only an Argon2id hash of the recovery key. Generating a new key (`POST /v1/homestead:createRecoveryKey`) replaces the active key for future backups—keep the old key if you may still need to open older snapshots.
 
-- **Deduplicated mode (default, `blob_mode: "deduplicated"`):** each daily
-  `.hsbackup` snapshot holds only the encrypted SQLite database (`VACUUM INTO`)
-  and blob manifest, while every file is encrypted **once** into
-  `<folder>/blobs/<2-hex>/<hmac>.hsblob` (keyed HMAC filenames prevent leaking
-  content hashes to cloud folders). Unchanged files are never rewritten or
-  re-uploaded, and pruning old snapshots automatically garbage-collects
-  unreferenced `.hsblob` files once no retained snapshot needs them.
-- **Database-only mode (`blob_mode: "db_only"`):** optional setting for tight
-  cloud quotas — daily `.hsbackup` snapshots contain only the encrypted
-  database (records, settings, apps, and people) without copying file blobs.
-- **When:** once a day while the hub runs, starting an hour after it
-  starts. `POST /v1/homestead:backup` backs up right away.
-- **How many:** it keeps the newest 14 (`keep`, 1-365).
-- **Where:** `<db>.backups` by default. `PATCH /v1/homestead/backup-settings
-  {"folder": "/Volumes/Backup", "blob_mode": "deduplicated"}` changes it. Any
-  folder works, including a cloud-synced one (iCloud Drive, Dropbox, Google
-  Drive, OneDrive), since it only ever holds ciphertext.
-- `GET /v1/backups` lists snapshots along with deduplicated repository storage
-  stats (`repo`).
-- `GET /v1/backups/{name}:download` streams a self-contained portable
-  `.hsbackup` archive (assembling deduplicated blobs on the fly); add
-  `?mode=snapshot` to download the raw snapshot file directly.
-- `POST /v1/homestead:verifyBackup` checks the latest backup header, or with
-  `recovery_key` decrypts the database (`PRAGMA integrity_check`) and verifies
-  the AEAD tag and SHA-256 of every referenced deduplicated blob without
-  writing files to temp disk.
-- If a nightly backup fails, admins get a note.
+---
 
-## Moving to a new computer
+## 2. Encrypted Deduplicated Backups
 
-1. Install the macOS desktop app (or `homestead-hub`) on the new computer and
-   open it. It opens on the setup screen.
-2. Choose **Restore a backup**, pick either your **Homestead Backups folder**
-   (calls `POST /v1/homestead:restoreFromFolder`, local-only, restoring
-   deduplicated files directly from disk) or a portable `.hsbackup` file
-   (calls `POST /v1/homestead:restore`), and enter the recovery key. Both work
-   only before setup.
-3. Everything comes back: records, files, apps, shares, people and their
-   sign-ins. Turn the old computer's Homestead off.
+Every snapshot is encrypted with **XChaCha20-Poly1305** in 1 MB authenticated chunks using a random data key wrapped with a key derived from your recovery key (Argon2id). Chunks are numbered and bound to the header via AAD, so truncated, reordered, or tampered archives fail verification instead of partially restoring.
 
-Without the desktop app:
-`HOMESTEAD_RECOVERY_KEY=… homestead serve --db new.db --restore /path/to/Homestead\ Backups`
-(accepts either a backup folder or a `.hsbackup` file).
+### Storage Modes
 
-Passkeys are tied to the address they were made at. If the new computer
-serves the Homestead at a different address, sign in with the recovery key
-or local sign-in and add new passkeys. Behind a reverse proxy, the address
-stays the same.
+- **Deduplicated mode (`blob_mode: "deduplicated"`, default):** Each `.hsbackup` snapshot holds the encrypted SQLite database (`VACUUM INTO`) and a blob manifest, while each uploaded file is encrypted **once** into `<folder>/blobs/<2-hex>/<hmac>.hsblob` (keyed HMAC filenames hide content hashes from cloud storage providers). Unchanged files are never re-encrypted or re-uploaded, and pruning old snapshots garbage-collects unreferenced `.hsblob` files automatically.
+- **Database-only mode (`blob_mode: "db_only"`):** Snapshots contain only the encrypted SQLite database (records, schemas, policies, users, apps, hooks, and settings) without copying file blobs—useful for tight storage quotas.
 
-## Change feed & offline sync
+### Running & Verifying Backups
 
-`GET /v1/changes` (and `GET /v1/changes:stream` for SSE) is a feed of changes since a cursor, filtered to what the
-caller may see. `@myhomestead/sdk` uses it for live updates and
-reconnecting offline edits. See [`docs/aep-client-sdk.md`](aep-client-sdk.md).
+Use the Console (**Settings → Backups**) or the CLI:
 
-## The access log
+```sh
+# Trigger an immediate encrypted backup
+homestead backup now
 
-`GET /v1/access-log?days=7&principal=` (admins) counts, per day, what each
-app and guest read and changed in each collection. It doesn't track people
-using their own Homestead. It keeps 90 days. Sign-ins and access changes
-are in `GET /v1/auth-events`.
+# List snapshots and deduplicated repository storage stats
+homestead backup list
 
-## Not done yet
+# Verify the latest snapshot header, or full DB integrity + every blob AEAD tag & SHA-256
+homestead backup verify --recovery-key "XXXX-XXXX-..."
+```
 
-- Copying backups off-site peer-to-peer to another family member's Homestead.
-- Restoring one record or file from a backup. For now it's all or nothing;
-  undo and revisions cover most mistakes.
-- Choosing what time of day backups run.
+### Schedule, Retention & Location
+
+- **Automatic schedule:** Runs once every 24 hours while `homestead serve` is running (first run 1 hour after startup).
+- **Retention:** Keeps the newest **14** snapshots by default (`keep`: `1`–`365`).
+- **Location:** `<db>.backups` by default. Change it in **Settings → Backups** or via:
+  ```sh
+  PATCH /v1/homestead/backup-settings
+  { "folder": "/Volumes/Backups/Homestead", "blob_mode": "deduplicated", "keep": 30 }
+  ```
+
+### Backup API Endpoints
+
+| Method & Path | Purpose |
+| --- | --- |
+| `POST /v1/homestead:backup` | Run a backup immediately |
+| `GET /v1/backups` | List snapshots and deduplicated storage stats |
+| `GET /v1/backups/{name}:download` | Stream a self-contained portable `.hsbackup` file (`?mode=snapshot` downloads the raw snapshot) |
+| `POST /v1/homestead:verifyBackup` | Verify header, or decrypt & run `PRAGMA integrity_check` + blob verification when `recovery_key` is provided |
+| `PATCH /v1/homestead/backup-settings` | Configure destination folder, `blob_mode`, and retention count |
+
+---
+
+## 3. Restoring & Moving to a New Machine
+
+### Via CLI (Headless / Server / Docker)
+
+Point `homestead serve` at a fresh database path with `--restore` (accepts either a deduplicated backup folder or a portable `.hsbackup` file):
+
+```sh
+HOMESTEAD_RECOVERY_KEY="XXXX-XXXX-..." \
+homestead serve --db /path/to/new/homestead.db --restore /path/to/backup-folder
+```
+
+### Via First-Run Setup UI
+
+1. Install and start Homestead on the new machine before completing first-run setup.
+2. On the setup screen, choose **Restore a backup**.
+3. Select either your encrypted backup folder (`POST /v1/homestead:restoreFromFolder`) or a portable `.hsbackup` file (`POST /v1/homestead:restore`), and enter your recovery key.
+
+Everything comes back intact: collections, records, blobs, users, groups, grants, policies, hooks, actions, schedules, and settings.
+
+> **Passkeys after moving:** WebAuthn passkeys are bound to the origin (domain) where they were created. If your new server uses the same HTTPS domain behind a reverse proxy, existing passkeys keep working. If the URL changed, sign in with email + password or your recovery key and register new passkeys.
+
+---
+
+## 4. Audit & Activity Logs
+
+- **Change feed (`GET /v1/changes`, `GET /v1/changes:stream`):** Ordered change log filtered to each caller's permissions, powering real-time SSE and offline sync.
+- **Access log (`GET /v1/access-log?days=7&principal=`):** Operator view summarizing daily per-collection reads and writes by apps and agents (retained for 90 days).
+- **Auth events (`GET /v1/auth-events`):** Full audit trail of logins, failed attempts, password resets, impersonations, and session revocations.
+- **Agent Activity (`#/activity`):** Real-time view of connected MCP sessions, agent mutations, and 1-click undo.
