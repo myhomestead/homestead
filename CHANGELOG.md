@@ -6,6 +6,18 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Added
+
+- OAuth 2.1 `propose` scopes, self-explain policy support (`explain_policy`), and permission-filtered MCP discovery (`tools/list`, `resources/list`, `describe_homestead`) (#145).
+- Agent-complete `homestead.yaml` Blueprints, CLI (`homestead context`, `homestead explain`, `homestead token attenuate`), and expanded 36-tool MCP catalog (`batch_get`, `list_revisions`, `list_blobs`, `inspect_blob`, `upload_blob`, `create_link`, `delete_link`, `undelete_record`, `attenuate_token`, `ai_generate`, `list_blueprints`, `plan_blueprint`, `propose_blueprint`, plus declarative `mcp_prompts`) (#146).
+- Proactive cron schedules (`schedules/{id}`, `homestead schedule`), zero-worker AI hooks/actions/schedules (`--ai-prompt` / `transport: "ai"`), proposal lifecycle hooks (`after_proposal_create`, `after_proposal_decide`), and an OpenAI-compatible AI proxy (`/v1/ai/openai/v1/models`, `/v1/ai/openai/v1/chat/completions`) (#147).
+- Human-in-the-loop proposal revision loop (`:requestChanges`, `:revise`, `revise_proposal` MCP tool, `needs_revision` status), 1-click proposal undo (`:undo`, `homestead proposal undo`), runtime agent guardrails (global `active` / `propose_only` / `read_only` / `paused` kill switch and per-agent write/delete velocity limits via `homestead guardrails`), and the **Agent Activity** Console view (`#/activity`) (#148).
+- Multi-tenant human proposal approvals supporting group managers (`role: "manager"`), per-collection `policy.approve.{allow,deny}` CEL rules, and `?can_decide=true` reviewer queues (#149).
+
+### Changed
+
+- Overhauled documentation guides, `llms.txt` sync, and `myhomestead.dev` landing & comparison pages for public launch (#150, #151).
+
 ## [0.2.0] - 2026-12-26
 
 ### Added
