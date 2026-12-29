@@ -15,8 +15,8 @@ name = "homestead"
 path = "src/main.rs"
 
 [dependencies]
-homestead-core = { version = "0.2.0", path = "../core" }
-homestead-server = { version = "0.2.0", path = "../server" }
+homestead-core = { version = "0.3.0", path = "../core" }
+homestead-server = { version = "0.3.0", path = "../server" }
 serde.workspace = true
 serde_json.workspace = true
 ureq.workspace = true

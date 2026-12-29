@@ -6,6 +6,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-29
+
 ### Added
 
 - OAuth 2.1 `propose` scopes, self-explain policy support (`explain_policy`), and permission-filtered MCP discovery (`tools/list`, `resources/list`, `describe_homestead`) (#145).
@@ -16,7 +18,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Changed
 
-- Overhauled documentation guides, `llms.txt` sync, and `myhomestead.dev` landing & comparison pages for public launch (#150, #151).
+- Overhauled documentation guides, `llms.txt` sync, `myhomestead.dev` landing & comparison pages, README, and repository templates for launch (#150, #151, #152).
+- Enabled OIDC Trusted Publishing for crates.io and npm in `publish-packages.yml` (#153).
 
 ## [0.2.0] - 2026-12-26
 
@@ -49,6 +52,7 @@ Initial public release of Homestead.
 - Embedded React + Tailwind v4 Console UI, runnable flagship example (`examples/expense-approval-agent`), and public documentation site (`myhomestead.dev`) with `llms.txt` / `llms-full.txt`.
 - Multi-platform CLI & package distribution: GitHub Releases (macOS, Linux, Windows), Homebrew tap, Scoop bucket, crates.io + `cargo-binstall`, npm (`@myhomestead/sdk`), multi-arch Docker/GHCR images (`linux/amd64`, `linux/arm64`), Nix flake, and shell/PowerShell installers.
 
-[Unreleased]: https://github.com/myhomestead/homestead/compare/v0.2.0...HEAD
+[Unreleased]: https://github.com/myhomestead/homestead/compare/v0.3.0...HEAD
+[0.3.0]: https://github.com/myhomestead/homestead/compare/v0.2.0...v0.3.0
 [0.2.0]: https://github.com/myhomestead/homestead/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/myhomestead/homestead/releases/tag/v0.1.0

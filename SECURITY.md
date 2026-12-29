@@ -8,8 +8,8 @@ Security fixes are applied to the latest release on the `main` branch.
 
 | Version | Supported |
 | --- | --- |
-| `0.2.x` / `main` | Yes |
-| `< 0.2.0` | No |
+| `0.3.x` / `main` | Yes |
+| `< 0.3.0` | No |
 
 ## Reporting a Vulnerability
 
