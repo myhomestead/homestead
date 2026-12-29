@@ -299,6 +299,52 @@ pre {
   margin-top: 26px;
 }
 
+.hero-install-pill {
+  margin: 18px auto 0;
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+  max-width: 100%;
+  padding: 6px 8px 6px 14px;
+  border-radius: var(--radius-control);
+  background: var(--surface);
+  border: 1px solid var(--border-strong);
+  box-shadow: 0 2px 10px -4px rgba(22, 43, 32, 0.08);
+}
+
+.hero-install-prompt {
+  font-family: var(--font-mono);
+  font-size: 13px;
+  color: var(--ink-muted);
+  user-select: none;
+}
+
+.hero-install-pill code {
+  font-family: var(--font-mono);
+  font-size: 13px;
+  color: var(--ink);
+  overflow-x: auto;
+  white-space: nowrap;
+}
+
+.hero-install-copy {
+  padding: 4px 10px;
+  border-radius: 6px;
+  border: 1px solid var(--border);
+  background: var(--surface-subtle);
+  color: var(--ink-secondary);
+  font-size: 12px;
+  font-weight: 600;
+  flex-shrink: 0;
+  transition: background 140ms ease, color 140ms ease, border-color 140ms ease;
+}
+
+.hero-install-copy:hover {
+  background: var(--surface-sage);
+  border-color: var(--border-sage);
+  color: var(--forest-ink);
+}
+
 .console-frame {
   margin-top: 44px;
   background: var(--surface);
@@ -717,6 +763,18 @@ pre {
   border: 1px solid #bfe0cc;
 }
 
+.drawer-notice.is-revision {
+  background: var(--warn-bg);
+  color: var(--warn-text);
+  border: 1px solid #e7d1a3;
+}
+
+.drawer-notice.is-undone {
+  background: var(--surface-tint);
+  color: var(--forest-ink);
+  border: 1px solid var(--border-sage);
+}
+
 .drawer-notice.is-rejected {
   background: var(--deny-bg);
   color: var(--deny-text);
@@ -725,8 +783,16 @@ pre {
 
 .drawer-notice[hidden],
 .drawer-reset-btn[hidden],
-.drawer-actions[hidden] {
+.drawer-actions[hidden],
+.drawer-actions-stack[hidden],
+.drawer-post-actions[hidden] {
   display: none;
+}
+
+.drawer-actions-stack {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
 }
 
 .drawer-actions {
@@ -764,6 +830,27 @@ pre {
   background: var(--forest-hover);
 }
 
+.drawer-btn.is-revise {
+  width: 100%;
+  min-height: 33px;
+  font-size: 12.5px;
+  color: var(--ink-secondary);
+  border-color: var(--border);
+  background: var(--surface-subtle);
+}
+
+.drawer-btn.is-revise:hover {
+  background: var(--warn-bg);
+  border-color: #e7d1a3;
+  color: var(--warn-text);
+}
+
+.drawer-post-actions {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+}
+
 .drawer-reset-btn {
   width: 100%;
   min-height: 34px;
@@ -778,6 +865,16 @@ pre {
 .drawer-reset-btn:hover {
   background: var(--surface-tint);
   color: var(--ink);
+}
+
+.drawer-reset-btn.is-undo {
+  border-color: var(--border-sage);
+  background: var(--surface-sage);
+  color: var(--forest-ink);
+}
+
+.drawer-reset-btn.is-undo:hover {
+  background: #d5e7d9;
 }
 
 /* ---------------- Section Scaffolding ---------------- */
@@ -1099,28 +1196,64 @@ pre {
   background: var(--forest-deep);
   border: 1px solid #234031;
   border-radius: var(--radius-card);
-  padding: 20px 22px;
+  padding: 14px 18px 18px;
   color: #e4f1ea;
+  min-width: 0;
 }
 
-.closing-cmd-label {
+.closing-cmd-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding-bottom: 12px;
+  margin-bottom: 14px;
+  border-bottom: 1px solid rgba(228, 241, 234, 0.12);
+}
+
+.closing-cmd-tabs {
+  display: inline-flex;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+
+.closing-cmd-tab {
+  border: 0;
+  background: transparent;
+  color: #a8c7b3;
   font-size: 12px;
   font-weight: 600;
-  color: #9ec0aa;
-  margin-bottom: 10px;
+  padding: 5px 9px;
+  border-radius: 6px;
+  transition: background 140ms ease, color 140ms ease;
+}
+
+.closing-cmd-tab:hover {
+  color: #ffffff;
+  background: rgba(255, 255, 255, 0.06);
+}
+
+.closing-cmd-tab[aria-selected="true"] {
+  background: var(--forest-mid);
+  color: #ffffff;
 }
 
 .closing-cmd-row {
   display: flex;
   align-items: center;
-  justify-content: space-between;
-  gap: 12px;
+  overflow-x: auto;
+}
+
+.closing-cmd-row[hidden] {
+  display: none;
 }
 
 .closing-cmd-row code {
   font-family: var(--font-mono);
-  font-size: 14px;
+  font-size: 13px;
+  line-height: 1.5;
   color: #ffffff;
+  white-space: nowrap;
 }
 
 /* ---------------- Footer ---------------- */

@@ -1,18 +1,20 @@
 ---
 const rows = [
-  { id: 'p_01f3e7', name: 'Website refresh', status: 'active', updated: '2026-04-16 14:21' },
-  { id: 'p_01f3e8', name: 'Mobile app', status: 'active', updated: '2026-04-15 10:03' },
-  { id: 'p_01f3e9', name: 'Agent workflow', status: 'draft', updated: '2026-04-14 18:47', target: true },
-  { id: 'p_01f3ea', name: 'Data export', status: 'active', updated: '2026-04-13 09:12' },
-  { id: 'p_01f3eb', name: 'Internal tools', status: 'paused', updated: '2026-04-11 16:05' },
-  { id: 'p_01f3ec', name: 'Search improvements', status: 'draft', updated: '2026-04-09 11:40' },
+  { id: 'p_01f3e7', name: 'Website refresh', status: 'active', updated: '2026-12-28 14:21' },
+  { id: 'p_01f3e8', name: 'Mobile app', status: 'active', updated: '2026-12-27 10:03' },
+  { id: 'p_01f3e9', name: 'Agent workflow', status: 'draft', updated: '2026-12-26 18:47', target: true },
+  { id: 'p_01f3ea', name: 'Data export', status: 'active', updated: '2026-12-24 09:12' },
+  { id: 'p_01f3eb', name: 'Internal tools', status: 'paused', updated: '2026-12-22 16:05' },
+  { id: 'p_01f3ec', name: 'Search improvements', status: 'draft', updated: '2026-12-20 11:40' },
 ];
 
+const quickInstallCmd = 'brew install myhomestead/tap/homestead';
+
 const agentSetupPrompt = `Set up Homestead (single-binary SQLite BaaS for apps and AI agents) in this project.
-1. Read https://myhomestead.dev/llms.txt for Homestead's API, SDK, CEL policy, and MCP reference.
-2. Start Homestead locally with \`homestead serve --open\` (default http://localhost:8787).
+1. Read https://myhomestead.dev/llms.txt for Homestead's API, homestead.yaml Blueprints, CEL policies, guardrails, and MCP reference.
+2. Start a project-local backend with \`homestead dev --open --typegen src/homestead.d.ts\` (or \`homestead serve --open\` on http://localhost:8787).
 3. Connect MCP with \`claude mcp add --transport http homestead http://localhost:8787/mcp\` or install the Claude Code plugin (\`/plugin marketplace add myhomestead/homestead\`).
-4. Generate live TypeScript types with \`homestead typegen --out src/homestead.d.ts\`.`;
+4. Dump live schemas, policies, and endpoints anytime with \`homestead context\`.`;
 ---
 
 <section class="hero-section">
@@ -20,7 +22,7 @@ const agentSetupPrompt = `Set up Homestead (single-binary SQLite BaaS for apps a
     <div class="hero-header">
       <h1>A backend built for apps and agents.</h1>
       <p class="hero-sub">
-        SQLite database, auth, file storage, and human-approved MCP — in one self-hosted binary.
+        SQLite database, auth, static hosting, blueprints, and human-approved MCP — in one self-hosted binary.
       </p>
 
       <div class="hero-cta-row">
@@ -36,6 +38,20 @@ const agentSetupPrompt = `Set up Homestead (single-binary SQLite BaaS for apps a
             <path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1" />
           </svg>
           <span id="copy-agent-prompt-label">Copy agent prompt</span>
+        </button>
+      </div>
+
+      <div class="hero-install-pill" aria-label="Quick install command">
+        <span class="hero-install-prompt" aria-hidden="true">$</span>
+        <code>{quickInstallCmd}</code>
+        <button
+          type="button"
+          class="hero-install-copy"
+          id="copy-hero-install-btn"
+          data-copy={quickInstallCmd}
+          aria-label="Copy Homebrew install command"
+        >
+          Copy
         </button>
       </div>
     </div>
@@ -55,19 +71,40 @@ const agentSetupPrompt = `Set up Homestead (single-binary SQLite BaaS for apps a
           <div class="console-nav">
             <div class="console-nav-item is-active">
               <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                <path d="m12 3 8 4.5-8 4.5-8-4.5L12 3Z" />
-                <path d="m4 12 8 4.5 8-4.5" />
-                <path d="m4 16.5 8 4.5 8-4.5" />
+                <ellipse cx="12" cy="5" rx="9" ry="3" />
+                <path d="M3 5v14a9 3 0 0 0 18 0V5" />
+                <path d="M3 12a9 3 0 0 0 18 0" />
               </svg>
-              <span>Collections</span>
+              <span>Data</span>
             </div>
             <div class="console-nav-item">
               <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                 <path d="M4 13V6a2 2 0 0 1 2-2h12a2 2 0 0 1 2 2v7" />
                 <path d="M4 13h4.5l1.5 2.5h4L15.5 13H20v5a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2v-5Z" />
               </svg>
-              <span>Proposals</span>
+              <span>Review Inbox</span>
               <span class="console-nav-badge" id="hero-proposal-count">1</span>
+            </div>
+            <div class="console-nav-item">
+              <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M22 12h-4l-3 9L9 3l-3 9H2" />
+              </svg>
+              <span>Agent Activity</span>
+            </div>
+            <div class="console-nav-item">
+              <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10Z" />
+              </svg>
+              <span>Access &amp; Policy</span>
+            </div>
+            <div class="console-nav-item">
+              <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M6 3v12" />
+                <circle cx="18" cy="6" r="3" />
+                <circle cx="6" cy="18" r="3" />
+                <path d="M18 9a9 9 0 0 1-9 9" />
+              </svg>
+              <span>Hooks &amp; Actions</span>
             </div>
             <div class="console-nav-item">
               <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
@@ -78,25 +115,12 @@ const agentSetupPrompt = `Set up Homestead (single-binary SQLite BaaS for apps a
             </div>
             <div class="console-nav-item">
               <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10Z" />
+                <path d="M12 22v-5" />
+                <path d="M9 8V2" />
+                <path d="M15 8V2" />
+                <path d="M18 8v5a4 4 0 0 1-4 4h-4a4 4 0 0 1-4-4V8Z" />
               </svg>
-              <span>Policies</span>
-            </div>
-            <div class="console-nav-item">
-              <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                <rect x="4" y="8" width="16" height="12" rx="3" />
-                <path d="M12 4v4M9 14h.01M15 14h.01" />
-              </svg>
-              <span>AI &amp; MCP</span>
-            </div>
-            <div class="console-nav-item">
-              <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                <path d="M6 3v12" />
-                <circle cx="18" cy="6" r="3" />
-                <circle cx="6" cy="18" r="3" />
-                <path d="M18 9a9 9 0 0 1-9 9" />
-              </svg>
-              <span>Actions</span>
+              <span>Integrations</span>
             </div>
             <div class="console-nav-divider"></div>
             <div class="console-nav-item">
@@ -112,7 +136,7 @@ const agentSetupPrompt = `Set up Homestead (single-binary SQLite BaaS for apps a
         <div class="console-status-box">
           <div class="console-status-row">
             <span class="status-dot-live" aria-hidden="true"></span>
-            <span>Homestead running</span>
+            <span>Agents: Active</span>
           </div>
           <div class="console-status-url">http://localhost:8787</div>
         </div>
@@ -120,7 +144,7 @@ const agentSetupPrompt = `Set up Homestead (single-binary SQLite BaaS for apps a
 
       <div class="console-main">
         <div class="console-crumb">
-          <span>Collections</span>
+          <span>Data</span>
           <span aria-hidden="true">/</span>
           <strong>Projects</strong>
         </div>
@@ -238,22 +262,40 @@ const agentSetupPrompt = `Set up Homestead (single-binary SQLite BaaS for apps a
           </div>
 
           <div class="drawer-notice is-approved" id="hero-notice-approved" hidden>
-            <strong>Approved.</strong> Saved to SQLite and sent back to the waiting agent.
+            <strong>Approved.</strong> Saved to SQLite and woke the waiting agent over SSE.
+          </div>
+
+          <div class="drawer-notice is-revision" id="hero-notice-revision" hidden>
+            <strong>Changes requested.</strong> Woke the agent over SSE to call <code>revise_proposal</code> with your note.
           </div>
 
           <div class="drawer-notice is-rejected" id="hero-notice-rejected" hidden>
             <strong>Rejected.</strong> Record stayed in <code>draft</code> and the agent was notified.
           </div>
+
+          <div class="drawer-notice is-undone" id="hero-notice-undone" hidden>
+            <strong>Undone.</strong> Rolled back <code>p_01f3e9</code> to <code>draft</code> in one click.
+          </div>
         </div>
 
         <div>
-          <div class="drawer-actions" id="hero-drawer-actions">
-            <button type="button" class="drawer-btn" id="hero-reject-btn">Reject</button>
-            <button type="button" class="drawer-btn is-approve" id="hero-approve-btn">Approve</button>
+          <div class="drawer-actions-stack" id="hero-drawer-actions">
+            <div class="drawer-actions">
+              <button type="button" class="drawer-btn" id="hero-reject-btn">Reject</button>
+              <button type="button" class="drawer-btn is-approve" id="hero-approve-btn">Approve</button>
+            </div>
+            <button type="button" class="drawer-btn is-revise" id="hero-revise-btn">
+              Request changes
+            </button>
           </div>
-          <button type="button" class="drawer-reset-btn" id="hero-reset-btn" hidden>
-            Reset preview
-          </button>
+          <div class="drawer-post-actions" id="hero-post-actions" hidden>
+            <button type="button" class="drawer-reset-btn is-undo" id="hero-undo-btn" hidden>
+              1-click undo
+            </button>
+            <button type="button" class="drawer-reset-btn" id="hero-reset-btn">
+              Reset preview
+            </button>
+          </div>
         </div>
       </div>
     </div>
@@ -280,25 +322,55 @@ const agentSetupPrompt = `Set up Homestead (single-binary SQLite BaaS for apps a
     }
   });
 
+  const heroInstallBtn = document.getElementById('copy-hero-install-btn');
+  heroInstallBtn?.addEventListener('click', async () => {
+    const text = heroInstallBtn.getAttribute('data-copy');
+    if (!text) return;
+    try {
+      await navigator.clipboard.writeText(text);
+      heroInstallBtn.textContent = 'Copied';
+      setTimeout(() => {
+        heroInstallBtn.textContent = 'Copy';
+      }, 1800);
+    } catch {
+      heroInstallBtn.textContent = 'Failed';
+    }
+  });
+
   const approveBtn = document.getElementById('hero-approve-btn');
+  const reviseBtn = document.getElementById('hero-revise-btn');
   const rejectBtn = document.getElementById('hero-reject-btn');
+  const undoBtn = document.getElementById('hero-undo-btn');
   const resetBtn = document.getElementById('hero-reset-btn');
   const actionsWrap = document.getElementById('hero-drawer-actions');
+  const postActions = document.getElementById('hero-post-actions');
   const approvedNotice = document.getElementById('hero-notice-approved');
+  const revisionNotice = document.getElementById('hero-notice-revision');
   const rejectedNotice = document.getElementById('hero-notice-rejected');
+  const undoneNotice = document.getElementById('hero-notice-undone');
   const statusPill = document.getElementById('hero-target-status');
   const badgeCount = document.getElementById('hero-proposal-count');
   const drawerHeading = document.getElementById('hero-drawer-heading');
   const drawerSub = document.getElementById('hero-drawer-sub');
 
-  function setDrawerState(state: 'pending' | 'approved' | 'rejected') {
-    if (!actionsWrap || !resetBtn || !approvedNotice || !rejectedNotice || !statusPill || !badgeCount || !drawerHeading || !drawerSub) return;
+  type DrawerState = 'pending' | 'approved' | 'revision' | 'rejected' | 'undone';
+
+  function setDrawerState(state: DrawerState) {
+    if (
+      !actionsWrap || !postActions || !undoBtn ||
+      !approvedNotice || !revisionNotice || !rejectedNotice || !undoneNotice ||
+      !statusPill || !badgeCount || !drawerHeading || !drawerSub
+    ) return;
+
+    approvedNotice.hidden = state !== 'approved';
+    revisionNotice.hidden = state !== 'revision';
+    rejectedNotice.hidden = state !== 'rejected';
+    undoneNotice.hidden = state !== 'undone';
 
     if (state === 'pending') {
       actionsWrap.hidden = false;
-      resetBtn.hidden = true;
-      approvedNotice.hidden = true;
-      rejectedNotice.hidden = true;
+      postActions.hidden = true;
+      undoBtn.hidden = true;
       statusPill.textContent = 'draft';
       statusPill.className = 'status-pill is-draft';
       badgeCount.textContent = '1';
@@ -307,20 +379,38 @@ const agentSetupPrompt = `Set up Homestead (single-binary SQLite BaaS for apps a
       drawerSub.textContent = 'An agent wants to update a project.';
     } else if (state === 'approved') {
       actionsWrap.hidden = true;
-      resetBtn.hidden = false;
-      approvedNotice.hidden = false;
-      rejectedNotice.hidden = true;
+      postActions.hidden = false;
+      undoBtn.hidden = false;
       statusPill.textContent = 'active';
       statusPill.className = 'status-pill is-active';
       badgeCount.textContent = '0';
       badgeCount.classList.add('is-clear');
       drawerHeading.textContent = 'Proposal approved';
       drawerSub.textContent = 'Applied by reviewer.';
+    } else if (state === 'revision') {
+      actionsWrap.hidden = true;
+      postActions.hidden = false;
+      undoBtn.hidden = true;
+      statusPill.textContent = 'draft';
+      statusPill.className = 'status-pill is-draft';
+      badgeCount.textContent = '1';
+      badgeCount.classList.remove('is-clear');
+      drawerHeading.textContent = 'Needs revision';
+      drawerSub.textContent = 'Waiting for updated proposal.';
+    } else if (state === 'undone') {
+      actionsWrap.hidden = true;
+      postActions.hidden = false;
+      undoBtn.hidden = true;
+      statusPill.textContent = 'draft';
+      statusPill.className = 'status-pill is-draft';
+      badgeCount.textContent = '0';
+      badgeCount.classList.add('is-clear');
+      drawerHeading.textContent = 'Change undone';
+      drawerSub.textContent = 'Reverted to previous revision.';
     } else {
       actionsWrap.hidden = true;
-      resetBtn.hidden = false;
-      approvedNotice.hidden = true;
-      rejectedNotice.hidden = false;
+      postActions.hidden = false;
+      undoBtn.hidden = true;
       statusPill.textContent = 'draft';
       statusPill.className = 'status-pill is-draft';
       badgeCount.textContent = '0';
@@ -331,6 +421,8 @@ const agentSetupPrompt = `Set up Homestead (single-binary SQLite BaaS for apps a
   }
 
   approveBtn?.addEventListener('click', () => setDrawerState('approved'));
+  reviseBtn?.addEventListener('click', () => setDrawerState('revision'));
   rejectBtn?.addEventListener('click', () => setDrawerState('rejected'));
+  undoBtn?.addEventListener('click', () => setDrawerState('undone'));
   resetBtn?.addEventListener('click', () => setDrawerState('pending'));
 </script>

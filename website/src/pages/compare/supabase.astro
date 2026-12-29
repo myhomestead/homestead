@@ -16,32 +16,32 @@ import CompareLayout from '../../components/CompareLayout.astro';
   rows={[
     {
       capability: 'Architecture & Operations',
-      homestead: 'Single Rust binary + one SQLite file. Runs locally, on a small VPS, or embedded inside your Rust app.',
+      homestead: 'Single Rust binary + one SQLite file + homestead.yaml Blueprints & static hosting. Runs locally, on a VPS, or embedded in Rust.',
       alternative: 'Managed Postgres platform (or multi-container Docker stack with GoTrue, PostgREST, Realtime, Kong, Studio).',
     },
     {
       capability: 'Permissions & Approvals',
-      homestead: 'Tri-state CEL rules (Allow / Require approval / Deny) with automatic 202 Accepted AEP-151 Operations.',
+      homestead: 'Tri-state CEL rules (Allow / Require approval / Deny), multi-tenant policy.approve + group managers, revision loops, and 1-click undo.',
       alternative: 'Binary Postgres Row Level Security (RLS). Human approval flows require custom tables, triggers, and UI.',
     },
     {
-      capability: 'MCP & Agent Wakeup',
-      homestead: 'Built-in Streamable HTTP MCP server with scoped OAuth 2.1 grants and automatic SSE wakeup on approval.',
-      alternative: 'External or hosted MCP tooling; waiting for human approval requires custom polling or webhook glue.',
+      capability: 'MCP & Agent Guardrails',
+      homestead: 'Built-in Streamable HTTP MCP (36 permission-filtered tools), zero-polling SSE wakeup, per-agent rate limits, and a live kill switch.',
+      alternative: 'External or hosted MCP tooling; waiting for approval or pausing agents requires custom polling and middleware.',
     },
     {
       capability: 'Field-Level Redaction',
-      homestead: 'Declarative per-field CEL rules (!actor.is_agent) automatically redact sensitive fields on reads and SSE streams.',
+      homestead: 'Declarative per-field CEL rules (!actor.is_agent) automatically redact sensitive fields on reads, search, and SSE streams.',
       alternative: 'Requires Postgres column grants, database views, or custom RPC functions per actor type.',
     },
     {
-      capability: 'Background Actions & Hooks',
-      homestead: 'Outbound Pull Workers in any language (no public endpoint needed) with transactional outbox and invocation deduplication.',
-      alternative: 'Deno Edge Functions, pg_net webhooks, or external queue workers.',
+      capability: 'Automation, Schedules & AI',
+      homestead: 'Zero-worker AI hooks & cron schedules, outbound Pull Workers (zero public ports), transactional outbox, and an OpenAI-compatible proxy.',
+      alternative: 'Deno Edge Functions, pg_cron / pg_net webhooks, or external queue workers.',
     },
     {
-      capability: 'Audit & Activity Trail',
-      homestead: 'Unified trail stitching Proposals, Operations, Record Revisions, and Worker Invocations per record.',
+      capability: 'Audit & Agent Activity',
+      homestead: 'Agent Activity view + unified trail stitching live MCP sessions, Proposals, Operations, Revisions, and Invocations with 1-click undo.',
       alternative: 'Requires custom audit triggers or third-party logging tables.',
     },
     {
@@ -51,9 +51,9 @@ import CompareLayout from '../../components/CompareLayout.astro';
     },
   ]}
   chooseHomestead={[
-    'You want a self-hosted, zero-ops agent backend that starts in seconds with one command.',
-    'You want built-in human approval checkpoints, diff review UI, and zero-polling MCP SSE wakeup.',
-    'You want agents and web apps sharing one SQLite vault with strict field redaction and scoped device/OAuth tokens.',
+    'You want a self-hosted, zero-ops agent backend that starts in seconds with homestead dev or homestead up.',
+    'You want built-in human approval checkpoints, revision loops, 1-click undo, Slack/macOS alerts, and an emergency kill switch.',
+    'You want agents and web apps sharing one SQLite vault with strict field redaction and scoped OAuth 2.1 tokens.',
     'You want to avoid running a multi-container stack or paying per-project cloud minimums.',
   ]}
   chooseAlternative={[
@@ -63,14 +63,14 @@ import CompareLayout from '../../components/CompareLayout.astro';
   ]}
   codeTitle="claude · homestead mcp"
   codeBadge="End-to-end agent loop"
-  codeSnippet={`# Start the entire backend with one binary
-homestead serve --open
+  codeSnippet={`# Start locally with hot-reload on homestead.yaml
+homestead dev --open --typegen src/homestead.d.ts
 
-# Connect Claude Code over Streamable HTTP MCP
+# Connect Claude Code over Streamable HTTP MCP (36 built-in tools)
 claude mcp add --transport http homestead http://localhost:8787/mcp
 
 # Agent writes over $100 pause automatically as 202 Accepted
-# Human approves in Console -> agent wakes over SSE with zero polling`}
+# Human approves, requests revisions, or undoes in Console / CLI / Slack`}
   relatedLinks={[
     { href: '/compare/pocketbase/', label: 'Homestead vs. PocketBase for AI agents' },
     { href: '/compare/human-in-the-loop-mcp/', label: 'Human-in-the-loop MCP server' },
