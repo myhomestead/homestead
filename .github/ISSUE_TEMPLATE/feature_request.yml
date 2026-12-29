@@ -1,0 +1,23 @@
+name: Feature request
+description: Suggest a capability, improvement, or integration for Homestead
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem or use case
+      description: What workflow are you building (for apps or AI agents), and what gets in your way today?
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed solution
+      description: Describe how you'd like this to work (API, homestead.yaml, CLI, MCP, or Console UX).
+    validations:
+      required: true
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives considered
+      description: Optional workarounds or other approaches you've tried.

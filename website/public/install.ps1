@@ -1,7 +1,7 @@
 # Homestead installer for Windows (x86_64)
 # Usage:
 #   irm https://myhomestead.dev/install.ps1 | iex
-#   $env:HOMESTEAD_VERSION="v0.1.0"; irm https://myhomestead.dev/install.ps1 | iex
+#   $env:HOMESTEAD_VERSION="v0.2.0"; irm https://myhomestead.dev/install.ps1 | iex
 
 $ErrorActionPreference = "Stop"
 
@@ -19,7 +19,7 @@ if ($env:HOMESTEAD_VERSION) {
     $Release = Invoke-RestMethod -Uri "https://api.github.com/repos/$Repo/releases/latest" -Headers @{ "User-Agent" = "homestead-installer" }
     $Version = $Release.tag_name
     if (-not $Version) {
-        throw "Could not determine latest Homestead release; set `$env:HOMESTEAD_VERSION (e.g. v0.1.0)."
+        throw "Could not determine latest Homestead release; set `$env:HOMESTEAD_VERSION (e.g. v0.2.0)."
     }
 }
 

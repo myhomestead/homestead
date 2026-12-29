@@ -1,17 +1,21 @@
 # Homestead
 
-**A backend where AI agents can do useful work under rules you control — with human approval when needed.**
+**A backend where apps and AI agents share one SQLite database — under rules you control, with human approval when needed.**
 
-Homestead gives you a complete, single-binary Backend-as-a-Service (BaaS) backed by one SQLite database: dynamic collections with a standard [AEP](https://aep.dev) REST API, live OpenAPI 3.1, real-time SSE change streams, Auth v2 (isolated superusers, built-in `users`, passkeys, external OAuth2/OIDC, RFC 8628 device flow), granular CEL permissions with Proposals & Long-Running Operations, language-agnostic Lifecycle Hooks & Custom Actions (Pull Workers + HTTP), an embedded Data UI Console, an OAuth 2.1 MCP server for AI agents, local-first brokered AI, and encrypted deduplicated backups.
+**[Website & Docs (myhomestead.dev)](https://myhomestead.dev)** · **[Getting Started](https://myhomestead.dev/docs/getting-started/)** · **[60s Expense Agent Demo](examples/expense-approval-agent/README.md)** · **[llms.txt](https://myhomestead.dev/llms.txt)** · **MIT License**
+
+Homestead is an open-source, self-hosted Backend-as-a-Service (BaaS) in a single Rust binary backed by one SQLite database: dynamic collections with a standard [AEP](https://aep.dev) REST API, live OpenAPI 3.1, declarative `homestead.yaml` Blueprints & static SPA hosting, real-time SSE streams, Auth v2 (isolated superusers, passkeys, OAuth2/OIDC, RFC 8628 device flow), tri-state CEL permissions with human-in-the-loop Proposals (revision loops, 1-click undo, multi-tenant `policy.approve`, and a live emergency kill switch), Pull Workers & zero-worker AI hooks/cron schedules, an OpenAI-compatible AI proxy, a 36-tool OAuth 2.1 MCP server, and encrypted deduplicated backups.
+
+---
 
 ## Key Capabilities
 
-- **Single SQLite vault, AEP REST + live OpenAPI 3.1:** Define dynamic collections at runtime via the Data UI, CLI, REST API, or MCP. Every collection gets standard AEP CRUD, CEL filtering (`filter`), ordering, pagination, `:batchGet`, `?expand=`, links, revisions, soft-delete/undelete, and hybrid FTS5 + semantic search.
-- **Agent-native by default (MCP + Proposals + Attenuation):** Connect Claude Code, Cursor, or any MCP client to `/mcp` with Streamable HTTP + SSE resource subscriptions (`homestead://collections/*`, `homestead://records/*`, `homestead://operations/*`). Tri-state CEL policies return `allow`, `deny`, or `require_proposal` (returning HTTP `202` with an AEP-151 Operation until a human approves).
-- **Auth v2 & Granular Permissions v2:** Isolated `superusers` table, built-in `users` auth collection, email+password, WebAuthn passkeys, external OAuth2/OIDC providers, RFC 8628 device authorization for CLI/agents, nested `groups`, `grants`, per-field redaction, token attenuation, and `POST /v1/policies:explain`.
-- **Language-agnostic Hooks & Custom Actions:** Run `before_*` / `after_*` lifecycle hooks and sync/async typed Custom Actions in any language via outbound Pull Workers (zero public ports needed) or signed HTTP webhooks, backed by a transactional outbox and dead-letter replay.
-- **Embeddable Rust Library + TypeScript/JS SDK:** Embed Homestead directly inside a Rust server via `homestead-server`'s `Homestead::builder` / `HomesteadHandle` API, or use `@myhomestead/sdk` (`createClient`, offline sync, SSE `watch()`, Pull Worker runner, and live `homestead typegen`).
-- **Standard HTTP & container deployment:** Run `homestead serve` from the single binary or official multi-arch Docker image (`ghcr.io/myhomestead/homestead`), and put it behind any reverse proxy or tunnel (Caddy, nginx, Tailscale, Cloudflare Tunnel) with `--origin https://your-domain`.
+- **Single SQLite Vault, AEP REST & Live OpenAPI 3.1:** Define collections dynamically via `homestead.yaml`, the Admin Console, CLI, REST, or MCP. Every collection gets AEP CRUD, CEL filtering (`filter`), ordering, cursor pagination, `:batchGet`, `?expand=`, links, revisions, soft-delete/`:undelete`, and hybrid FTS5 + semantic search.
+- **Declarative Blueprints (`homestead.yaml`) & Static Hosting:** Declare schemas, CEL policies, groups, hooks, schedules, MCP prompts, seed records, and a static frontend in one file and launch with `homestead up` or `homestead dev`. Host any SPA with `--public-dir` (Admin Console moves to `/_/` with isolated `hs_admin` vs. `hs_session` cookies and a zero-config browser SDK).
+- **Agent-Native MCP Server (36 Tools) & Tri-State Proposals:** Connect Claude Code, Cursor, or any MCP client to `/mcp` with Streamable HTTP, permission-filtered discovery, and zero-polling SSE wakeups (`homestead://operations/*`). Tri-state CEL policies return `200 OK` (allow), `202 Accepted` (stage a Proposal + AEP-151 Operation), or `403 Forbidden` (deny).
+- **Human Review, Revision Loops, 1-Click Undo & Emergency Kill Switch:** Review diffs in the Console **Review Inbox**, CLI (`homestead proposal`), [Slack bot](integrations/slack/README.md), or [macOS menu-bar app](desktop-macos/README.md). Route approvals to group managers or custom `policy.approve` CEL rules, request agent revisions (`needs_revision` → `revise_proposal`), undo approved writes in one click, cap per-agent write rates, or flip all agents to `propose_only` / `read_only` / `paused` live.
+- **Zero-Worker AI Hooks, Proactive Schedules, Pull Workers & OpenAI Proxy:** Attach `before_*` / `after_*` / proposal hooks, typed Custom Actions (auto-exposed to MCP), and cron schedules (`homestead schedule`) powered by built-in brokered AI (Ollama, LM Studio, or cloud), outbound Pull Workers in any language (zero public ports), or signed HTTP webhooks—plus an OpenAI-compatible proxy at `/v1/ai/openai/v1/*`.
+- **Embeddable Rust Library + Zero-Dependency JS/TS SDK:** Embed Homestead in Rust via `homestead-server` (`Homestead::builder` / `HomesteadHandle`), or use `@myhomestead/sdk` (zero-config browser client, OAuth 2.1 PKCE, offline IndexedDB sync, SSE `watch()`, Pull Worker runner, and live `homestead typegen`).
 
 ---
 
@@ -41,17 +45,24 @@ nix run github:myhomestead/homestead -- serve --open
 docker run -p 8787:8787 -v homestead-data:/data ghcr.io/myhomestead/homestead:latest
 ```
 
-Prebuilt archives and SHA-256 checksums are also published on [GitHub Releases](https://github.com/myhomestead/homestead/releases).
+Prebuilt archives and SHA-256 checksums are published on [GitHub Releases](https://github.com/myhomestead/homestead/releases).
 
-### 2. Start the server
+### 2. Start the server (or boot a Blueprint)
 
 ```sh
+# Start a fresh server and open the Admin Console (http://localhost:8787)
 homestead serve --open
+
+# Or boot a declarative full-stack Blueprint in one command
+homestead up examples/starter-tasks-blueprint --open
+
+# Or start a project-local dev loop with hot-reload on homestead.yaml + live types
+homestead dev --open --typegen src/homestead.d.ts
 ```
 
-On first run, Homestead prints a one-time setup code and opens the Data UI where you create your initial superuser (or set `HOMESTEAD_SUPERUSER_EMAIL` and `HOMESTEAD_SUPERUSER_PASSWORD` for headless bootstrap). Your SQLite database and blobs live in `~/homestead/data/` by default (override with `--dir`, `--db`, or `HOMESTEAD_DIR`).
+On first run of `homestead serve`, Homestead prints a one-time setup code and opens the Admin Console to create your initial superuser (or set `HOMESTEAD_SUPERUSER_EMAIL` and `HOMESTEAD_SUPERUSER_PASSWORD` for headless bootstrap). Your SQLite database and blobs live in `~/homestead/data/` by default (override with `--dir`, `--db`, or `HOMESTEAD_DIR`).
 
-*(An experimental SwiftUI macOS menu-bar runner is also available to build from source in [`desktop-macos/`](desktop-macos/README.md).)*
+*(An experimental SwiftUI macOS menu-bar runner with native proposal notifications is also available to build from source in [`desktop-macos/`](desktop-macos/README.md).)*
 
 ### 3. Install the SDK & connect AI agents
 
@@ -61,46 +72,50 @@ npm install @myhomestead/sdk
 
 ```sh
 homestead login --hub http://localhost:8787 --email admin@example.com --password '...'
-homestead mcp                                  # prints Claude Code / Cursor MCP config
+homestead mcp                                  # print Claude Code / Cursor MCP config
 homestead collection create tasks --fields '[{"name":"title","kind":"string","required":true}]'
 homestead query tasks --filter 'title != ""'
 homestead typegen --out src/homestead.d.ts     # generate live TypeScript definitions
-homestead openapi --out openapi.json           # export live OpenAPI 3.1 schema
-homestead worker create billing-worker         # create a Pull Worker for hooks & actions
-homestead backup                               # create an encrypted deduplicated backup
+homestead context                              # dump live schemas & policies for coding agents
+homestead explain --verb update --resource tasks/ta1 --actor apps/my-agent
+homestead guardrails set --mode propose_only   # flip global agent guardrail live
+homestead backup now                           # create an encrypted deduplicated backup
 ```
 
 ### 4. Try the 60-Second Flagship Demo
 
-See the full permission → proposal → human approval (`recheck_on_approval`) → Pull Worker transient failure & retry → activity trail loop running live against a real `homestead` binary:
+See the full permission → field redaction → proposal → human approval (`recheck_on_approval`) → Pull Worker retry & deduplication → activity trail loop running live:
 
 ```sh
-cargo build -p homestead-cli --bin homestead
 node examples/expense-approval-agent/demo.mjs
+# Or explore the Blueprint interactively in the Console:
+homestead up examples/expense-approval-agent --open
 ```
 
-See [`examples/expense-approval-agent/`](examples/expense-approval-agent/README.md) for the repeatable setup script, idempotent worker, and automated regression test.
+See [`examples/expense-approval-agent/`](examples/expense-approval-agent/README.md) for the `homestead.yaml` Blueprint, repeatable setup script, idempotent worker, and automated regression test.
 
 ---
 
 ## Documentation
 
+Full searchable docs (plus `llms.txt` and raw `.md` mirrors) are live at **[myhomestead.dev](https://myhomestead.dev/docs/getting-started/)**:
+
 | Guide | What's inside |
 | --- | --- |
-| [Flagship Example](examples/expense-approval-agent/README.md) | Runnable end-to-end demo: repeatable setup, MCP reads, proposals, approval rechecks, retry-safe Pull Worker, and activity trail |
-| [Blueprints & Static Hosting](docs/blueprints-and-static-hosting.md) | Declarative `homestead.yaml` Blueprints (`homestead up`, `apply`, `export`, `dev`), conflict safety rules, and `--public-dir` static app hosting |
-| [Getting Started](docs/getting-started.md) | Installing, bootstrapping a superuser, CLI login, SDK setup, and deployment behind HTTPS |
-| [Architecture](docs/architecture.md) | Single-binary Rust architecture: SQLite store, AEP API, real-time SSE, MCP, and AI broker |
-| [Rust Library API](docs/library-api.md) | Embedding Homestead in Rust with `Homestead::builder`, `HomesteadHandle`, local hooks, and local actions |
-| [AEP Client SDK & OpenAPI](docs/aep-client-sdk.md) | `createClient()`, OAuth 2.1 PKCE, CEL query builder, `:batchGet`, `?expand=`, SSE `watch()`, and live OpenAPI 3.1 |
-| [Auth v2](docs/auth-v2.md) | Isolated `superusers`, `users` collection, passwords, passkeys, external OAuth2/OIDC, and RFC 8628 device flow |
-| [Permissions v2](docs/permissions-v2.md) | Nested `groups`, `grants`, collection & field CEL policies, token attenuation, and `policies:explain` |
-| [Access & Proposals](docs/access-and-proposals.md) | Tri-state policy decisions, AEP-151 Long-Running Operations (`202 Accepted`), and human-in-the-loop approval |
-| [Hooks & Custom Actions](docs/hooks-and-actions.md) | `before_*` / `after_*` lifecycle hooks, Pull Workers, HTTP webhooks, transactional outbox, and typed actions |
-| [AI Agents & MCP](docs/agents.md) | Streamable HTTP + SSE MCP server, resource subscriptions, agent detection, and scoped OAuth grants |
-| [Brokered AI Service](docs/app-ai-service.md) | Local-first Ollama / LM Studio and optional cloud model routing with privacy locks and quotas |
-| [Backups & Recovery](docs/backups.md) | Encrypted deduplicated snapshots, verification, emergency recovery keys, and restore |
-| [Troubleshooting & FAQ](docs/troubleshooting.md) | Ports, passkeys, recovery keys, HTTPS reverse proxies, and local AI setup |
+| [Getting Started](docs/getting-started.md) | Installing, `homestead serve` / `up` / `dev`, CLI login, SDK setup, MCP, and HTTPS deployment |
+| [Blueprints & Static Hosting](docs/blueprints-and-static-hosting.md) | Declarative `homestead.yaml` Blueprints (`up`, `dev`, `apply`, `export`), conflict safety rules, `--public-dir` hosting, and cookie isolation |
+| [60s Expense Agent Walkthrough](examples/expense-approval-agent/README.md) | Runnable end-to-end demo: Blueprint + setup, MCP reads, proposals, approval rechecks, retry-safe Pull Worker, and activity trail |
+| [API & JavaScript SDK](docs/aep-client-sdk.md) | Zero-config `createClient()`, OAuth 2.1 PKCE, CEL query builder, `:batchGet`, `?expand=`, SSE `watch()`, and live OpenAPI 3.1 |
+| [Authentication](docs/auth-v2.md) | Isolated `superusers` & cookies, `users` collection, passwords, passkeys, external OAuth2/OIDC, and RFC 8628 device flow |
+| [Permissions](docs/permissions-v2.md) | Nested `groups` & group managers, `grants`, collection/field CEL policies, `policy.approve`, opt-in public rules, token attenuation, and `homestead explain` |
+| [Access, Proposals & Guardrails](docs/access-and-proposals.md) | Tri-state decisions (`200` / `202` / `403`), HITL revision loop, 1-click undo, multi-tenant approvals, emergency kill switch, and rate limits |
+| [Hooks, Actions & Schedules](docs/hooks-and-actions.md) | CRUD & proposal hooks, zero-worker AI handlers, proactive cron schedules, Pull Workers, signed HTTP webhooks, and typed MCP actions |
+| [AI Agents & MCP](docs/agents.md) | Streamable HTTP MCP server (`/mcp`), 36 built-in permission-filtered tools, SSE proposal wakeups, Claude Code plugin, and token attenuation |
+| [Brokered AI & OpenAI Proxy](docs/app-ai-service.md) | Local-first Ollama / LM Studio and optional cloud routing with logical tiers (`fast`, `smart`, `vision`), OpenAI-compatible proxy, privacy locks, and quotas |
+| [Architecture](docs/architecture.md) | Single-binary Rust architecture: SQLite store, unified mutation pipeline, AEP API, SSE, MCP, and workspace crates |
+| [Rust Library API](docs/library-api.md) | Embedding Homestead in Rust with `Homestead::builder`, `HomesteadHandle`, local hooks, local actions, and `McpExtension` |
+| [Backups & Recovery](docs/backups.md) | Encrypted deduplicated snapshots (Argon2id + XChaCha20-Poly1305), verification, emergency recovery keys, and restore |
+| [Troubleshooting & FAQ](docs/troubleshooting.md) | Ports, static hosting Console at `/_/`, passkeys, guardrails, proposals, Pull Workers, and local AI setup |
 
 ---
 
@@ -108,14 +123,16 @@ See [`examples/expense-approval-agent/`](examples/expense-approval-agent/README.
 
 | Path | What it is |
 | --- | --- |
-| `crates/core` | `homestead-core`: SQLite store, dynamic schemas, FTS5 + semantic search, CEL filter & policy engine, Auth v2, Permissions v2, Proposals/LROs, Hooks/Actions/Workers queue, and encrypted backups |
-| `crates/server` | `homestead-server`: embeddable Rust server library — AEP REST API, live OpenAPI 3.1, SSE real-time streams, Streamable HTTP MCP server, brokered AI, and embedded Console UI |
-| `crates/homestead` | `homestead`: single-binary server & CLI (`serve`, `superuser`, `login`, `collections`, `query`, `search`, `typegen`, `openapi`, `token`, `proposal`, `worker`, `hook`, `action`, `invocation`, `mcp`, `backup`) |
-| `examples/expense-approval-agent` | Runnable flagship end-to-end example (repeatable setup, MCP reads, proposals, approval recheck, retry-safe Pull Worker, activity trail) |
-| `desktop-macos` | Thin SwiftUI macOS menu-bar runner supervising `homestead serve` with live proposal notifications ([`desktop-macos/README.md`](desktop-macos/README.md)) |
-| `sdk/js` | `@myhomestead/sdk`: JavaScript/TypeScript AEP client SDK with offline cache, SSE `watch()`, Auth v2, and Pull Worker runner |
-| `web` | React + Vite + Tailwind v4 source for the embedded Console UI (`crates/server/console/`) |
-| `integrations/claude-code` | Claude Code plugin & MCP configuration for Homestead |
+| `crates/core` | `homestead-core`: SQLite store, dynamic schemas, FTS5 + semantic search, CEL filter & policy engine, Auth v2, Permissions v2, Proposals/LROs, Guardrails, Blueprints, Hooks/Actions/Schedules, and encrypted backups |
+| `crates/server` | `homestead-server`: embeddable Rust server — AEP REST API, live OpenAPI 3.1, SSE streams, Streamable HTTP MCP server, brokered AI + OpenAI proxy, static hosting, and embedded Console UI |
+| `crates/homestead` | `homestead`: single-binary server & CLI (`serve`, `dev`, `up`, `apply`, `export`, `blueprint`, `superuser`, `login`, `collections`, `query`, `search`, `typegen`, `openapi`, `context`, `explain`, `token`, `proposal`, `guardrails`, `worker`, `hook`, `action`, `schedule`, `invocation`, `mcp`, `backup`) |
+| `examples/expense-approval-agent` | Runnable flagship end-to-end example (Blueprint, setup, MCP reads, proposals, approval recheck, retry-safe Pull Worker, activity trail) |
+| `examples/starter-tasks-blueprint` | Single-command full-stack Blueprint (`homestead.yaml` + hosted static UI) |
+| `sdk/js` | `@myhomestead/sdk`: zero-dependency JS/TS AEP client SDK with offline cache, SSE `watch()`, Auth v2, and Pull Worker runner |
+| `web` | React + Vite + Tailwind v4 source for the embedded Admin Console (`crates/server/console/`) |
+| `website` | Public website and Starlight documentation (`myhomestead.dev`) |
+| `desktop-macos` | SwiftUI macOS menu-bar runner supervising `homestead serve` with live proposal notifications ([`desktop-macos/README.md`](desktop-macos/README.md)) |
+| `integrations/claude-code` | Claude Code plugin & MCP configuration for Homestead ([`integrations/claude-code/README.md`](integrations/claude-code/README.md)) |
 | `integrations/slack` | Slack Socket Mode approval bot for real-time proposal notifications and Approve/Reject actions ([`integrations/slack/README.md`](integrations/slack/README.md)) |
 
 ---
@@ -129,5 +146,6 @@ cargo build -p homestead-cli --bin homestead && node --test examples/expense-app
 npm --prefix web run typecheck && npm --prefix web run build:console
 npm --prefix sdk/js test && npm --prefix integrations/slack test && make lint-js
 node --test e2e/harness.test.mjs
+npm --prefix website run build
 HOMESTEAD_LIVE_HUB_TEST=1 swift test --package-path desktop-macos
 ```
