@@ -1,77 +1,38 @@
-# Homestead-Brokered AI Service (`hs.ai`)
+# Brokered AI Service & OpenAI Proxy
 
-Status: Implemented.
+Homestead separates **external AI agents** (connecting into your data over `/mcp`) from **brokered AI** (your apps, Pull Workers, zero-worker AI hooks, and cron schedules calling an LLM through Homestead).
 
-## 1. Two Distinct Kinds of AI in Homestead
+Brokering AI through Homestead gives you three practical benefits:
 
-Homestead separates **external AI agents** from **brokered in-app AI** so both interactive assistants and backend application logic work cleanly without scattering API keys across frontends and workers:
-
-| Kind | Examples | Mechanism | Credentials Needed |
-| --- | --- | --- | --- |
-| **External AI Agents & Assistants** | Querying collections, drafting updates, running Custom Actions, proposing changes for human review | **OAuth 2.1 MCP Server** (`/mcp`, see [AI Agents & MCP](./agents.md)) | **None** — uses your existing Claude / ChatGPT / Gemini / Cursor client |
-| **In-App & Worker AI (`hs.ai`)** | Auto-classifying uploaded documents, extracting receipt line items from PDFs/images, summarizing records | **Homestead-Brokered AI Service** (`/v1/homestead/ai-settings`, `POST /v1/ai:generate`, `@myhomestead/sdk` `hs.ai.*`) | **Local-first (zero API key)** via auto-detected Ollama / LM Studio; **optional** single cloud API key configured once by an operator |
-
-**Why broker AI through Homestead instead of letting every app and worker call LLM APIs directly?**
-1. **No scattered API keys.** Web apps and Pull Workers authenticate to Homestead with scoped tokens and never hold raw OpenAI, Anthropic, or Gemini keys.
-2. **Configure once, swap providers anywhere.** Configure local Ollama/LM Studio or a cloud provider once in **AI & MCP**. Every app and Pull Worker requests a logical capability tier (`fast`, `smart`, `vision`) and keeps working when you change models.
-3. **Centralized privacy, budgets, and audit logs.** Operators see every app calling AI, can lock sensitive apps to local-only models (`local_only`), and enforce per-app daily request and token budgets.
+1. **Zero scattered API keys:** Web apps, Pull Workers, and third-party SDKs authenticate with scoped Homestead tokens and never hold raw OpenAI, Anthropic, or Gemini keys.
+2. **Local-first by default, swap models in one place:** Configure **Ollama**, **LM Studio**, or a cloud provider once under **Integrations** (`#/integrations`) in the Console. Callers ask for a logical tier (`fast`, `smart`, `vision`)—swap models later without changing app code.
+3. **Privacy locks, budgets & audit logs:** Lock sensitive apps to local-only models (`local_only`), enforce per-app daily request and token budgets, and audit every call.
 
 ---
 
-## 2. Homestead-Wide AI Configuration (`/v1/homestead/ai-settings`)
+## 1. Configuring Providers & Capability Tiers
 
-AI configuration is stored in `Store` (so settings are audited and backed up cleanly, while provider API keys remain in local secret storage and are never exported in plaintext).
+Open **Integrations** (`#/integrations`) in the Console (or call `GET/PATCH /v1/homestead/ai-settings`) to configure your providers. API keys are stored in local secret storage and never exported in plaintext.
 
-### Logical Capability Tiers (Not Provider Model Names)
+### Provider Modes
 
-Apps and workers never hardcode provider model IDs. Instead, they request a **logical capability tier**, and Homestead routes each tier to the configured local or cloud model:
+- **`off`** — Brokered AI disabled. Apps check `hs.ai.available()` and degrade gracefully; MCP agents continue working normally.
+- **Local (`local`)** — Zero API key; prompts stay on your machine. Auto-detects **Ollama** (`127.0.0.1:11434`), **LM Studio** (`127.0.0.1:1234`), or any local OpenAI-compatible server.
+- **Cloud (`cloud`) & Hybrid** — Bring your own **Anthropic**, **OpenAI**, **Gemini**, or OpenAI-compatible API key. You can route tiers independently (for example, local Ollama for `fast` tagging and cloud for `smart` synthesis or `vision` PDF extraction).
 
-| Tier | Intended Use | Latency / Cost Profile |
-| --- | --- | --- |
-| `fast` | Tagging, classification, short structured extraction | Low latency, small local model or fast cloud model |
-| `smart` | Multi-document synthesis, complex structured extraction, drafting | Higher reasoning quality |
-| `vision` | Reading scanned receipts, invoices, PDFs, or images via `blobs` references | Vision-capable local or cloud model |
+### Logical Capability Tiers
 
-### Provider Modes (Local-First Default)
-
-1. **`off`** — No brokered AI configured. Apps degrade gracefully using `hs.ai.available()` / `hs.ai.capabilities()`. MCP agents continue working normally.
-2. **Local auto-detected (`local`)** — Zero API key, prompts stay on your machine:
-   - Auto-detects **Ollama** (`127.0.0.1:11434`), **LM Studio** (`127.0.0.1:1234`), or any local OpenAI-compatible URL.
-   - Suggests tier assignments while letting operators override them in the Console.
-3. **Cloud BYO key (`cloud`)** — Optional provider configuration for **Anthropic**, **OpenAI**, or **Gemini** (or any OpenAI-compatible endpoint). Supports **hybrid routing** (for example, local Ollama for `fast` and cloud for `smart` or `vision`).
+| Tier | Intended Use |
+| --- | --- |
+| `fast` | Classification, tagging, short structured extraction, low-latency `before_*` AI hooks |
+| `smart` | Multi-record synthesis, summaries, drafting proposals, scheduled digests |
+| `vision` | Reading scanned receipts, invoices, images, or PDFs via `blobs/{id}` references |
 
 ---
 
-## 3. Permissions, Privacy Locks & Guardrails
+## 2. Using Brokered AI from `@myhomestead/sdk`
 
-### Scopes
-
-Apps and tokens must explicitly hold AI scopes:
-- **`ai:use`** — Text generation, classification, and structured JSON extraction (`fast` / `smart` tiers).
-- **`ai:vision`** — Passing `blobs/{id}` images/PDFs to the `vision` tier (also requires `ai:use` and `blobs:read`, enforced by Homestead).
-
-### Per-App `local_only` Privacy Lock
-
-- **`GET/PATCH /v1/apps/{id}/ai-policy`:** Operators can lock any app or worker to **Local AI only**.
-- If the active provider for the requested tier is a cloud provider, Homestead **refuses the call** with a structured error rather than silently falling back to a cloud API.
-
-### Quotas, Budgets & Audit Logging
-
-- **Per-app daily request & token budget:** Configurable per app (`429 quota_exceeded` when reached).
-- **Access Log:** Every AI call records actor, tier, provider kind (`local` | `cloud`), blob count, token usage, latency, and outcome.
-
----
-
-## 4. Calling Surfaces (HTTP & `@myhomestead/sdk`)
-
-### HTTP Endpoints
-
-- **`GET /v1/ai/capabilities`** — returns `{ available, tiers: { fast, smart, vision }, local_only, remaining_today }`.
-- **`POST /v1/ai:generate`** — generates text or schema-validated structured JSON (`{ text?, data?, tier, provider_kind, usage }`), with optional `"stream": true` for Server-Sent Events (`delta`, `done`, `error`).
-
-### JavaScript / TypeScript SDK (`@myhomestead/sdk`)
-
-Available in browser apps, Node.js services, and Pull Workers (`hs.ai.*`):
+Apps, Node.js scripts, and Pull Workers call `hs.ai.*` (backed by `GET /v1/ai/capabilities` and `POST /v1/ai:generate`):
 
 ```ts
 import { createClient } from "@myhomestead/sdk";
@@ -82,7 +43,7 @@ const hs = createClient({
 });
 
 if (await hs.ai.available()) {
-  // Structured extraction with blob references (never base64)
+  // Structured JSON extraction with blob references (never base64)
   const { data } = await hs.ai.extract({
     tier: "vision",
     blobs: ["blobs/bl_9f2a1c"],
@@ -99,7 +60,7 @@ if (await hs.ai.available()) {
     max_tokens: 800,
   });
 
-  // Streaming text generation
+  // Streaming text generation over SSE
   await hs.ai.stream(
     { tier: "smart", prompt: "Summarize this quarter's expenses." },
     (delta) => process.stdout.write(delta),
@@ -107,7 +68,7 @@ if (await hs.ai.available()) {
 }
 ```
 
-Available SDK methods:
+**Available SDK methods:**
 - `hs.ai.available()` → `Promise<boolean>`
 - `hs.ai.capabilities()` → `Promise<{ available, tiers, local_only, remaining_today }>`
 - `hs.ai.generate(req)` → `Promise<{ text?, data?, tier, provider_kind, usage }>`
@@ -115,6 +76,48 @@ Available SDK methods:
 - `hs.ai.classify({ text, labels, context?, tier? })` → `Promise<{ label, confidence }>`
 - `hs.ai.extract({ prompt?, text?, blobs?, schema, tier? })` → `Promise<{ data }>`
 
+---
+
+## 3. OpenAI-Compatible Proxy (`/v1/ai/openai/v1/*`)
+
+Already using the official OpenAI SDK, Vercel AI SDK, LangChain, LiteLLM, or a Python/Go client? Point its `baseURL` at Homestead's built-in OpenAI-compatible proxy and pass a scoped Homestead token (`ai:use`) as the API key:
+
+- **`GET /v1/ai/openai/v1/models`** — lists available Homestead tiers (`fast`, `smart`, `vision`) as OpenAI model IDs.
+- **`POST /v1/ai/openai/v1/chat/completions`** — supports standard messages, streaming (`"stream": true`), structured JSON output, and tool calls—while still enforcing Homestead's `local_only` privacy lock, daily quotas, and audit logs.
+
+```ts
+import OpenAI from "openai";
+
+const openai = new OpenAI({
+  baseURL: "http://localhost:8787/v1/ai/openai/v1",
+  apiKey: process.env.HOMESTEAD_TOKEN, // scoped with `ai:use`
+});
+
+const completion = await openai.chat.completions.create({
+  model: "smart", // Homestead tier: "fast" | "smart" | "vision"
+  messages: [{ role: "user", content: "Summarize today's open tasks." }],
+});
+```
+
+---
+
+## 4. Built-In AI for Hooks, Actions, Schedules & MCP
+
+Homestead's brokered AI service also powers:
+- **Zero-worker AI hooks & actions** (`--ai-prompt` / `ai:` in `homestead.yaml`) — see [Hooks, Custom Actions & Schedules](hooks-and-actions.md).
+- **Proactive cron schedules** — draft reports or propose record updates on a schedule without running an external worker.
+- **MCP `ai_generate` tool** — available to authorized MCP clients holding `ai:use`.
+
+---
+
+## 5. Permissions, Privacy Locks & Budgets
+
+- **Required scopes:**
+  - `ai:use` — text generation, classification, structured JSON extraction, and OpenAI proxy access.
+  - `ai:vision` — passing `blobs/{id}` images/PDFs to `vision` (also enforces `ai:use` and `blobs:read` on every referenced blob).
+- **Per-app `local_only` privacy lock (`GET/PATCH /v1/apps/{id}/ai-policy`):** Lock any app or worker to local models only. If the requested tier points at a cloud provider, Homestead refuses the call instead of silently leaking data to the cloud.
+- **Quotas & auditing:** Set per-app daily request and token budgets (`429 quota_exceeded` when reached). Every call logs actor, tier, provider kind (`local` | `cloud`), token usage, latency, and outcome.
+
 **Best practices:**
-1. **Use structured JSON `schema`:** Homestead enforces structured output and validates the returned JSON before populating `data`.
-2. **Pass `blobs` by reference, never base64:** Passing `blobs: ["blobs/bl_..."]` lets Homestead verify `blobs:read` + `ai:vision`, enforce MIME/size limits, and stream bytes directly to the model provider.
+1. Always pass a JSON `schema` when you need machine-readable fields—Homestead enforces structured output and validates the JSON before returning `data`.
+2. Pass files via `blobs: ["blobs/bl_..."]` rather than inline base64 so Homestead verifies `blobs:read` + `ai:vision` and streams bytes directly to the provider.
