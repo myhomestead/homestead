@@ -1,5 +1,9 @@
 ---
-const slug = Astro.locals.starlightRoute?.id?.replace(/^docs\//, '').replace(/\.mdx?$/, '') ?? '';
+const rawId = Astro.locals.starlightRoute?.id ?? '';
+const stripped = rawId.replace(/\.mdx?$/, '');
+const slug = stripped === 'docs' || stripped === 'docs/index'
+  ? 'index'
+  : stripped.replace(/^docs\//, '');
 const rawMdUrl = slug ? `/docs/${slug}.md` : '/llms.txt';
 const title = Astro.locals.starlightRoute?.entry?.data?.title ?? 'Homestead';
 ---

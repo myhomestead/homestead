@@ -1,0 +1,11 @@
+/docs/getting-started.md /docs/quickstart.md 301
+/docs/blueprints-and-static-hosting.md /docs/blueprints.md 301
+/docs/expense-approval-agent.md /docs/tutorial.md 301
+/docs/architecture.md /docs/how-it-works.md 301
+/docs/aep-client-sdk.md /docs/reference/sdk.md 301
+/docs/auth-v2.md /docs/authentication.md 301
+/docs/permissions-v2.md /docs/permissions.md 301
+/docs/hooks-and-actions.md /docs/automation.md 301
+/docs/library-api.md /docs/rust-library.md 301
+/docs/access-and-proposals.md /docs/approvals.md 301
+/docs/app-ai-service.md /docs/ai.md 301
