@@ -6,7 +6,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag to publish (e.g. v0.1.0)"
+        description: "Release tag to publish (e.g. v0.3.0)"
         required: true
         type: string
 
@@ -41,22 +41,47 @@ jobs:
     needs: [resolve]
     runs-on: ubuntu-latest
     timeout-minutes: 30
+    permissions:
+      contents: read
+      id-token: write
     steps:
-      - name: Check crates.io token
-        id: check
+      - name: Check static crates.io token
+        id: static_token
         env:
           CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
         run: |
-          if [[ -z "${CARGO_REGISTRY_TOKEN:-}" ]]; then
-            echo "::notice::CARGO_REGISTRY_TOKEN is not configured; skipping crates.io publish."
-            echo "enabled=false" >> "$GITHUB_OUTPUT"
+          if [[ -n "${CARGO_REGISTRY_TOKEN:-}" ]]; then
+            echo "present=true" >> "$GITHUB_OUTPUT"
           else
+            echo "present=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Authenticate with crates.io via OIDC Trusted Publishing
+        id: crates_oidc
+        if: steps.static_token.outputs.present == 'false'
+        continue-on-error: true
+        uses: rust-lang/crates-io-auth-action@v1
+
+      - name: Resolve crates.io credentials
+        id: check
+        env:
+          STATIC_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
+          OIDC_TOKEN: ${{ steps.crates_oidc.outputs.token }}
+        run: |
+          if [[ -n "${OIDC_TOKEN:-}" ]]; then
+            echo "Using crates.io OIDC Trusted Publishing."
             echo "enabled=true" >> "$GITHUB_OUTPUT"
+          elif [[ -n "${STATIC_TOKEN:-}" ]]; then
+            echo "Using CARGO_REGISTRY_TOKEN secret."
+            echo "enabled=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "::notice::Neither crates.io Trusted Publishing nor CARGO_REGISTRY_TOKEN is configured; skipping crates.io publish."
+            echo "enabled=false" >> "$GITHUB_OUTPUT"
           fi
 
       - name: Checkout release tag
         if: steps.check.outputs.enabled == 'true'
-        uses: actions/checkout@v4
+        uses: actions/checkout@v6
         with:
           ref: ${{ needs.resolve.outputs.tag }}
 
@@ -84,7 +109,7 @@ jobs:
       - name: Publish crates in dependency order
         if: steps.check.outputs.enabled == 'true'
         env:
-          CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
+          CARGO_REGISTRY_TOKEN: ${{ steps.crates_oidc.outputs.token || secrets.CARGO_REGISTRY_TOKEN }}
         shell: bash
         run: |
           set -euo pipefail
@@ -131,33 +156,43 @@ jobs:
       contents: read
       id-token: write
     steps:
-      - name: Check npm token
-        id: check
-        env:
-          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
-        run: |
-          if [[ -z "${NODE_AUTH_TOKEN:-}" ]]; then
-            echo "::notice::NPM_TOKEN is not configured; skipping npm publish."
-            echo "enabled=false" >> "$GITHUB_OUTPUT"
-          else
-            echo "enabled=true" >> "$GITHUB_OUTPUT"
-          fi
-
       - name: Checkout release tag
-        if: steps.check.outputs.enabled == 'true'
-        uses: actions/checkout@v4
+        uses: actions/checkout@v6
         with:
           ref: ${{ needs.resolve.outputs.tag }}
 
-      - name: Set up Node.js
-        if: steps.check.outputs.enabled == 'true'
-        uses: actions/setup-node@v4
+      - name: Set up Node.js (24 / npm 11+ for OIDC Trusted Publishing)
+        uses: actions/setup-node@v6
         with:
-          node-version: "22"
+          node-version: "24"
           registry-url: "https://registry.npmjs.org"
+          package-manager-cache: false
+
+      - name: Determine npm publish readiness
+        id: check
+        env:
+          NPM_TOKEN: ${{ secrets.NPM_TOKEN }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          VERSION="${{ needs.resolve.outputs.version }}"
+
+          if npm view "@myhomestead/sdk@${VERSION}" version >/dev/null 2>&1; then
+            echo "@myhomestead/sdk@${VERSION} is already published; skipping."
+            echo "mode=skip" >> "$GITHUB_OUTPUT"
+          elif [[ -n "${NPM_TOKEN:-}" ]]; then
+            echo "Using NPM_TOKEN secret."
+            echo "mode=token" >> "$GITHUB_OUTPUT"
+          elif npm view "@myhomestead/sdk" name >/dev/null 2>&1; then
+            echo "Using npm OIDC Trusted Publishing."
+            echo "mode=oidc" >> "$GITHUB_OUTPUT"
+          else
+            echo "::notice::@myhomestead/sdk is not on npm yet and NPM_TOKEN is unset. Run one initial 'npm publish --access public' locally, link Trusted Publishing, and re-run."
+            echo "mode=skip" >> "$GITHUB_OUTPUT"
+          fi
 
       - name: Verify SDK version and tests
-        if: steps.check.outputs.enabled == 'true'
+        if: steps.check.outputs.mode != 'skip'
         shell: bash
         run: |
           set -euo pipefail
@@ -169,20 +204,17 @@ jobs:
           fi
           npm --prefix sdk/js test
 
-      - name: Publish @myhomestead/sdk to npm
-        if: steps.check.outputs.enabled == 'true'
+      - name: Publish @myhomestead/sdk via OIDC Trusted Publishing
+        if: steps.check.outputs.mode == 'oidc'
+        working-directory: sdk/js
+        run: npm publish --access public
+
+      - name: Publish @myhomestead/sdk via NPM_TOKEN
+        if: steps.check.outputs.mode == 'token'
         working-directory: sdk/js
         env:
           NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
-        shell: bash
-        run: |
-          set -euo pipefail
-          VERSION="${{ needs.resolve.outputs.version }}"
-          if npm view "@myhomestead/sdk@${VERSION}" version >/dev/null 2>&1; then
-            echo "@myhomestead/sdk@${VERSION} is already published; skipping."
-            exit 0
-          fi
-          npm publish --provenance --access public
+        run: npm publish --provenance --access public
 
   publish-homebrew-tap:
     name: Update Homebrew Tap (myhomestead/homebrew-tap)
