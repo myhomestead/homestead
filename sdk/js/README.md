@@ -1,6 +1,6 @@
 # Homestead SDK (`@myhomestead/sdk`)
 
-An AEP-native, zero-dependency Client SDK for browsers, Node 22+, Bun, Deno, Vite, Next.js, CLIs, and Pull Workers. See the [API & JavaScript SDK Guide](https://myhomestead.dev/docs/aep-client-sdk/) and the runnable [Expense Approval Agent example](https://github.com/myhomestead/homestead/tree/main/examples/expense-approval-agent).
+An AEP-native, zero-dependency Client SDK for browsers, Node 22+, Bun, Deno, Vite, Next.js, CLIs, and Pull Workers. See the [JavaScript / TypeScript SDK Reference](https://myhomestead.dev/docs/reference/sdk/) and the runnable [Expense Approval Agent tutorial](https://myhomestead.dev/docs/tutorial/).
 
 ## Install
 
@@ -94,6 +94,6 @@ worker.afterUpdate("expenses", async (ctx) => {
 await worker.start();
 ```
 
-See the [Hooks, Custom Actions & Schedules Guide](https://myhomestead.dev/docs/hooks-and-actions/) for zero-worker AI hooks, cron schedules, `recheck_on_approval`, lease heartbeats, and dead-letter replay.
+See the [Pull Workers & Webhooks Guide](https://myhomestead.dev/docs/workers/) and [Hooks, Actions & Schedules](https://myhomestead.dev/docs/automation/) for zero-worker AI hooks, cron schedules, `recheck_on_approval`, lease heartbeats, and dead-letter replay.
 
 Test: `npm --prefix sdk/js test` (Node 22+).

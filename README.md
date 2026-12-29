@@ -2,7 +2,7 @@
 
 **A backend where apps and AI agents share one SQLite database — under rules you control, with human approval when needed.**
 
-**[Website & Docs (myhomestead.dev)](https://myhomestead.dev)** · **[Getting Started](https://myhomestead.dev/docs/getting-started/)** · **[60s Expense Agent Demo](examples/expense-approval-agent/README.md)** · **[llms.txt](https://myhomestead.dev/llms.txt)** · **MIT License**
+**[Website & Docs (myhomestead.dev)](https://myhomestead.dev/docs/)** · **[Quickstart](https://myhomestead.dev/docs/quickstart/)** · **[Expense Agent Tutorial](https://myhomestead.dev/docs/tutorial/)** · **[llms.txt](https://myhomestead.dev/llms.txt)** · **MIT License**
 
 Homestead is an open-source, self-hosted Backend-as-a-Service (BaaS) in a single Rust binary backed by one SQLite database: dynamic collections with a standard [AEP](https://aep.dev) REST API, live OpenAPI 3.1, declarative `homestead.yaml` Blueprints & static SPA hosting, real-time SSE streams, Auth v2 (isolated superusers, passkeys, OAuth2/OIDC, RFC 8628 device flow), tri-state CEL permissions with human-in-the-loop Proposals (revision loops, 1-click undo, multi-tenant `policy.approve`, and a live emergency kill switch), Pull Workers & zero-worker AI hooks/cron schedules, an OpenAI-compatible AI proxy, a 36-tool OAuth 2.1 MCP server, and encrypted deduplicated backups.
 
@@ -98,24 +98,29 @@ See [`examples/expense-approval-agent/`](examples/expense-approval-agent/README.
 
 ## Documentation
 
-Full searchable docs (plus `llms.txt` and raw `.md` mirrors) are live at **[myhomestead.dev](https://myhomestead.dev/docs/getting-started/)**:
+Full searchable docs (plus `llms.txt` and raw `.md` mirrors) are live at **[myhomestead.dev/docs](https://myhomestead.dev/docs/)**:
 
 | Guide | What's inside |
 | --- | --- |
-| [Getting Started](docs/getting-started.md) | Installing, `homestead serve` / `up` / `dev`, CLI login, SDK setup, MCP, and HTTPS deployment |
-| [Blueprints & Static Hosting](docs/blueprints-and-static-hosting.md) | Declarative `homestead.yaml` Blueprints (`up`, `dev`, `apply`, `export`), conflict safety rules, `--public-dir` hosting, and cookie isolation |
-| [60s Expense Agent Walkthrough](examples/expense-approval-agent/README.md) | Runnable end-to-end demo: Blueprint + setup, MCP reads, proposals, approval rechecks, retry-safe Pull Worker, and activity trail |
-| [API & JavaScript SDK](docs/aep-client-sdk.md) | Zero-config `createClient()`, OAuth 2.1 PKCE, CEL query builder, `:batchGet`, `?expand=`, SSE `watch()`, and live OpenAPI 3.1 |
-| [Authentication](docs/auth-v2.md) | Isolated `superusers` & cookies, `users` collection, passwords, passkeys, external OAuth2/OIDC, and RFC 8628 device flow |
-| [Permissions](docs/permissions-v2.md) | Nested `groups` & group managers, `grants`, collection/field CEL policies, `policy.approve`, opt-in public rules, token attenuation, and `homestead explain` |
-| [Access, Proposals & Guardrails](docs/access-and-proposals.md) | Tri-state decisions (`200` / `202` / `403`), HITL revision loop, 1-click undo, multi-tenant approvals, emergency kill switch, and rate limits |
-| [Hooks, Actions & Schedules](docs/hooks-and-actions.md) | CRUD & proposal hooks, zero-worker AI handlers, proactive cron schedules, Pull Workers, signed HTTP webhooks, and typed MCP actions |
-| [AI Agents & MCP](docs/agents.md) | Streamable HTTP MCP server (`/mcp`), 36 built-in permission-filtered tools, SSE proposal wakeups, Claude Code plugin, and token attenuation |
-| [Brokered AI & OpenAI Proxy](docs/app-ai-service.md) | Local-first Ollama / LM Studio and optional cloud routing with logical tiers (`fast`, `smart`, `vision`), OpenAI-compatible proxy, privacy locks, and quotas |
-| [Architecture](docs/architecture.md) | Single-binary Rust architecture: SQLite store, unified mutation pipeline, AEP API, SSE, MCP, and workspace crates |
-| [Rust Library API](docs/library-api.md) | Embedding Homestead in Rust with `Homestead::builder`, `HomesteadHandle`, local hooks, local actions, and `McpExtension` |
-| [Backups & Recovery](docs/backups.md) | Encrypted deduplicated snapshots (Argon2id + XChaCha20-Poly1305), verification, emergency recovery keys, and restore |
-| [Troubleshooting & FAQ](docs/troubleshooting.md) | Ports, static hosting Console at `/_/`, passkeys, guardrails, proposals, Pull Workers, and local AI setup |
+| [Welcome](docs/index.md) · [Quickstart](docs/quickstart.md) | 5-minute install, `homestead dev` / `serve` / `up`, first collection, SDK & MCP connection |
+| [Tutorial: Expense Approval Agent](docs/tutorial.md) | Guided walkthrough: Blueprint, MCP redaction, 202 proposals, `recheck_on_approval`, retry-safe Pull Worker |
+| [How Homestead Works](docs/how-it-works.md) | Single-binary SQLite request pipeline, architectural tradeoffs, workspace layout |
+| [Collections, Relations & Files](docs/collections.md) | 10 field kinds & constraints, defaults, `immutable`, nested subcollections, links, content-addressed blobs |
+| [Querying, Search & Realtime](docs/querying-and-realtime.md) | CEL filters, cursor pagination, `?expand=`, `:batchGet`, hybrid FTS5 + semantic search, SSE `watch()`, offline sync |
+| [Authentication & Tokens](docs/authentication.md) | Isolated `superusers` & cookies, `users`, Argon2id, passkeys, OAuth2/OIDC, PKCE, device flow, token attenuation |
+| [Permissions & Multi-Tenancy](docs/permissions.md) | Nested `groups` & managers, `grants`, collection/field CEL policies, field redaction, opt-in public rules, `homestead explain` |
+| [AI Agents & MCP](docs/agents.md) | Streamable HTTP `/mcp`, 36 permission-filtered tools, Claude Code plugin, SSE wakeups, custom MCP prompts |
+| [Human-in-the-Loop Approvals](docs/approvals.md) | Tri-state `200` / `202` / `403`, revision loops (`needs_revision`), multi-tenant `policy.approve`, Console/CLI/Slack/macOS |
+| [Guardrails, Kill Switch & Undo](docs/guardrails.md) | Global `agent_mode` kill switch, per-agent velocity limits, Agent Activity feed, 1-click & bulk undo |
+| [Hooks, Actions & Schedules](docs/automation.md) | `before_*` / `after_*` / proposal hooks, zero-worker AI handlers, Custom Actions, proactive cron schedules |
+| [Pull Workers & Webhooks](docs/workers.md) | Outbound `hbw_` Pull Workers (zero public ports), HMAC-SHA256 webhooks, `invocation_id` deduplication, dead-letter replay |
+| [Brokered AI & OpenAI Proxy](docs/ai.md) | Local Ollama / LM Studio & cloud routing (`fast` / `smart` / `vision`), `/v1/ai/openai/v1/*`, `local_only` locks, quotas |
+| [Blueprints & Static Hosting](docs/blueprints.md) | `homestead.yaml` (`up`, `dev`, `apply`, `export`), conflict/security guards, `--public-dir` hosting & origin isolation |
+| [Going to Production](docs/production.md) | Caddy, nginx, Cloudflare Tunnel, Tailscale, Docker Compose, `systemd`, SQLite sizing, security checklist |
+| [Backups & Recovery](docs/backups.md) | Encrypted deduplicated snapshots (Argon2id + XChaCha20-Poly1305), recovery keys, verification, restore |
+| [Embedding in Rust](docs/rust-library.md) | `Homestead::builder`, `HomesteadHandle`, in-process Rust hooks/actions, and `McpExtension` |
+| [Recipes & Cookbook](docs/recipes.md) | 5 copy-paste patterns: multi-tenant SaaS, React approval inbox, receipt OCR, public blog, nightly AI digest |
+| **Reference:** [SDK](docs/reference/sdk.md) · [CLI & YAML](docs/reference/cli-and-yaml.md) · [CEL, MCP & REST](docs/reference/api-cel-mcp.md) · [Troubleshooting](docs/troubleshooting.md) | Complete `@myhomestead/sdk`, CLI flags, `homestead.yaml` v1 schema, 36 MCP tools, REST endpoints, and FAQ |
 
 ---
 
