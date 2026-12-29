@@ -5,8 +5,18 @@ on:
     tags:
       - "v*"
   workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag when assembling from an existing run (e.g. v0.3.0)"
+        required: false
+        type: string
+      from_run_id:
+        description: "Optional workflow run ID with already-built cli-* artifacts to assemble into a release"
+        required: false
+        type: string
 
 permissions:
+  actions: read
   contents: write
   packages: write
 
@@ -16,6 +26,7 @@ env:
 jobs:
   build-linux:
     name: Build CLI (${{ matrix.target }})
+    if: ${{ inputs.from_run_id == '' }}
     runs-on: ${{ matrix.os }}
     container:
       image: rust:1-bookworm
@@ -62,6 +73,7 @@ jobs:
 
   build-macos-windows:
     name: Build CLI (${{ matrix.target }})
+    if: ${{ inputs.from_run_id == '' }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 30
     strategy:
@@ -231,24 +243,42 @@ jobs:
   publish-release:
     name: Create Draft GitHub Release
     needs: [build-linux, build-macos-windows]
-    if: startsWith(github.ref, 'refs/tags/v')
+    if: >-
+      always() && (
+        (startsWith(github.ref, 'refs/tags/v') && needs.build-linux.result == 'success' && needs.build-macos-windows.result == 'success')
+        || (github.event_name == 'workflow_dispatch' && inputs.from_run_id != '' && inputs.tag != '')
+      )
     runs-on: ubuntu-latest
     permissions:
+      actions: read
       contents: write
     steps:
-      - name: Download all release artifacts
+      - name: Download release artifacts (current run)
+        if: ${{ inputs.from_run_id == '' }}
         uses: actions/download-artifact@v4
         with:
           pattern: cli-*
           path: release-assets
           merge-multiple: true
 
+      - name: Download release artifacts (existing run)
+        if: ${{ inputs.from_run_id != '' }}
+        uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          run-id: ${{ inputs.from_run_id }}
+          pattern: cli-*
+          path: release-assets
+          merge-multiple: true
+
       - name: Generate checksums and package manifests
         working-directory: release-assets
+        env:
+          RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
         shell: bash
         run: |
           set -euo pipefail
-          TAG="${GITHUB_REF_NAME}"
+          TAG="${RELEASE_TAG}"
           VERSION="${TAG#v}"
           REPO="${GITHUB_REPOSITORY}"
 
@@ -335,9 +365,11 @@ jobs:
       - name: Create draft GitHub Release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
         run: |
-          gh release create "${GITHUB_REF_NAME}" \
+          gh release create "${RELEASE_TAG}" \
             release-assets/* \
-            --title "Homestead ${GITHUB_REF_NAME}" \
+            --repo "${GITHUB_REPOSITORY}" \
+            --title "Homestead ${RELEASE_TAG}" \
             --generate-notes \
             --draft
