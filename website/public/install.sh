@@ -2,7 +2,7 @@
 # Homestead installer for macOS and Linux
 # Usage:
 #   curl -fsSL https://myhomestead.dev/install.sh | sh
-#   HOMESTEAD_VERSION=v0.2.0 curl -fsSL https://myhomestead.dev/install.sh | sh
+#   HOMESTEAD_VERSION=v0.3.0 curl -fsSL https://myhomestead.dev/install.sh | sh
 #   HOMESTEAD_INSTALL_DIR=/usr/local/bin curl -fsSL https://myhomestead.dev/install.sh | sh
 
 set -eu
@@ -60,7 +60,7 @@ resolve_version() {
   latest_url="$(curl -fsSLI -o /dev/null -w '%{url_effective}' "https://github.com/${REPO}/releases/latest")"
   tag="${latest_url##*/}"
   if [ -z "$tag" ] || [ "$tag" = "releases" ] || [ "$tag" = "latest" ]; then
-    err "could not determine latest Homestead release from GitHub; set HOMESTEAD_VERSION (e.g. v0.2.0)"
+    err "could not determine latest Homestead release from GitHub; set HOMESTEAD_VERSION (e.g. v0.3.0)"
   fi
   printf '%s' "$tag"
 }
