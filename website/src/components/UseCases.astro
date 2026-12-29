@@ -4,27 +4,49 @@ const examples = [
     domain: 'Finance',
     title: 'Expense approval',
     badge: '60s runnable demo',
-    desc: 'Categorize small receipts automatically, keep internal audit notes hidden from agents, and hold large purchases for Finance sign-off before triggering a payout worker.',
+    desc: 'Categorize small receipts automatically, keep internal audit notes hidden from agents, route large purchases to Finance managers, and trigger a retry-safe payout worker on approval.',
     href: '/docs/expense-approval-agent/',
     linkLabel: 'Run the 60s walkthrough →',
   },
   {
-    domain: 'Support',
-    title: 'Customer refunds',
-    desc: 'Let support agents link orders and draft replies directly in your collections while routing actual refunds through an approval-gated custom action.',
-    href: '/docs/hooks-and-actions/',
-    linkLabel: 'See custom actions →',
+    domain: 'Full-Stack App',
+    title: 'Single-command Blueprint',
+    badge: 'homestead up',
+    desc: 'Ship a schema, CEL rules, seed data, and a static SPA frontend in one homestead.yaml file—with isolated admin/app cookies and a zero-config browser SDK.',
+    href: '/docs/blueprints-and-static-hosting/',
+    linkLabel: 'Read the Blueprints guide →',
   },
   {
-    domain: 'DevOps',
-    title: 'Production releases',
-    desc: 'Automate staging checklists and release notes with a scoped agent token while requiring an on-call human approval before promoting to production.',
-    href: '/docs/permissions-v2/',
-    linkLabel: 'Explore permissions →',
+    domain: 'Proactive Ops',
+    title: 'Scheduled AI triage & digests',
+    desc: 'Run cron-scheduled AI summaries and triage hooks directly inside Homestead—drafting human-reviewed proposals with zero external worker infrastructure.',
+    href: '/docs/hooks-and-actions/',
+    linkLabel: 'See AI hooks & schedules →',
   },
 ];
 
-const serveCmd = 'homestead serve --open';
+const installTabs = [
+  {
+    id: 'brew',
+    label: 'Homebrew',
+    cmd: 'brew install myhomestead/tap/homestead && homestead serve --open',
+  },
+  {
+    id: 'shell',
+    label: 'macOS / Linux',
+    cmd: 'curl -fsSL https://myhomestead.dev/install.sh | sh && homestead serve --open',
+  },
+  {
+    id: 'docker',
+    label: 'Docker',
+    cmd: 'docker run -p 8787:8787 -v homestead-data:/data ghcr.io/myhomestead/homestead:latest',
+  },
+  {
+    id: 'windows',
+    label: 'Windows',
+    cmd: 'irm https://myhomestead.dev/install.ps1 | iex',
+  },
+];
 ---
 
 <section id="examples" class="section-block is-tinted">
@@ -32,7 +54,7 @@ const serveCmd = 'homestead serve --open';
     <div class="section-head-left">
       <h2 class="section-title">Built for real workflows.</h2>
       <p class="section-lead">
-        Store your app's data in SQLite and let agents handle routine work while humans sign off on high-stakes actions.
+        Store your app's data in SQLite and let agents handle routine work while humans review high-stakes actions in Console, CLI, Slack, or macOS.
       </p>
     </div>
 
@@ -61,7 +83,7 @@ const serveCmd = 'homestead serve --open';
     <div>
       <h2 class="section-title">100% open source. One SQLite file you own.</h2>
       <p class="section-lead">
-        Self-host Homestead as a single Rust binary, run it in Docker, or embed it in your own server.
+        Self-host Homestead as a single Rust binary, run it in Docker, or embed it directly inside your Rust server.
       </p>
       <div class="closing-actions">
         <a class="btn btn-primary btn-lg" href="/docs/getting-started/">Get started</a>
@@ -70,28 +92,64 @@ const serveCmd = 'homestead serve --open';
     </div>
 
     <div class="closing-cmd-box">
-      <div class="closing-cmd-label">Start locally in one command</div>
-      <div class="closing-cmd-row">
-        <code>$ {serveCmd}</code>
-        <button type="button" class="inline-copy-btn" id="copy-serve-cmd" data-copy={serveCmd}>Copy</button>
+      <div class="closing-cmd-head">
+        <div class="closing-cmd-tabs" role="tablist" aria-label="Install Homestead">
+          {installTabs.map((tab, i) => (
+            <button
+              type="button"
+              role="tab"
+              class="closing-cmd-tab"
+              aria-selected={i === 0 ? 'true' : 'false'}
+              data-install-tab={tab.id}
+            >
+              {tab.label}
+            </button>
+          ))}
+        </div>
+        <button type="button" class="inline-copy-btn" id="copy-install-cmd">Copy</button>
       </div>
+      {installTabs.map((tab, i) => (
+        <div class="closing-cmd-row" data-install-panel={tab.id} hidden={i !== 0}>
+          <code>$ {tab.cmd}</code>
+        </div>
+      ))}
     </div>
   </div>
 </section>
 
 <script>
-  const copyServeBtn = document.getElementById('copy-serve-cmd');
-  copyServeBtn?.addEventListener('click', async () => {
-    const text = copyServeBtn.getAttribute('data-copy');
+  const installTabBtns = document.querySelectorAll<HTMLButtonElement>('[data-install-tab]');
+  const installPanels = document.querySelectorAll<HTMLElement>('[data-install-panel]');
+  const copyInstallBtn = document.getElementById('copy-install-cmd');
+
+  function getActiveInstallCmd(): string {
+    const visible = Array.from(installPanels).find((p) => !p.hidden);
+    const raw = visible?.querySelector('code')?.textContent ?? '';
+    return raw.replace(/^\$\s*/, '');
+  }
+
+  installTabBtns.forEach((tab) => {
+    tab.addEventListener('click', () => {
+      const id = tab.getAttribute('data-install-tab');
+      installTabBtns.forEach((other) => other.setAttribute('aria-selected', String(other === tab)));
+      installPanels.forEach((panel) => {
+        panel.hidden = panel.getAttribute('data-install-panel') !== id;
+      });
+      if (copyInstallBtn) copyInstallBtn.textContent = 'Copy';
+    });
+  });
+
+  copyInstallBtn?.addEventListener('click', async () => {
+    const text = getActiveInstallCmd();
     if (!text) return;
     try {
       await navigator.clipboard.writeText(text);
-      copyServeBtn.textContent = 'Copied';
+      copyInstallBtn.textContent = 'Copied';
       setTimeout(() => {
-        copyServeBtn.textContent = 'Copy';
+        copyInstallBtn.textContent = 'Copy';
       }, 1800);
     } catch {
-      copyServeBtn.textContent = 'Failed';
+      copyInstallBtn.textContent = 'Failed';
     }
   });
 </script>

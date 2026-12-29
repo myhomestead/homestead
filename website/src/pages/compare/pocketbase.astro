@@ -15,24 +15,24 @@ import CompareLayout from '../../components/CompareLayout.astro';
   ]}
   rows={[
     {
-      capability: 'Deployment & Storage',
-      homestead: 'Single Rust binary backed by one SQLite database and encrypted deduplicated backups.',
-      alternative: 'Single Go binary backed by SQLite with embedded admin dashboard.',
+      capability: 'Deployment & Blueprints',
+      homestead: 'Single Rust binary + SQLite, declarative homestead.yaml Blueprints (homestead up / dev), static SPA hosting, and encrypted backups.',
+      alternative: 'Single Go binary backed by SQLite with embedded admin dashboard and static file directory.',
     },
     {
       capability: 'AI Agent Protocol (MCP)',
-      homestead: 'Built-in Streamable HTTP MCP server (/mcp) with OAuth 2.1, dynamic tools, and live SSE resource subscriptions.',
+      homestead: 'Built-in Streamable HTTP MCP server (/mcp) with OAuth 2.1, 36 permission-filtered tools + dynamic actions, and live SSE subscriptions.',
       alternative: 'No native MCP server; requires custom middleware or external wrappers.',
     },
     {
       capability: 'Authorization Model',
-      homestead: 'Tri-state Permissions v2 CEL: Allow, Require approval (202 Accepted), or Deny, plus per-field read redaction.',
+      homestead: 'Tri-state Permissions v2 CEL: Allow, Require approval (202 Accepted), or Deny, plus policy.approve multi-tenant rules and field redaction.',
       alternative: 'Binary API rules per collection (allow or deny) without native proposal staging.',
     },
     {
-      capability: 'Human-in-the-Loop Approvals',
-      homestead: 'First-class Proposals, AEP-151 Operations, Review Inbox UI, recheck_on_approval hooks, and zero-polling SSE wakeup.',
-      alternative: 'Requires building custom staging collections, approval states, UI, and notification logic.',
+      capability: 'Human-in-the-Loop & Guardrails',
+      homestead: 'Review Inbox (Console, CLI, Slack, macOS), revision loops, 1-click undo, recheck_on_approval hooks, and live agent kill switch + rate limits.',
+      alternative: 'Requires building custom staging collections, approval states, UI, notifications, and rollback logic.',
     },
     {
       capability: 'Agent Identity Enforcement',
@@ -40,8 +40,8 @@ import CompareLayout from '../../components/CompareLayout.astro';
       alternative: 'Standard user/superuser auth; no built-in distinction between human sessions and autonomous agents.',
     },
     {
-      capability: 'Hooks & Background Work',
-      homestead: 'Language-agnostic outbound Pull Workers (zero public ports), transactional outbox retries, and typed Custom Actions exposed to MCP.',
+      capability: 'Hooks, Schedules & AI',
+      homestead: 'Zero-worker AI hooks & cron schedules, outbound Pull Workers (zero public ports), signed webhooks, transactional outbox, and OpenAI proxy.',
       alternative: 'In-process Go or embedded JavaScript (JSVM) hooks inside the binary.',
     },
     {
@@ -52,8 +52,8 @@ import CompareLayout from '../../components/CompareLayout.astro';
   ]}
   chooseHomestead={[
     'You are connecting Claude Code, Cursor, or custom AI agents directly to your application database.',
-    'You need routine agent writes to run automatically while risky mutations pause for human review.',
-    'You want per-field redaction (!actor.is_agent), token attenuation, and an end-to-end audit trail out of the box.',
+    'You need routine agent writes to run automatically while risky mutations pause for human review, revisions, or 1-click undo.',
+    'You want declarative homestead.yaml Blueprints, zero-worker AI hooks, cron schedules, and an emergency agent kill switch.',
     'You want language-agnostic Pull Workers and typed Custom Actions exposed straight to MCP.',
   ]}
   chooseAlternative={[
@@ -69,7 +69,10 @@ import CompareLayout from '../../components/CompareLayout.astro';
     "require_proposal": "actor.is_agent && (\\"status\\" in changed_fields || next.amount > 100)"
   },
   "delete": {
-    "allow": "actor.is_human && in_group(actor, \\"groups/finance\\")"
+    "require_proposal": "actor.is_agent"
+  },
+  "approve": {
+    "allow": "in_group(actor, \\"groups/finance\\") && next.amount <= 5000"
   },
   "fields": {
     "internal_audit_note": {
@@ -81,6 +84,6 @@ import CompareLayout from '../../components/CompareLayout.astro';
   relatedLinks={[
     { href: '/compare/supabase/', label: 'Homestead vs. Supabase for AI agents' },
     { href: '/compare/human-in-the-loop-mcp/', label: 'Human-in-the-loop MCP server' },
-    { href: '/docs/access-and-proposals/', label: 'How tri-state proposals work' },
+    { href: '/docs/access-and-proposals/', label: 'How tri-state proposals & guardrails work' },
   ]}
 />

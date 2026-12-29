@@ -1,15 +1,43 @@
 ---
 const tabs = [
   {
+    id: 'blueprint',
+    label: 'homestead.yaml',
+    filename: 'homestead.yaml',
+    code: `api_version: homestead/v1
+blueprint: { id: expense-hub, name: Expense Hub }
+
+site:
+  dir: ./dist           # Serve your static SPA at /
+  mount: root           # Admin Console moves to /_/
+
+collections:
+  expenses:
+    fields:
+      - { name: merchant, kind: string, required: true }
+      - { name: amount, kind: number, minimum: 0 }
+      - { name: status, kind: enum, values: [submitted, approved] }
+    policy:
+      default_posture: owner_and_grants
+      update:
+        require_proposal: 'actor.is_agent && next.amount > 100'
+      approve:
+        allow: 'in_group(actor, "groups/finance")'
+
+schedules:
+  weekly-digest:
+    cron: "0 9 * * 1"
+    ai: { tier: smart, mode: propose, target_collection: digests,
+          prompt: "Draft a weekly summary of team expenses." }`,
+  },
+  {
     id: 'sdk',
     label: 'App SDK',
     filename: 'app.ts',
     code: `import { createClient } from "@myhomestead/sdk";
 
-const hs = createClient({
-  url: "http://localhost:8787",
-  token: process.env.HOMESTEAD_TOKEN,
-});
+// Zero-config inside Homestead-hosted apps (or pass { url, token })
+const hs = createClient();
 
 // Create, query, and subscribe in real time
 await hs.collection("projects").create({
@@ -17,28 +45,31 @@ await hs.collection("projects").create({
   status: "active",
 });
 
-const active = await hs.collection("projects").list({
-  filter: 'status == "active"',
+const res = await hs.collection("expenses").update("expenses/exp-laptop", {
+  status: "approved",
 });
 
-hs.collection("projects").watch((ev) => {
-  console.log(ev.op, ev.record);
-});`,
+// Handle 200 OK (committed) vs 202 Accepted (human approval) cleanly
+if (hs.isOperation(res)) {
+  const done = await hs.operations.wait(res);
+  console.log("Approved:", done.response);
+}`,
   },
   {
     id: 'mcp',
     label: 'Connect MCP',
     filename: 'terminal',
-    code: `# 1. Start Homestead locally
-homestead serve --open
+    code: `# 1. Start locally with hot-reload on homestead.yaml
+homestead dev --open --typegen src/homestead.d.ts
 
-# 2. Connect Claude Code, Cursor, or any MCP client
+# 2. Connect Claude Code, Cursor, or any MCP client (36 built-in tools)
 claude mcp add --transport http homestead \\
   http://localhost:8787/mcp
 
-# Routine writes commit immediately (200 OK).
-# High-stakes writes pause as a Proposal (202 Accepted)
-# and wake the agent over SSE once a human approves.`,
+# 3. Inspect or flip live agent guardrails anytime
+homestead guardrails set --mode propose_only
+homestead proposal request-changes pr_8a1b --note "Attach receipt"
+homestead proposal undo pr_8a1b`,
   },
   {
     id: 'policy',
@@ -48,10 +79,13 @@ claude mcp add --transport http homestead \\
   "default_posture": "owner_and_grants",
   "update": {
     "require_proposal":
-      "actor.is_agent && next.amount > 100"
+      "actor.is_agent && (\\"status\\" in changed_fields || next.amount > 100)"
   },
   "delete": {
     "require_proposal": "actor.is_agent"
+  },
+  "approve": {
+    "allow": "in_group(actor, \\"groups/finance\\") && next.amount <= 5000"
   },
   "fields": {
     "internal_audit_note": {
@@ -69,7 +103,7 @@ claude mcp add --transport http homestead \\
     <div class="showcase-copy">
       <h2 class="section-title">Simple for your app. Safe for your agents.</h2>
       <p class="section-lead">
-        Define your collections and rules once. Your frontend SDK and connected AI agents work against the exact same database and guardrails.
+        Define your collections, policies, and automations once in <code>homestead.yaml</code> or the Console. Your frontend SDK and connected AI agents share the exact same database and guardrails.
       </p>
 
       <ul class="showcase-points">
@@ -88,7 +122,7 @@ claude mcp add --transport http homestead \\
           </svg>
           <div>
             <strong>Sensitive fields stay hidden</strong>
-            <span>Private notes and secrets are stripped from agent reads before leaving the server.</span>
+            <span>Private notes and secrets are stripped from agent reads, filters, search, and SSE streams.</span>
           </div>
         </li>
         <li>
@@ -96,15 +130,15 @@ claude mcp add --transport http homestead \\
             <path d="M20 6 9 17l-5-5" />
           </svg>
           <div>
-            <strong>Risky changes wait for a human</strong>
-            <span>High-stakes writes pause in the review inbox and wake the waiting agent over SSE.</span>
+            <strong>Risky changes pause for human review</strong>
+            <span>Approve in Console, CLI, Slack, or macOS — request revisions, undo in one click, or trip the kill switch anytime.</span>
           </div>
         </li>
       </ul>
 
       <div class="showcase-links">
-        <a class="text-link" href="/docs/aep-client-sdk/">Read the SDK guide →</a>
-        <a class="text-link" href="/docs/agents/">Explore MCP &amp; approvals →</a>
+        <a class="text-link" href="/docs/blueprints-and-static-hosting/">Explore homestead.yaml →</a>
+        <a class="text-link" href="/docs/access-and-proposals/">Approvals &amp; guardrails →</a>
       </div>
     </div>
 

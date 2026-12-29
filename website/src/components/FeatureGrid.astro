@@ -1,34 +1,49 @@
 ---
 const features = [
   {
-    title: 'SQLite database & API',
-    desc: 'Dynamic collections, instant REST API, search, and real-time sync.',
+    title: 'SQLite database & AEP API',
+    desc: 'Dynamic collections with instant REST, live OpenAPI 3.1, hybrid FTS5 + semantic search, and real-time SSE.',
     href: '/docs/aep-client-sdk/',
   },
   {
-    title: 'Authentication',
-    desc: 'Built-in users, passkeys, OAuth 2.1, and scoped tokens for apps and agents.',
+    title: 'Blueprints & static hosting',
+    desc: 'Declare schemas, policies, hooks, schedules, and static UIs in homestead.yaml and boot with homestead up.',
+    href: '/docs/blueprints-and-static-hosting/',
+  },
+  {
+    title: 'Auth & multi-tenant groups',
+    desc: 'Isolated superusers, passkeys, OAuth 2.1, external OIDC, nested groups, and group managers.',
     href: '/docs/auth-v2/',
   },
   {
-    title: 'File storage',
-    desc: 'Store and serve media alongside records with per-file access rules.',
-    href: '/docs/aep-client-sdk/',
-  },
-  {
-    title: 'Rules & approvals',
-    desc: 'Allow routine writes, hide sensitive fields, and hold risky agent changes for review.',
+    title: 'Tri-state approvals & revisions',
+    desc: 'Allow routine writes, hide sensitive fields, route risky changes to human reviewers, request revisions, or undo in one click.',
     href: '/docs/access-and-proposals/',
   },
   {
-    title: 'Native MCP server',
-    desc: 'Connect Claude Code, Cursor, or custom agents to /mcp with zero glue code.',
+    title: 'Native MCP server (36 tools)',
+    desc: 'Connect Claude Code, Cursor, or custom agents to /mcp with permission-filtered discovery and zero-polling SSE wakeups.',
     href: '/docs/agents/',
   },
   {
-    title: 'Hooks & workers',
-    desc: 'Run background jobs and custom actions in any language with automatic retries.',
+    title: 'Guardrails & emergency kill switch',
+    desc: 'Switch all agents to propose_only, read_only, or paused live, set per-agent rate limits, and audit live sessions.',
+    href: '/docs/access-and-proposals/',
+  },
+  {
+    title: 'Zero-worker AI & cron schedules',
+    desc: 'Attach built-in AI prompts or cron schedules directly to collections—plus an OpenAI-compatible AI proxy.',
     href: '/docs/hooks-and-actions/',
+  },
+  {
+    title: 'Pull Workers & Custom Actions',
+    desc: 'Run custom logic in TypeScript, Python, Go, or Rust with zero public ports, transactional outbox retries, and MCP actions.',
+    href: '/docs/hooks-and-actions/',
+  },
+  {
+    title: 'File storage & encrypted backups',
+    desc: 'Content-addressed blobs with per-file rules plus Argon2id + XChaCha20-Poly1305 deduplicated snapshots.',
+    href: '/docs/backups/',
   },
 ];
 ---
@@ -38,7 +53,7 @@ const features = [
     <div class="section-head-left">
       <h2 class="section-title">Everything in one SQLite binary.</h2>
       <p class="section-lead">
-        One self-hosted backend shared by your web apps, SDKs, and connected agents.
+        One self-hosted backend shared by your web apps, SDKs, background automations, and connected AI agents.
       </p>
     </div>
 

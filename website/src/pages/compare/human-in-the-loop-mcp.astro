@@ -16,12 +16,12 @@ import CompareLayout from '../../components/CompareLayout.astro';
   rows={[
     {
       capability: 'Tool Exposure',
-      homestead: 'Every collection CRUD op, hybrid search, and registered Custom Action (action_*) is exposed automatically over /mcp.',
+      homestead: '36 built-in permission-filtered tools (CRUD, hybrid search, blobs, links, blueprints, revisions) plus every Custom Action (action_*) over /mcp.',
       alternative: 'Hand-written MCP tool schemas that drift every time your database schema changes.',
     },
     {
-      capability: 'Approval Workflow',
-      homestead: 'Declarative require_proposal CEL rules stage proposals, render before/after diffs in Console, and block agent self-approval.',
+      capability: 'Approval & Revision Workflow',
+      homestead: 'Declarative require_proposal & policy.approve CEL rules stage diffs in Console, CLI, Slack, and macOS—with request-changes revisions and 1-click undo.',
       alternative: 'Custom staging tables, Slack approval bots, and ad-hoc state machines per tool.',
     },
     {
@@ -30,9 +30,9 @@ import CompareLayout from '../../components/CompareLayout.astro';
       alternative: 'Agents loop on sleep/poll tool calls, wasting context window and tokens.',
     },
     {
-      capability: 'Auth & Scoping',
-      homestead: 'OAuth 2.1 (PKCE + RFC 9728/8414/7591), RFC 8628 device flow, per-collection scopes (read, propose, write), and CEL token attenuation.',
-      alternative: 'Static bearer tokens with overly broad database credentials.',
+      capability: 'Auth, Guardrails & Kill Switch',
+      homestead: 'OAuth 2.1 (PKCE + RFC 9728/8414/7591), RFC 8628 device flow, CEL token attenuation, per-agent rate limits, and a live emergency kill switch.',
+      alternative: 'Static bearer tokens with overly broad database credentials and no live circuit breakers.',
     },
     {
       capability: 'Sensitive Field Protection',
@@ -41,14 +41,14 @@ import CompareLayout from '../../components/CompareLayout.astro';
     },
     {
       capability: 'Post-Approval Side Effects',
-      homestead: 'Transactional outbox triggers outbound Pull Workers with invocation_id deduplication and automatic retries.',
+      homestead: 'Transactional outbox triggers outbound Pull Workers or zero-worker AI hooks with invocation_id deduplication and automatic retries.',
       alternative: 'Fragile fire-and-forget webhooks that double-charge or silently drop on transient 503 errors.',
     },
   ]}
   chooseHomestead={[
     'You want Claude Code, Cursor, ChatGPT, or Gemini operating on real structured business data safely.',
-    'You need verifiable proof of who proposed a change, who approved it, and what downstream worker ran.',
-    'You want approvals built into the database layer so an agent cannot bypass rules by calling REST directly.',
+    'You need verifiable proof of who proposed a change, who approved it, revision history, and 1-click rollback.',
+    'You want approvals and kill switches built into the database layer so an agent cannot bypass rules via REST.',
   ]}
   chooseAlternative={[
     'Your MCP server only wraps a single stateless third-party read API with no persistent state or mutations.',
@@ -56,10 +56,11 @@ import CompareLayout from '../../components/CompareLayout.astro';
   ]}
   codeTitle="examples/expense-approval-agent"
   codeBadge="Runnable 60s demo"
-  codeSnippet={`# 1. Build the single-binary server
-cargo build -p homestead-cli --bin homestead
+  codeSnippet={`# 1. Install Homestead (or use curl -fsSL https://myhomestead.dev/install.sh | sh)
+brew install myhomestead/tap/homestead
 
-# 2. Run the full MCP + redaction + proposal + Pull Worker demo
+# 2. Boot the Blueprint interactively — or run the 60s automated walkthrough
+homestead up examples/expense-approval-agent --open
 node examples/expense-approval-agent/demo.mjs
 
 # Proves in one command:

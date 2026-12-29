@@ -24,6 +24,7 @@ export default defineConfig({
         label: 'Start here',
         items: [
           { label: 'Getting started', slug: 'docs/getting-started' },
+          { label: 'Blueprints & static hosting', slug: 'docs/blueprints-and-static-hosting' },
           { label: '60s Expense Agent walkthrough', slug: 'docs/expense-approval-agent' },
           { label: 'Architecture', slug: 'docs/architecture' },
         ],
@@ -34,7 +35,7 @@ export default defineConfig({
           { label: 'API & JavaScript SDK', slug: 'docs/aep-client-sdk' },
           { label: 'Authentication', slug: 'docs/auth-v2' },
           { label: 'Permissions', slug: 'docs/permissions-v2' },
-          { label: 'Hooks & actions', slug: 'docs/hooks-and-actions' },
+          { label: 'Hooks, actions & schedules', slug: 'docs/hooks-and-actions' },
           { label: 'Rust library', slug: 'docs/library-api' },
         ],
       },
@@ -42,8 +43,8 @@ export default defineConfig({
         label: 'Agents & AI',
         items: [
           { label: 'AI agents & MCP', slug: 'docs/agents' },
-          { label: 'Access & proposals', slug: 'docs/access-and-proposals' },
-          { label: 'AI service', slug: 'docs/app-ai-service' },
+          { label: 'Access, proposals & guardrails', slug: 'docs/access-and-proposals' },
+          { label: 'Brokered AI & OpenAI proxy', slug: 'docs/app-ai-service' },
         ],
       },
       {
