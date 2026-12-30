@@ -200,6 +200,53 @@ sudo journalctl -u homestead -f
 
 ---
 
+## Pluggable database storage (Turso / libSQL)
+
+By default, Homestead embeds SQLite locally with zero external dependencies. When deploying Homestead on stateless containers (such as **Cloudflare Containers**, Fly.io, Railway, or multi-replica Docker/Kubernetes) where a local disk volume is unavailable or undesirable, you can build Homestead with the opt-in `turso` Cargo feature and connect to a remote **Turso** (`libsql://...`) or self-hosted `sqld` (`https://...`) database:
+
+```sh
+# 1. Build with optional Turso / libSQL support (not compiled into default builds)
+cargo build --release -p homestead-cli --features turso
+
+# 2. Configure remote database + R2 blobs + CORS for a separate-origin SPA
+export HOMESTEAD_DATABASE_URL="libsql://my-app-org.turso.io"
+export HOMESTEAD_DATABASE_AUTH_TOKEN="<turso-auth-token>"
+export HOMESTEAD_SUPERUSER_EMAIL="admin@example.com"
+export HOMESTEAD_SUPERUSER_PASSWORD="<strong-password>"
+
+# Optional: offload uploaded files to Cloudflare R2 / S3
+export HOMESTEAD_BLOB_BACKEND="r2"
+export HOMESTEAD_BLOB_S3_BUCKET="my-app-blobs"
+export HOMESTEAD_BLOB_S3_ENDPOINT="https://<account-id>.r2.cloudflarestorage.com"
+export HOMESTEAD_BLOB_S3_REGION="auto"
+export HOMESTEAD_BLOB_S3_ACCESS_KEY_ID="<r2-access-key-id>"
+export HOMESTEAD_BLOB_S3_SECRET_ACCESS_KEY="<r2-secret-access-key>"
+
+homestead serve \
+  --listen 0.0.0.0:8787 \
+  --origin https://api.example.com \
+  --cors-origins https://app.example.com
+```
+
+### Multi-replica synchronization and backups
+
+When `HOMESTEAD_DATABASE_URL` points to a remote database (`libsql://`, `http://`, or `https://`), Homestead automatically enables multi-replica coordination with zero extra brokers:
+
+- **Real-time SSE and schema propagation:** A lightweight background poller checks `changes.seq` and collection schema fingerprints every `1000ms` (configurable via `HOMESTEAD_REMOTE_POLL_INTERVAL_MS`, or `0` to disable) and wakes local `/v1/changes:stream`, `/v1/changes?wait=...`, MCP subscriptions, and outbox dispatchers when a peer replica commits a write.
+- **Bounded cache TTL:** In-memory group membership and compiled CEL policy caches automatically expire after `5000ms` (configurable via `HOMESTEAD_REMOTE_CACHE_TTL_MS`) and invalidate immediately whenever the poller detects peer writes. Local SQLite deployments keep zero-TTL caching with instant in-process invalidation.
+- **Backups:** Local SQLite `VACUUM INTO` snapshot/restore commands return `FAILED_PRECONDITION` on remote databases; use your Turso / `sqld` provider's point-in-time recovery and native snapshots instead.
+
+### Stateless cloud container example (Cloudflare Containers + Turso + R2)
+
+Pair a static SPA on Cloudflare Pages/Workers Assets with a stateless Homestead container backed by Turso + Cloudflare R2:
+
+- **Database:** Turso (`HOMESTEAD_DATABASE_URL=libsql://...`, `HOMESTEAD_DATABASE_AUTH_TOKEN`)
+- **Blobs:** Cloudflare R2 (`HOMESTEAD_BLOB_BACKEND=r2`, `HOMESTEAD_BLOB_S3_*`)
+- **Transactional email:** Register `auth_invite_created` / `auth_password_reset_requested` / `auth_email_verification_requested` HTTP hooks pointing to a small Cloudflare Worker using Cloudflare Email Service (or Resend/Postmark).
+- **Frontend:** Host the SPA on your custom domain and allowlist it with `--cors-origins https://app.example.com` (or serve it directly from Homestead with `--public-dir`).
+
+---
+
 ## Pluggable blob storage (Cloudflare R2 and S3)
 
 By default, uploaded blobs are stored content-addressed under `<db>.files/<2-hex>/<sha256>`. To offload uploaded files to **Cloudflare R2**, AWS S3, Tigris, Backblaze B2, or MinIO while keeping SQLite metadata, Permissions v2 authorization, HTTP Range streaming, and deduplication intact, configure the S3-compatible blob backend via environment variables or CLI flags:

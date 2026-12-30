@@ -363,6 +363,25 @@ impl Hub {
         self.tools_tx.subscribe()
     }
 
+    /// Advances `changes_tx` when a remote peer replica commits a newer `changes.seq`.
+    /// Returns `true` if the local watermark advanced.
+    pub(crate) fn notify_remote_change_seq(&self, seq: i64) -> bool {
+        self.changes_tx.send_if_modified(|cur| {
+            if seq > *cur {
+                *cur = seq;
+                true
+            } else {
+                false
+            }
+        })
+    }
+
+    /// Broadcasts a schema refresh observed from a remote peer replica.
+    pub(crate) fn notify_remote_schema_change(&self) {
+        self.schema_tx.send_modify(|v| *v = v.wrapping_add(1));
+        self.extensions.notify_schema_observers(self);
+    }
+
     /// Broadcasts a tool catalog change (triggers MCP `notifications/tools/list_changed`).
     pub fn notify_tools_changed(&self) {
         self.tools_tx.send_modify(|v| *v = v.wrapping_add(1));

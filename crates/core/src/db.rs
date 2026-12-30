@@ -2083,4 +2083,88 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[tokio::test]
+    async fn remote_cache_ttl_expires_and_schema_fingerprint_tracks_peer_writes() {
+        let dir_a = std::env::temp_dir().join(format!("hs-rep-a-{}", crate::ids::random(8)));
+        let dir_b = std::env::temp_dir().join(format!("hs-rep-b-{}", crate::ids::random(8)));
+        let shared: Arc<dyn DbBackend> =
+            Arc::new(RemoteSimBackend(SqliteBackend::open_in_memory().unwrap()));
+
+        let replica_a = crate::Store::open_with_db(Arc::clone(&shared), dir_a.clone()).unwrap();
+        let replica_b = crate::Store::open_with_db(Arc::clone(&shared), dir_b.clone()).unwrap();
+        assert!(replica_a.remote_cache_ttl().is_some());
+        replica_a.set_remote_cache_ttl(Some(std::time::Duration::from_millis(30)));
+
+        let su = replica_a
+            .upsert_superuser("admin@grace.org", "super-secret-pw", Some("Admin"), "test")
+            .unwrap();
+        let fp_before = replica_a.schema_fingerprint().unwrap();
+
+        // Populate group cache on Replica A before Replica B modifies membership.
+        assert!(replica_a
+            .resolve_groups("users/alice")
+            .unwrap()
+            .is_empty());
+
+        // Replica B creates a group, adds users/alice, and registers a new collection.
+        replica_b
+            .create_group(crate::CreateGroupInput {
+                id: "finance".into(),
+                display_name: "Finance".into(),
+                description: String::new(),
+            })
+            .unwrap();
+        replica_b
+            .add_group_member(
+                "finance",
+                crate::AddGroupMemberInput {
+                    member: "users/alice".into(),
+                    role: Some("member".into()),
+                    expire_time: None,
+                },
+            )
+            .unwrap();
+        replica_b
+            .register_collection(
+                &crate::Collection {
+                    name: "donations".into(),
+                    parent: None,
+                    type_name: "donation".into(),
+                    id_prefix: "dn".into(),
+                    description: "Donations".into(),
+                    fields: vec![crate::Field {
+                        name: "memo".into(),
+                        kind: crate::Kind::String {
+                            min_length: None,
+                            max_length: None,
+                            pattern: None,
+                        },
+                        required: false,
+                        description: String::new(),
+                        searchable: None,
+                        default: None,
+                        default_now: false,
+                        immutable: false,
+                    }],
+                    policy: None,
+                },
+                &su.path,
+            )
+            .unwrap();
+
+        let fp_after = replica_a.schema_fingerprint().unwrap();
+        assert_ne!(fp_before, fp_after);
+
+        // Wait past Replica A's 30ms TTL and verify Replica A sees the peer group update.
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        let groups = replica_a.resolve_groups("users/alice").unwrap();
+        assert!(
+            groups.iter().any(|g| g == "groups/finance"),
+            "expected groups/finance after TTL expiry, got {groups:?}"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir_a);
+        let _ = std::fs::remove_dir_all(&dir_b);
+    }
 }

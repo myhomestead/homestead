@@ -208,10 +208,13 @@ pub struct Store {
     pub(crate) ai_secret_path: Option<std::path::PathBuf>,
     /// In-memory cache of cloud AI secrets (also used for `open_in_memory`).
     pub(crate) ai_secrets: Mutex<crate::ai::AiSecrets>,
-    /// In-memory cache of transitive group membership (`subject` -> sorted `groups/{id}`).
-    pub(crate) group_cache: Mutex<HashMap<String, Vec<String>>>,
-    /// In-memory cache of compiled collection CEL policies (`collection` -> compiled AST).
-    pub(crate) policy_cache: Mutex<HashMap<String, Arc<crate::policy::CompiledCollectionPolicy>>>,
+    /// In-memory cache of transitive group membership (`subject` -> `(cached_at, sorted groups/{id})`).
+    pub(crate) group_cache: Mutex<HashMap<String, (std::time::Instant, Vec<String>)>>,
+    /// In-memory cache of compiled collection CEL policies (`collection` -> `(cached_at, compiled AST)`).
+    pub(crate) policy_cache:
+        Mutex<HashMap<String, (std::time::Instant, Arc<crate::policy::CompiledCollectionPolicy>)>>,
+    /// Optional cache expiration TTL for remote multi-replica databases (`None` for local SQLite).
+    pub(crate) remote_cache_ttl: Mutex<Option<std::time::Duration>>,
     /// Optional observer notified with the latest `changes.seq` immediately after commit.
     change_observer: Mutex<Option<ChangeObserver>>,
     /// Optional observer notified immediately after any collection schema mutation commits.
@@ -442,6 +445,19 @@ impl Store {
             .as_deref()
             .map(crate::ai::read_secrets_file)
             .unwrap_or_default();
+        let default_remote_ttl = if db.is_remote() {
+            let ms = std::env::var("HOMESTEAD_REMOTE_CACHE_TTL_MS")
+                .ok()
+                .and_then(|s| s.trim().parse::<u64>().ok())
+                .unwrap_or(5_000);
+            if ms == 0 {
+                None
+            } else {
+                Some(std::time::Duration::from_millis(ms))
+            }
+        } else {
+            None
+        };
         Ok(Store {
             db,
             blob_dir,
@@ -450,6 +466,7 @@ impl Store {
             ai_secrets: Mutex::new(initial_secrets),
             group_cache: Mutex::new(HashMap::new()),
             policy_cache: Mutex::new(HashMap::new()),
+            remote_cache_ttl: Mutex::new(default_remote_ttl),
             change_observer: Mutex::new(None),
             schema_observer: Mutex::new(None),
             outbox_observer: Mutex::new(None),
@@ -460,32 +477,93 @@ impl Store {
         Connection::from_backend(Arc::clone(&self.db))
     }
 
+    /// Configures the expiration TTL for in-memory `group_cache` and `policy_cache`.
+    /// Defaults to `Some(5s)` for remote databases (`DbBackend::is_remote()`) and `None` for local SQLite.
+    pub fn set_remote_cache_ttl(&self, ttl: Option<std::time::Duration>) {
+        *self
+            .remote_cache_ttl
+            .lock()
+            .expect("remote_cache_ttl lock") = ttl;
+    }
+
+    /// Returns the active in-memory cache TTL, if any.
+    pub fn remote_cache_ttl(&self) -> Option<std::time::Duration> {
+        *self.remote_cache_ttl.lock().expect("remote_cache_ttl lock")
+    }
+
+    /// Clears in-memory group and compiled policy caches (used when a remote peer replica writes).
+    pub fn invalidate_caches(&self) {
+        self.invalidate_group_cache();
+        self.invalidate_policy_cache(None);
+    }
+
+    /// Returns a compact deterministic fingerprint of all registered collection schemas and policies,
+    /// allowing multi-replica servers to detect schema updates committed by peer instances.
+    pub fn schema_fingerprint(&self) -> Result<String> {
+        let conn = self.conn();
+        let mut stmt = conn.prepare(
+            "SELECT name, fields, COALESCE(policy, '') FROM collections ORDER BY name ASC",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            let name: String = r.get(0)?;
+            let fields: String = r.get(1)?;
+            let policy: String = r.get(2)?;
+            Ok((name, fields, policy))
+        })?;
+        use sha2::{Digest, Sha256};
+        let mut hasher = Sha256::new();
+        for row in rows {
+            let (name, fields, policy) = row?;
+            hasher.update(name.as_bytes());
+            hasher.update(b"\0");
+            hasher.update(fields.as_bytes());
+            hasher.update(b"\0");
+            hasher.update(policy.as_bytes());
+            hasher.update(b"\n");
+        }
+        let digest = hasher.finalize();
+        Ok(digest.iter().map(|b| format!("{b:02x}")).collect())
+    }
+
     /// Returns the cached compiled policy AST for `collection`, compiling on first miss.
     pub(crate) fn compiled_policy(
         &self,
         collection: &str,
     ) -> Result<Option<Arc<crate::policy::CompiledCollectionPolicy>>> {
-        if let Some(cached) = self
+        let ttl = self.remote_cache_ttl();
+        if let Some((cached_at, cached)) = self
             .policy_cache
             .lock()
             .expect("policy_cache lock")
             .get(collection)
             .cloned()
         {
-            return Ok(Some(cached));
+            if ttl.is_none_or(|max_age| cached_at.elapsed() < max_age) {
+                return Ok(Some(cached));
+            }
         }
         let coll = match self.collection(collection) {
             Ok(c) => c,
-            Err(_) => return Ok(None),
+            Err(_) => {
+                self.policy_cache
+                    .lock()
+                    .expect("policy_cache lock")
+                    .remove(collection);
+                return Ok(None);
+            }
         };
         let Some(policy) = coll.policy.as_ref() else {
+            self.policy_cache
+                .lock()
+                .expect("policy_cache lock")
+                .remove(collection);
             return Ok(None);
         };
         let compiled = Arc::new(policy.compile()?);
-        self.policy_cache
-            .lock()
-            .expect("policy_cache lock")
-            .insert(collection.to_string(), Arc::clone(&compiled));
+        self.policy_cache.lock().expect("policy_cache lock").insert(
+            collection.to_string(),
+            (std::time::Instant::now(), Arc::clone(&compiled)),
+        );
         Ok(Some(compiled))
     }
 
