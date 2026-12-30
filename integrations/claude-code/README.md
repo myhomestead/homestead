@@ -13,6 +13,10 @@ You can review, attenuate, or revoke agent permissions anytime under **Integrati
 
 It adds:
 - the `homestead` MCP server (36 built-in permission-filtered tools + dynamic `action_*` tools, custom prompts, and zero-polling SSE proposal wakeups);
-- the `homestead-handlers-and-ai` skill covering Lifecycle Hooks, Custom Actions, Proactive Schedules, Pull Workers, and brokered AI (`hs.ai`).
+- four companion coding-agent skills under `skills/`:
+  - `homestead-blueprints` — authoring, validating, applying, and exporting declarative `homestead.yaml` Blueprints;
+  - `homestead-permissions` — Permissions v2 nested groups, grants, CEL policies, field redaction, opt-in public access, and `homestead explain`;
+  - `homestead-auth-and-invites` — Auth v2, delegated user invites with initial groups & metadata, `auth_*` lifecycle email hooks, `--cors-origins`, and R2/S3 blob storage;
+  - `homestead-handlers-and-ai` — Lifecycle Hooks, Custom Actions, Proactive Schedules, Pull Workers, declarative `ai:` blocks, and brokered `hs.ai`.
 
 For terminal workflows, install the `homestead` CLI (`brew install myhomestead/tap/homestead` or `curl -fsSL https://myhomestead.dev/install.sh | sh`): `homestead serve`, `homestead dev`, `homestead up`, `homestead apply`, `homestead login`, `homestead collection`, `homestead query`, `homestead typegen`, `homestead context`, `homestead explain`, `homestead proposal`, `homestead guardrails`, `homestead worker`, `homestead hook`, `homestead action`, `homestead schedule`, and `homestead backup`.
