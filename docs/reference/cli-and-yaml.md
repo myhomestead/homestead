@@ -150,8 +150,9 @@ Manifests use `api_version: homestead/v1` and reject unknown fields (`deny_unkno
 | `api_version` | `string` | `"homestead/v1"` (default). |
 | `blueprint` | `object` | Required `id`, plus optional `name`, `version`, `description`, and `license`. |
 | `site` | `object` | `{ dir, mount?: "app" \| "root", spa_fallback?: true }`. |
-| `groups` | `map<id, Group>` | `{ display_name?, description? }`. |
-| `collections` | `map<name, Collection>` | `{ parent?, type_name?, prefix?, description?, fields: Field[], policy?: CollectionPolicy }`. |
+| `auth` | `object` | `{ signup_mode?: "open" \| "invite_only" \| "closed", password_min_length?: 8, require_email_verification?: false, allow_passkeys?: true }`. |
+| `groups` | `map<id, Group>` | `{ display_name?, description?, members?: (string \| { member, role?: "member" \| "manager", expire_time? })[] }`. |
+| `collections` | `map<name, Collection>` | `{ parent?, type_name?, prefix?, description?, fields: Field[], policy?: CollectionPolicy }`. Applied in topological order by both `parent` and `reference.collection` dependencies. |
 | `agents` | `map<id, Agent>` | `{ display_name?, kind?: "agent" \| "app" (default "agent"), scopes: string[], groups?: string[] (bare IDs like "acme" or "groups/acme"), cel_constraint?, ai_policy?: { local_only?, daily_call_limit?, daily_token_limit? }, write_limits?: { max_writes_per_hour?, max_deletes_per_day?, on_limit?: "require_proposal" \| "deny" } }`. Retrieve or rotate tokens in Admin Console **API Tokens** (`#/tokens`). |
 | `workers` | `map<id, Worker>` | `{ display_name?, description? }`. Mint or rotate `hbw_` tokens with `homestead worker rotate-token <id>`. |
 | `hooks` | `map<id, Hook>` | `{ collection, event, display_name?, description?, priority?: 100, enabled?: true, filter_cel?, worker? \| http_url? \| ai?, http_secret?, http_headers?, timeout_ms?, failure_policy?: "fail_closed" \| "fail_open" (default "fail_closed"), max_attempts?: 5, recheck_on_approval?: false, token_mode?: "none" \| "scoped" \| "delegated_actor", token_scopes?, allow_self_trigger?: false, mutates_fields?: string[] (allowlist of fields a before_* hook may mutate), can_require_proposal?: false (set true to let a before_* hook return require_proposal) }`. |

@@ -17,7 +17,7 @@
 //! - **Security downgrade warnings:** flags scope widening, disabling `local_only`, or
 //!   removing `require_proposal` / `deny` / `!actor.is_agent` protections.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use rusqlite::{params, OptionalExtension};
 use serde::{Deserialize, Serialize};
@@ -98,6 +98,8 @@ pub struct ManifestV1 {
     pub blueprint: BlueprintMeta,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub site: Option<SiteSpec>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auth: Option<AuthManifest>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub collections: BTreeMap<String, CollectionManifest>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -188,6 +190,64 @@ pub struct CollectionManifest {
     pub policy: Option<CollectionPolicy>,
 }
 
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct AuthManifest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signup_mode: Option<crate::SignupMode>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub password_min_length: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub require_email_verification: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub allow_passkeys: Option<bool>,
+}
+
+/// A declarative group membership entry in `homestead.yaml` (`groups.<id>.members`).
+///
+/// Accepts either a shorthand subject path (`"groups/role-member"`) or an explicit object
+/// (`{ member: "groups/role-admin", role: "manager" }`).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(untagged)]
+pub enum GroupMemberManifest {
+    Path(String),
+    Detailed(GroupMemberSpec),
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct GroupMemberSpec {
+    pub member: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub role: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expire_time: Option<String>,
+}
+
+impl GroupMemberManifest {
+    pub fn normalized(&self) -> Result<(String, String, Option<String>)> {
+        let (raw_member, raw_role, expire_time) = match self {
+            Self::Path(p) => (p.as_str(), None, None),
+            Self::Detailed(spec) => (
+                spec.member.as_str(),
+                spec.role.as_deref(),
+                spec.expire_time.clone(),
+            ),
+        };
+        let member = crate::groups::validate_group_member_path(raw_member)?;
+        let role = match raw_role.map(str::trim).unwrap_or("member") {
+            "" | "member" => "member".to_string(),
+            "manager" => "manager".to_string(),
+            other => {
+                return Err(Error::invalid(format!(
+                    "group member role must be \"member\" or \"manager\" (got \"{other}\")"
+                )))
+            }
+        };
+        Ok((member, role, expire_time))
+    }
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct GroupManifest {
@@ -195,6 +255,8 @@ pub struct GroupManifest {
     pub display_name: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub description: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub members: Vec<GroupMemberManifest>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -658,8 +720,27 @@ fn validate_manifest_structure(m: &ManifestV1) -> Result<()> {
             )));
         }
     }
-    for id in m.groups.keys() {
+    if let Some(auth) = &m.auth {
+        if let Some(min_len) = auth.password_min_length {
+            if !(6..=128).contains(&min_len) {
+                return Err(Error::invalid(format!(
+                    "auth.password_min_length must be between 6 and 128 (got {min_len})"
+                )));
+            }
+        }
+    }
+    for (id, spec) in &m.groups {
         ids::validate(id).map_err(|e| Error::invalid(format!("invalid group id \"{id}\": {e}")))?;
+        for entry in &spec.members {
+            let (member, _, _) = entry
+                .normalized()
+                .map_err(|e| Error::invalid(format!("groups/{id}.members: {e}")))?;
+            if member == format!("groups/{id}") {
+                return Err(Error::invalid(format!(
+                    "groups/{id} cannot include itself as a member"
+                )));
+            }
+        }
     }
     for id in m.workers.keys() {
         ids::validate(id)
@@ -713,6 +794,92 @@ fn collection_from_manifest(name: &str, spec: &CollectionManifest) -> Collection
         fields: spec.fields.clone(),
         policy: spec.policy.clone(),
     }
+}
+
+/// Orders collections so every `parent` and every `reference.collection` target declared in the
+/// same manifest is registered before any collection that depends on it.
+///
+/// Ties are broken deterministically by `(path_depth, name)`. If two collections mutually
+/// reference each other, remaining entries fall back to `(path_depth, name)` order.
+fn order_collections_topologically<'a>(
+    collections: &'a BTreeMap<String, CollectionManifest>,
+) -> Vec<(&'a String, &'a CollectionManifest)> {
+    let mut in_degree: HashMap<&'a String, usize> = HashMap::new();
+    let mut dependents: HashMap<&'a String, Vec<&'a String>> = HashMap::new();
+
+    for name in collections.keys() {
+        in_degree.insert(name, 0);
+        dependents.insert(name, Vec::new());
+    }
+
+    for (name, spec) in collections {
+        let mut deps: HashSet<&str> = HashSet::new();
+        if let Some(p) = spec.parent.as_deref() {
+            if p != name.as_str() && collections.contains_key(p) {
+                deps.insert(p);
+            }
+        }
+        if let Some((prefix_parent, _)) = name.rsplit_once('/') {
+            if prefix_parent != name.as_str() && collections.contains_key(prefix_parent) {
+                deps.insert(prefix_parent);
+            }
+        }
+        let raw_coll = collection_from_manifest(name, spec);
+        for target in schema::reference_targets(&raw_coll) {
+            if target != name.as_str() && collections.contains_key(target) {
+                deps.insert(target);
+            }
+        }
+
+        for dep in deps {
+            if let Some((dep_key, _)) = collections.get_key_value(dep) {
+                dependents.get_mut(dep_key).unwrap().push(name);
+                *in_degree.get_mut(name).unwrap() += 1;
+            }
+        }
+    }
+
+    let mut ready: BTreeSet<(usize, &'a String)> = in_degree
+        .iter()
+        .filter(|(_, deg)| **deg == 0)
+        .map(|(name, _)| (name.matches('/').count(), *name))
+        .collect();
+
+    let mut ordered = Vec::with_capacity(collections.len());
+    let mut visited: HashSet<&'a String> = HashSet::with_capacity(collections.len());
+
+    while let Some((_, name)) = ready.pop_first() {
+        if !visited.insert(name) {
+            continue;
+        }
+        ordered.push((name, &collections[name]));
+        if let Some(children) = dependents.get(name) {
+            for child in children {
+                let deg = in_degree.get_mut(child).unwrap();
+                *deg = deg.saturating_sub(1);
+                if *deg == 0 {
+                    ready.insert((child.matches('/').count(), *child));
+                }
+            }
+        }
+    }
+
+    // Fallback for mutual reference cycles: append remaining deterministically.
+    if ordered.len() < collections.len() {
+        let mut remaining: Vec<(&'a String, &'a CollectionManifest)> = collections
+            .iter()
+            .filter(|(k, _)| !visited.contains(*k))
+            .collect();
+        remaining.sort_by(|(a, _), (b, _)| {
+            a.matches('/')
+                .count()
+                .cmp(&b.matches('/').count())
+                .then_with(|| a.cmp(b))
+        });
+        ordered.extend(remaining);
+    }
+
+    ordered
 }
 
 fn collection_hash(coll: &Collection) -> String {
@@ -1083,6 +1250,21 @@ fn check_kind_breaking(field_name: &str, old: &Kind, new: &Kind, reasons: &mut V
                 reasons.push(format!("changes array constraints on field \"{field_name}\""));
             }
         }
+        (Kind::String { .. }, Kind::String { .. }) if old != new => {
+            reasons.push(format!(
+                "changes string constraints on field \"{field_name}\""
+            ));
+        }
+        (Kind::Number { .. }, Kind::Number { .. }) if old != new => {
+            reasons.push(format!(
+                "changes number constraints on field \"{field_name}\""
+            ));
+        }
+        (Kind::Integer { .. }, Kind::Integer { .. }) if old != new => {
+            reasons.push(format!(
+                "changes integer constraints on field \"{field_name}\""
+            ));
+        }
         (a, b) if a != b => {
             reasons.push(format!("changes type of field \"{field_name}\""));
         }
@@ -1333,15 +1515,8 @@ impl Store {
             }
         }
 
-        // Order collections parents-first (by path depth, then name) and validate all specs upfront.
-        let mut ordered_colls: Vec<(&String, &CollectionManifest)> =
-            manifest.collections.iter().collect();
-        ordered_colls.sort_by(|(a, _), (b, _)| {
-            a.matches('/')
-                .count()
-                .cmp(&b.matches('/').count())
-                .then_with(|| a.cmp(b))
-        });
+        // Order collections topologically (parents and reference targets first) and validate upfront.
+        let ordered_colls = order_collections_topologically(&manifest.collections);
 
         let mut planned_collection_names: HashSet<String> = self
             .collections()?
@@ -1353,6 +1528,69 @@ impl Store {
         }
 
         let mut desired_keys: HashSet<String> = HashSet::new();
+
+        // 0. Optional Auth v2 settings (`auth:`)
+        if let Some(auth_spec) = &manifest.auth {
+            let live_auth = self.auth_settings()?;
+            let mut changes = Vec::new();
+            if let Some(mode) = auth_spec.signup_mode {
+                if mode != live_auth.signup_mode {
+                    if matches!(
+                        live_auth.signup_mode,
+                        crate::SignupMode::Closed | crate::SignupMode::InviteOnly
+                    ) && mode == crate::SignupMode::Open
+                    {
+                        let warn = SecurityWarning {
+                            resource: "auth/settings".into(),
+                            message: format!(
+                                "widens auth.signup_mode from \"{}\" to \"open\"",
+                                live_auth.signup_mode.as_str()
+                            ),
+                        };
+                        if !opts.allow_security_changes {
+                            conflicts.push(PlanConflict {
+                                kind: ConflictKind::SecurityDowngrade,
+                                resource: warn.resource.clone(),
+                                message: warn.message.clone(),
+                                resolution:
+                                    "review auth.signup_mode change and pass --allow-security-changes"
+                                        .into(),
+                            });
+                        }
+                        security_warnings.push(warn);
+                    }
+                    changes.push(format!("signup_mode={}", mode.as_str()));
+                }
+            }
+            if let Some(min_len) = auth_spec.password_min_length {
+                if min_len != live_auth.password_min_length {
+                    changes.push(format!("password_min_length={min_len}"));
+                }
+            }
+            if let Some(req_verif) = auth_spec.require_email_verification {
+                if req_verif != live_auth.require_email_verification {
+                    changes.push(format!("require_email_verification={req_verif}"));
+                }
+            }
+            if let Some(passkeys) = auth_spec.allow_passkeys {
+                if passkeys != live_auth.allow_passkeys {
+                    changes.push(format!("allow_passkeys={passkeys}"));
+                }
+            }
+            items.push(PlanItem {
+                resource: "auth/settings".into(),
+                action: if changes.is_empty() {
+                    PlanAction::Unchanged
+                } else {
+                    PlanAction::Update
+                },
+                detail: if changes.is_empty() {
+                    "unchanged".into()
+                } else {
+                    format!("update auth ({})", changes.join(", "))
+                },
+            });
+        }
 
         // 1. Collections
         for (name, spec) in &ordered_colls {
@@ -1553,9 +1791,29 @@ impl Store {
         }
 
         // 2. Groups
+        let mut planned_groups: HashSet<String> = self
+            .list_groups()?
+            .into_iter()
+            .map(|g| g.id)
+            .collect();
+        for id in manifest.groups.keys() {
+            planned_groups.insert(id.clone());
+        }
         for (id, spec) in &manifest.groups {
             let key = format!("groups/{id}");
             desired_keys.insert(key.clone());
+            let mut desired_members: Vec<(String, String, Option<String>)> = Vec::new();
+            for entry in &spec.members {
+                let (member_path, role, expire_time) = entry.normalized()?;
+                if let Some(target_gid) = member_path.strip_prefix("groups/") {
+                    if !planned_groups.contains(target_gid) {
+                        return Err(Error::invalid(format!(
+                            "groups/{id}.members references unknown group \"{member_path}\""
+                        )));
+                    }
+                }
+                desired_members.push((member_path, role, expire_time));
+            }
             if let Some(other) = owned_by_other.get(&key) {
                 conflicts.push(PlanConflict {
                     kind: ConflictKind::OwnershipCollision,
@@ -1575,7 +1833,14 @@ impl Store {
                 Err(Error::NotFound(_)) => items.push(PlanItem {
                     resource: key,
                     action: PlanAction::Create,
-                    detail: format!("create group \"{display_name}\""),
+                    detail: if desired_members.is_empty() {
+                        format!("create group \"{display_name}\"")
+                    } else {
+                        format!(
+                            "create group \"{display_name}\" ({} declared member(s))",
+                            desired_members.len()
+                        )
+                    },
                 }),
                 Ok(live) => {
                     if !prev_managed.contains_key(&key) && !opts.adopt {
@@ -1588,27 +1853,39 @@ impl Store {
                         continue;
                     }
                     let live_h = group_hash(&live.display_name, &live.description);
-                    if live_h == desired_h {
+                    let live_members = self.list_group_members(id)?;
+                    let members_need_sync = desired_members.iter().any(|(m, r, exp)| {
+                        !live_members.iter().any(|lm| {
+                            lm.member == *m && lm.role == *r && lm.expire_time == *exp
+                        })
+                    });
+                    if live_h == desired_h && !members_need_sync {
                         items.push(PlanItem {
                             resource: key,
                             action: PlanAction::Unchanged,
                             detail: "unchanged".into(),
                         });
                     } else {
-                        if let Some(prev) = prev_managed.get(&key) {
-                            if live_h != prev.last_applied_hash && !opts.force_conflicts {
-                                conflicts.push(PlanConflict {
-                                    kind: ConflictKind::ManualDrift,
-                                    resource: key.clone(),
-                                    message: "group modified since last blueprint apply".into(),
-                                    resolution: "pass --force-conflicts to overwrite".into(),
-                                });
+                        if live_h != desired_h {
+                            if let Some(prev) = prev_managed.get(&key) {
+                                if live_h != prev.last_applied_hash && !opts.force_conflicts {
+                                    conflicts.push(PlanConflict {
+                                        kind: ConflictKind::ManualDrift,
+                                        resource: key.clone(),
+                                        message: "group modified since last blueprint apply".into(),
+                                        resolution: "pass --force-conflicts to overwrite".into(),
+                                    });
+                                }
                             }
                         }
                         items.push(PlanItem {
                             resource: key,
                             action: PlanAction::Update,
-                            detail: format!("update group \"{display_name}\""),
+                            detail: if live_h == desired_h {
+                                format!("sync declared members for group \"{display_name}\"")
+                            } else {
+                                format!("update group \"{display_name}\"")
+                            },
                         });
                     }
                 }
@@ -2371,15 +2648,37 @@ impl Store {
         let mut next_managed: BTreeMap<String, ManagedResourceEntry> = BTreeMap::new();
         let mut minted_credentials = Vec::new();
 
-        // 1. Collections (parents first)
-        let mut ordered_colls: Vec<(&String, &CollectionManifest)> =
-            manifest.collections.iter().collect();
-        ordered_colls.sort_by(|(a, _), (b, _)| {
-            a.matches('/')
-                .count()
-                .cmp(&b.matches('/').count())
-                .then_with(|| a.cmp(b))
-        });
+        // 0. Optional Auth v2 settings (`auth:`)
+        if let Some(auth_spec) = &manifest.auth {
+            let live_auth = self.auth_settings()?;
+            let needs_update = auth_spec
+                .signup_mode
+                .is_some_and(|m| m != live_auth.signup_mode)
+                || auth_spec
+                    .password_min_length
+                    .is_some_and(|n| n != live_auth.password_min_length)
+                || auth_spec
+                    .require_email_verification
+                    .is_some_and(|v| v != live_auth.require_email_verification)
+                || auth_spec
+                    .allow_passkeys
+                    .is_some_and(|v| v != live_auth.allow_passkeys);
+            if needs_update {
+                self.update_auth_settings(
+                    crate::AuthSettingsPatch {
+                        signup_mode: auth_spec.signup_mode,
+                        password_min_length: auth_spec.password_min_length,
+                        require_email_verification: auth_spec.require_email_verification,
+                        allow_passkeys: auth_spec.allow_passkeys,
+                        oauth_providers: None,
+                    },
+                    actor,
+                )?;
+            }
+        }
+
+        // 1. Collections (topological: parents and reference targets first)
+        let ordered_colls = order_collections_topologically(&manifest.collections);
         for (name, spec) in &ordered_colls {
             let key = format!("collections/{name}");
             if *name == "users" {
@@ -2477,6 +2776,20 @@ impl Store {
                     orphaned: false,
                 },
             );
+        }
+        // 2b. Reconcile declared group memberships (second pass so nested group targets exist)
+        for (id, spec) in &manifest.groups {
+            for entry in &spec.members {
+                let (member, role, expire_time) = entry.normalized()?;
+                self.add_group_member(
+                    id,
+                    crate::AddGroupMemberInput {
+                        member,
+                        role: Some(role),
+                        expire_time,
+                    },
+                )?;
+            }
         }
 
         // 3. Workers
@@ -2862,7 +3175,21 @@ impl Store {
         }
 
         // 7. Seed records (create-if-absent, or overwrite if opts.reset_seed)
-        for (coll, rows) in &manifest.seed {
+        //    Ordered by topological collection order so parent & referenced records exist first.
+        let coll_rank: HashMap<&str, usize> = ordered_colls
+            .iter()
+            .enumerate()
+            .map(|(idx, (name, _))| (name.as_str(), idx))
+            .collect();
+        let mut ordered_seed: Vec<(&String, &Vec<Value>)> = manifest.seed.iter().collect();
+        ordered_seed.sort_by(|(a, _), (b, _)| {
+            let ra = coll_rank.get(a.as_str()).copied().unwrap_or(usize::MAX);
+            let rb = coll_rank.get(b.as_str()).copied().unwrap_or(usize::MAX);
+            ra.cmp(&rb)
+                .then_with(|| a.matches('/').count().cmp(&b.matches('/').count()))
+                .then_with(|| a.cmp(b))
+        });
+        for (coll, rows) in ordered_seed {
             let seg = crate::paths::collection_segment(coll);
             for row in rows {
                 let mut obj = row.as_object().expect("validated").clone();
@@ -3090,6 +3417,7 @@ impl Store {
                     license: String::new(),
                 },
                 site: None,
+                auth: None,
                 collections: BTreeMap::new(),
                 groups: BTreeMap::new(),
                 workers: BTreeMap::new(),
@@ -3155,11 +3483,29 @@ impl Store {
 
         let mut groups = BTreeMap::new();
         for g in self.list_groups()? {
+            let mut members = Vec::new();
+            let mut raw_members = self.list_group_members(&g.id)?;
+            raw_members.sort_by(|a, b| a.member.cmp(&b.member).then_with(|| a.role.cmp(&b.role)));
+            for m in raw_members {
+                if !m.member.starts_with("groups/") {
+                    continue;
+                }
+                if m.role == "member" && m.expire_time.is_none() {
+                    members.push(GroupMemberManifest::Path(m.member));
+                } else {
+                    members.push(GroupMemberManifest::Detailed(GroupMemberSpec {
+                        member: m.member,
+                        role: Some(m.role),
+                        expire_time: m.expire_time,
+                    }));
+                }
+            }
             groups.insert(
                 g.id,
                 GroupManifest {
                     display_name: g.display_name,
                     description: g.description,
+                    members,
                 },
             );
         }
@@ -3342,6 +3688,22 @@ impl Store {
             }
         }
 
+        let live_auth = self.auth_settings()?;
+        let auth = if live_auth.signup_mode != crate::SignupMode::Open
+            || live_auth.password_min_length != 8
+            || live_auth.require_email_verification
+            || !live_auth.allow_passkeys
+        {
+            Some(AuthManifest {
+                signup_mode: Some(live_auth.signup_mode),
+                password_min_length: Some(live_auth.password_min_length),
+                require_email_verification: Some(live_auth.require_email_verification),
+                allow_passkeys: Some(live_auth.allow_passkeys),
+            })
+        } else {
+            None
+        };
+
         Ok(ManifestV1 {
             api_version: MANIFEST_API_VERSION.into(),
             blueprint: BlueprintMeta {
@@ -3352,6 +3714,7 @@ impl Store {
                 license: String::new(),
             },
             site: None,
+            auth,
             collections,
             groups,
             workers,
@@ -3758,5 +4121,186 @@ seed:
         assert!(reparsed.hooks.contains_key("receipt-recheck"));
         assert!(reparsed.actions.contains_key("receipts-export"));
         assert_eq!(reparsed.seed["receipts"].len(), 1);
+    }
+
+    #[test]
+    fn reference_dependencies_apply_and_seed_topologically() {
+        let store = Store::open_in_memory().unwrap();
+        // `churches/event_signups` sorts alphabetically BEFORE `churches/events` ('_' < 's'),
+        // yet references `churches/events`. Both collection creation and seeding must succeed.
+        let yaml = r#"
+api_version: homestead/v1
+blueprint:
+  id: topo-refs
+collections:
+  churches:
+    prefix: ch
+    fields:
+      - { name: name, kind: string, required: true }
+  churches/event_signups:
+    parent: churches
+    prefix: es
+    fields:
+      - { name: event, kind: reference, collection: churches/events, required: true }
+      - { name: signer_name, kind: string, required: true }
+  churches/events:
+    parent: churches
+    prefix: ev
+    fields:
+      - { name: title, kind: string, required: true }
+seed:
+  churches:
+    - { id: grace, name: Grace Community }
+  churches/event_signups:
+    - { id: su-1, parent: churches/grace, event: churches/grace/events/potluck, signer_name: Hannah }
+  churches/events:
+    - { id: potluck, parent: churches/grace, title: Winter Chili Potluck }
+"#;
+        let manifest = parse_manifest(yaml).unwrap();
+        store
+            .apply_blueprint(&manifest, &PlanOptions::default(), "superusers/admin")
+            .unwrap();
+        assert!(store.collection("churches/events").is_ok());
+        assert!(store.collection("churches/event_signups").is_ok());
+        let signup = store
+            .get_by_path("churches/grace/event_signups/su-1")
+            .unwrap();
+        assert_eq!(signup.data["event"], "churches/grace/events/potluck");
+    }
+
+    #[test]
+    fn groups_members_and_auth_block_apply_idempotently_and_export() {
+        let store = Store::open_in_memory().unwrap();
+        let yaml = r#"
+api_version: homestead/v1
+blueprint:
+  id: church-rbac
+auth:
+  signup_mode: invite_only
+  password_min_length: 10
+  allow_passkeys: false
+groups:
+  cap-directory-read:
+    display_name: Directory Read
+    members:
+      - groups/role-member
+      - groups/role-admin
+  role-member:
+    display_name: Member
+    members:
+      - { member: groups/role-admin, role: manager }
+  role-admin:
+    display_name: Admin
+"#;
+        let manifest = parse_manifest(yaml).unwrap();
+        store
+            .apply_blueprint(&manifest, &PlanOptions::default(), "superusers/admin")
+            .unwrap();
+
+        let auth = store.auth_settings().unwrap();
+        assert_eq!(auth.signup_mode, crate::SignupMode::InviteOnly);
+        assert_eq!(auth.password_min_length, 10);
+        assert!(!auth.allow_passkeys);
+
+        // Nested group hierarchy & manager role wired cleanly.
+        assert!(store
+            .resolve_groups("groups/role-admin")
+            .unwrap()
+            .contains(&"groups/cap-directory-read".to_string()));
+        assert!(store
+            .is_group_manager("groups/role-admin", "groups/role-member")
+            .unwrap());
+
+        // Adding a runtime human user to role-member must NOT cause manual drift on re-apply.
+        store
+            .add_group_member(
+                "role-member",
+                crate::AddGroupMemberInput {
+                    member: "users/hannah".into(),
+                    role: Some("member".into()),
+                    expire_time: None,
+                },
+            )
+            .unwrap();
+        let plan = store
+            .plan_blueprint(&manifest, &PlanOptions::default())
+            .unwrap();
+        assert!(plan.conflicts.is_empty());
+        assert!(plan.items.iter().all(|i| i.action == PlanAction::Unchanged));
+
+        // Widening signup_mode from invite_only -> open triggers SecurityDowngrade unless allowed.
+        let mut widened = manifest.clone();
+        widened.auth.as_mut().unwrap().signup_mode = Some(crate::SignupMode::Open);
+        let warn_plan = store
+            .plan_blueprint(&widened, &PlanOptions::default())
+            .unwrap();
+        assert!(warn_plan
+            .conflicts
+            .iter()
+            .any(|c| c.kind == ConflictKind::SecurityDowngrade && c.resource == "auth/settings"));
+
+        // Export round-trips auth settings and nested group memberships (excluding runtime users/*).
+        let exported = store.export_manifest(Some("church-rbac"), false).unwrap();
+        let out_yaml = serialize_manifest_yaml(&exported).unwrap();
+        let reparsed = parse_manifest(&out_yaml).unwrap();
+        let reparsed_auth = reparsed.auth.expect("auth exported");
+        assert_eq!(reparsed_auth.signup_mode, Some(crate::SignupMode::InviteOnly));
+        assert_eq!(reparsed_auth.password_min_length, Some(10));
+        assert_eq!(reparsed_auth.allow_passkeys, Some(false));
+        assert_eq!(
+            reparsed.groups["cap-directory-read"].members,
+            vec![
+                GroupMemberManifest::Path("groups/role-admin".into()),
+                GroupMemberManifest::Path("groups/role-member".into()),
+            ]
+        );
+        assert_eq!(
+            reparsed.groups["role-member"].members,
+            vec![GroupMemberManifest::Detailed(GroupMemberSpec {
+                member: "groups/role-admin".into(),
+                role: Some("manager".into()),
+                expire_time: None,
+            })]
+        );
+    }
+
+    #[test]
+    fn constraint_tightening_reports_constraint_change_not_type_change() {
+        let store = Store::open_in_memory().unwrap();
+        let manifest = parse_manifest(SAMPLE_YAML).unwrap();
+        store
+            .apply_blueprint(&manifest, &PlanOptions::default(), "superusers/admin")
+            .unwrap();
+
+        let mut tightened = manifest.clone();
+        let merchant = tightened
+            .collections
+            .get_mut("receipts")
+            .unwrap()
+            .fields
+            .iter_mut()
+            .find(|f| f.name == "merchant")
+            .unwrap();
+        merchant.kind = Kind::String {
+            min_length: Some(3),
+            max_length: None,
+            pattern: None,
+        };
+
+        let plan = store
+            .plan_blueprint(&tightened, &PlanOptions::default())
+            .unwrap();
+        let conflict = plan
+            .conflicts
+            .iter()
+            .find(|c| c.kind == ConflictKind::BreakingSchemaChange)
+            .expect("expected breaking schema conflict");
+        assert!(
+            conflict
+                .message
+                .contains("changes string constraints on field \"merchant\""),
+            "unexpected message: {}",
+            conflict.message
+        );
     }
 }
