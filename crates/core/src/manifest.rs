@@ -19,7 +19,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
-use rusqlite::{params, OptionalExtension};
+use crate::db::{params, OptionalExt as OptionalExtension, SqlRow};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -1405,7 +1405,7 @@ fn detect_agent_security_downgrades(
     warnings
 }
 
-fn row_to_blueprint(row: &rusqlite::Row<'_>) -> rusqlite::Result<BlueprintRecord> {
+fn row_to_blueprint(row: &SqlRow) -> Result<BlueprintRecord> {
     let id: String = row.get(0)?;
     let managed_json: String = row.get(6)?;
     let managed_resources: BTreeMap<String, ManagedResourceEntry> =
@@ -3756,8 +3756,8 @@ impl Store {
              WHERE member = ?1 AND (expire_time IS NULL OR expire_time > ?2)
              ORDER BY group_id ASC",
         )?;
-        let rows = stmt.query_map(params![member, now], |r| r.get::<_, String>(0))?;
-        Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
+        let rows = stmt.query_map(params![member, now], |r| r.get::<String>(0))?;
+        rows.collect::<std::result::Result<Vec<_>, _>>()
     }
 
     /// Lists all stored declarative MCP prompts sorted by name.
@@ -3780,7 +3780,7 @@ impl Store {
                 update_time: r.get(5)?,
             })
         })?;
-        Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
+        rows.collect::<std::result::Result<Vec<_>, _>>()
     }
 
     /// Fetches a single stored MCP prompt by name.

@@ -590,11 +590,17 @@ impl Store {
     }
 
     fn snapshot_db_to_temp(&self) -> Result<PathBuf> {
+        if self.db.is_remote() {
+            return Err(Error::FailedPrecondition(
+                "local SQLite snapshot backup is only supported for local SQLite databases; use your remote database provider's native backups".into(),
+            ));
+        }
         let snapshot =
             std::env::temp_dir().join(format!("homestead-snapshot-{}.db", crate::ids::random(12)));
         self.conn()
             .execute("VACUUM INTO ?1", [snapshot.to_string_lossy()])?;
-        if let Ok(snap_conn) = rusqlite::Connection::open(&snapshot) {
+        if let Ok(snap_db) = crate::db::SqliteBackend::open(&snapshot) {
+            let snap_conn = crate::db::DbConn::from_backend(std::sync::Arc::new(snap_db));
             let _ = crate::ai::scrub_legacy_steward_key_conn(&snap_conn);
         }
         Ok(snapshot)
@@ -1200,13 +1206,31 @@ impl Store {
     }
 
     fn apply_restored_dir(&self, db: &Path, files_dir: &Path) -> Result<()> {
+        if self.db.is_remote() {
+            return Err(Error::FailedPrecondition(
+                "local SQLite backup restore is only supported for local SQLite databases".into(),
+            ));
+        }
         {
-            let mut conn = self.conn();
-            conn.restore(
-                rusqlite::DatabaseName::Main,
-                db,
-                None::<fn(rusqlite::backup::Progress)>,
-            )?;
+            let sqlite = self
+                .db
+                .as_any()
+                .downcast_ref::<crate::db::SqliteBackend>()
+                .ok_or_else(|| {
+                    Error::FailedPrecondition(
+                        "backup restore requires a local SqliteBackend".into(),
+                    )
+                })?;
+            let db_path = db.to_path_buf();
+            sqlite.with_raw_connection(move |conn| {
+                conn.restore(
+                    rusqlite::DatabaseName::Main,
+                    &db_path,
+                    None::<fn(rusqlite::backup::Progress)>,
+                )?;
+                Ok(())
+            })?;
+            let conn = self.conn();
             crate::store::ensure_schema(&conn)?;
         }
         self.clear_ai_secret_after_restore();
@@ -1229,8 +1253,8 @@ impl Store {
                         .conn()
                         .query_row(
                             "SELECT content_type FROM blobs WHERE sha256 = ?1 LIMIT 1",
-                            rusqlite::params![sha256],
-                            |r| r.get::<_, String>(0),
+                            crate::db::params![sha256],
+                            |r| r.get::<String>(0),
                         )
                         .unwrap_or_else(|_| "application/octet-stream".to_string());
                     self.blob_backend
@@ -1251,9 +1275,9 @@ impl Store {
         )?;
         let rows = stmt.query_map([], |r| {
             let sz: i64 = r.get(1)?;
-            Ok((r.get::<_, String>(0)?, sz.max(0) as u64, r.get::<_, String>(2)?))
+            Ok((r.get::<String>(0)?, sz.max(0) as u64, r.get::<String>(2)?))
         })?;
-        Ok(rows.collect::<std::result::Result<_, _>>()?)
+        rows.collect::<std::result::Result<_, _>>()
     }
 
     fn stage_blob_to_temp(&self, sha256: &str) -> Result<PathBuf> {

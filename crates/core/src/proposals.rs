@@ -7,7 +7,10 @@
 //! or its 14-day TTL expires.
 
 use chrono::{Duration, Utc};
-use rusqlite::{params, Connection, OptionalExtension};
+use crate::db::{
+    params, params_from_iter, DbConn as Connection, OptionalExt as OptionalExtension, SqlRow,
+    SqlValue,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 
@@ -847,7 +850,7 @@ const PROPOSAL_SELECT: &str = "SELECT id, operation_id, status, title, reason, p
         undo_log_json, undone_by, undone_time, approvers
  FROM proposals";
 
-fn row_to_proposal(r: &rusqlite::Row<'_>) -> rusqlite::Result<Proposal> {
+fn row_to_proposal(r: &SqlRow) -> Result<Proposal> {
     let id: String = r.get(0)?;
     let operation_id: String = r.get(1)?;
     let status: String = r.get(2)?;
@@ -1009,10 +1012,8 @@ impl Store {
                 "SELECT id, operation_id FROM proposals
                  WHERE status IN ('pending', 'needs_revision') AND expire_time <= ?1",
             )?;
-            let rows = stmt
-                .query_map(params![now], |r| Ok((r.get(0)?, r.get(1)?)))?
-                .collect::<std::result::Result<Vec<_>, _>>()?;
-            rows
+            stmt.query_map(params![now], |r| Ok((r.get(0)?, r.get(1)?)))?
+                .collect::<std::result::Result<Vec<_>, _>>()?
         };
         if expired.is_empty() {
             return Ok(0);
@@ -1778,17 +1779,17 @@ impl Store {
         let limit = limit.clamp(1, 200);
         let conn = self.conn();
         let mut sql = format!("{PROPOSAL_SELECT} WHERE 1=1");
-        let mut params_vec: Vec<rusqlite::types::Value> = Vec::new();
+        let mut params_vec: Vec<SqlValue> = Vec::new();
         if let Some(st) = status.map(str::trim).filter(|s| !s.is_empty()) {
             sql.push_str(" AND status = ?");
-            params_vec.push(rusqlite::types::Value::Text(st.to_string()));
+            params_vec.push(SqlValue::Text(st.to_string()));
         }
         sql.push_str(" ORDER BY create_time DESC, id DESC LIMIT ?");
-        params_vec.push(rusqlite::types::Value::Integer(limit * 4));
+        params_vec.push(SqlValue::Integer(limit * 4));
 
         let mut stmt = conn.prepare(&sql)?;
         let all = stmt
-            .query_map(rusqlite::params_from_iter(params_vec), row_to_proposal)?
+            .query_map(params_from_iter(params_vec), row_to_proposal)?
             .collect::<std::result::Result<Vec<_>, _>>()?;
         Ok(all
             .into_iter()

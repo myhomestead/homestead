@@ -15,7 +15,7 @@
 //! has(total.amount) && "groceries" in tags &&
 //! purchase_time >= timestamp("2026-01-01T00:00:00Z")`
 
-use rusqlite::types::Value as SqlValue;
+use crate::db::SqlValue;
 
 use crate::{timefmt, Error, Result};
 
@@ -1611,7 +1611,12 @@ mod tests {
             let query = format!("SELECT id FROM recs WHERE {} ORDER BY id ASC", cond.sql);
             let mut stmt = conn.prepare(&query).unwrap();
             let sql_ids: Vec<String> = stmt
-                .query_map(rusqlite::params_from_iter(cond.params.iter()), |r| r.get(0))
+                .query_map(
+                    rusqlite::params_from_iter(
+                        cond.params.iter().map(rusqlite::types::Value::from),
+                    ),
+                    |r| r.get(0),
+                )
                 .unwrap()
                 .map(|r| r.unwrap())
                 .collect();

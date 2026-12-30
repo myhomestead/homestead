@@ -7,7 +7,7 @@ use std::sync::OnceLock;
 
 use argon2::password_hash::{PasswordHash, PasswordHasher, PasswordVerifier, SaltString};
 use argon2::{Algorithm, Argon2, Params, Version};
-use rusqlite::{params, Connection, OptionalExtension};
+use crate::db::{params, DbConn as Connection, OptionalExt as OptionalExtension, SqlRow};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
@@ -282,7 +282,7 @@ fn validate_password_length(password: &str, min_len: usize) -> Result<()> {
     Ok(())
 }
 
-fn row_to_superuser(r: &rusqlite::Row<'_>) -> rusqlite::Result<Superuser> {
+fn row_to_superuser(r: &SqlRow) -> Result<Superuser> {
     let id: String = r.get(0)?;
     Ok(Superuser {
         path: format!("superusers/{id}"),
@@ -334,13 +334,12 @@ pub(crate) fn ensure_auth_settings_conn(conn: &Connection) -> Result<AuthSetting
 }
 
 pub(crate) fn superuser_email_conn(conn: &Connection, id: &str) -> Result<Option<String>> {
-    Ok(conn
-        .query_row(
-            "SELECT email FROM superusers WHERE id = ?1",
-            params![id],
-            |r| r.get(0),
-        )
-        .optional()?)
+    conn.query_row(
+        "SELECT email FROM superusers WHERE id = ?1",
+        params![id],
+        |r| r.get(0),
+    )
+    .optional()
 }
 
 /// Returns `Some(optional_email)` if `users/{id}` exists, is not soft-deleted, and is not `disabled: true`.
@@ -377,7 +376,7 @@ pub(crate) fn find_user_id_by_email_conn(conn: &Connection, normalized_email: &s
     let mut stmt = conn.prepare(
         "SELECT id, data FROM records WHERE collection = 'users' AND delete_time IS NULL",
     )?;
-    let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
+    let rows = stmt.query_map([], |r| Ok((r.get::<String>(0)?, r.get::<String>(1)?)))?;
     for row in rows {
         let (id, data_s) = row?;
         if let Ok(val) = serde_json::from_str::<Value>(&data_s) {
@@ -403,13 +402,12 @@ fn set_password_conn(conn: &Connection, principal: &str, password_hash: &str) ->
 }
 
 fn password_hash_conn(conn: &Connection, principal: &str) -> Result<Option<String>> {
-    Ok(conn
-        .query_row(
-            "SELECT password_hash FROM auth_passwords WHERE principal = ?1",
-            params![principal],
-            |r| r.get(0),
-        )
-        .optional()?)
+    conn.query_row(
+        "SELECT password_hash FROM auth_passwords WHERE principal = ?1",
+        params![principal],
+        |r| r.get(0),
+    )
+    .optional()
 }
 
 pub(crate) fn log_event_conn(conn: &Connection, actor: &str, action: &str, target: &str) -> Result<()> {
@@ -442,7 +440,7 @@ pub fn account_display_name_conn(
             .query_row(
                 "SELECT display_name FROM superusers WHERE id = ?1",
                 params![su_id],
-                |r| r.get::<_, String>(0),
+                |r| r.get::<String>(0),
             )
             .optional()?
             .filter(|s| !s.is_empty()));
@@ -595,9 +593,8 @@ impl Store {
 
     /// Number of configured superusers.
     pub fn superuser_count(&self) -> Result<i64> {
-        Ok(self
-            .conn()
-            .query_row("SELECT COUNT(*) FROM superusers", [], |r| r.get(0))?)
+        self.conn()
+            .query_row("SELECT COUNT(*) FROM superusers", [], |r| r.get(0))
     }
 
     pub fn has_superuser(&self) -> Result<bool> {
@@ -612,7 +609,7 @@ impl Store {
              FROM superusers ORDER BY create_time ASC, id ASC",
         )?;
         let rows = stmt.query_map([], row_to_superuser)?;
-        Ok(rows.collect::<std::result::Result<_, _>>()?)
+        rows.collect::<std::result::Result<_, _>>()
     }
 
     pub fn get_superuser(&self, id: &str) -> Result<Superuser> {
@@ -630,15 +627,14 @@ impl Store {
 
     pub fn find_superuser_by_email(&self, email: &str) -> Result<Option<Superuser>> {
         let norm = normalize_email(email)?;
-        Ok(self
-            .conn()
+        self.conn()
             .query_row(
                 "SELECT id, email, display_name, create_time, update_time
                  FROM superusers WHERE email = ?1 COLLATE NOCASE",
                 params![norm],
                 row_to_superuser,
             )
-            .optional()?)
+            .optional()
     }
 
     /// Creates a new isolated superuser with an Argon2id password hash.
@@ -1441,7 +1437,7 @@ impl Store {
         let now = timefmt::now();
         let conn = self.conn();
         let mut out = Vec::new();
-        let map_row = |r: &rusqlite::Row<'_>| -> rusqlite::Result<UserInvite> {
+        let map_row = |r: &SqlRow| -> Result<UserInvite> {
             let groups_json: String = r.get(2)?;
             let metadata_json: String = r.get(3)?;
             let expire_time: String = r.get(6)?;

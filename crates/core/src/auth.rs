@@ -15,7 +15,7 @@
 //! - Guests: no records. They only see shared pages, which come later.
 //! - Apps: household records in the collections their scopes name.
 
-use rusqlite::{params, Connection, OptionalExtension};
+use crate::db::{params, DbConn as Connection, OptionalExt as OptionalExtension, SqlRow};
 use serde::Serialize;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -779,7 +779,7 @@ fn grants_for(conn: &Connection, app: &str) -> Result<Vec<String>> {
     let mut stmt =
         conn.prepare("SELECT person FROM app_grants WHERE app_id = ?1 ORDER BY person")?;
     let rows = stmt.query_map(params![app], |r| r.get(0))?;
-    Ok(rows.collect::<std::result::Result<_, _>>()?)
+    rows.collect::<std::result::Result<_, _>>()
 }
 
 fn resolve_acting_user_conn(conn: &Connection, account_path: &str) -> Result<Option<ActingUser>> {
@@ -806,14 +806,13 @@ fn resolve_acting_user_conn(conn: &Connection, account_path: &str) -> Result<Opt
 
 impl Store {
     pub fn setting(&self, key: &str) -> Result<Option<String>> {
-        Ok(self
-            .conn()
+        self.conn()
             .query_row(
                 "SELECT value FROM settings WHERE key = ?1",
                 params![key],
                 |r| r.get(0),
             )
-            .optional()?)
+            .optional()
     }
 
     pub fn needs_setup(&self) -> Result<bool> {
@@ -1078,7 +1077,7 @@ impl Store {
                 target: r.get(4)?,
             })
         })?;
-        Ok(rows.collect::<std::result::Result<_, _>>()?)
+        rows.collect::<std::result::Result<_, _>>()
     }
 
     // Apps
@@ -1219,7 +1218,7 @@ impl Store {
             let id: String = r.get(0)?;
             let scopes: String = r.get(2)?;
             let extensions: String = r.get(3)?;
-            let raw_kind: String = r.get::<_, Option<String>>(6)?.unwrap_or_else(|| "app".into());
+            let raw_kind: String = r.get::<Option<String>>(6)?.unwrap_or_else(|| "app".into());
             let client_kind =
                 crate::policy::ClientKind::parse(&raw_kind).unwrap_or(crate::policy::ClientKind::App);
             Ok(App {
@@ -1233,7 +1232,7 @@ impl Store {
                 create_time: r.get(5)?,
             })
         })?;
-        Ok(rows.collect::<std::result::Result<_, _>>()?)
+        rows.collect::<std::result::Result<_, _>>()
     }
 
     /// Returns whether `app_id` is classified as an autonomous `agent` (either explicitly
@@ -1484,7 +1483,7 @@ impl Store {
                 expire_time: r.get(5)?,
             })
         })?;
-        Ok(rows.collect::<std::result::Result<_, _>>()?)
+        rows.collect::<std::result::Result<_, _>>()
     }
 
     pub fn remove_device(&self, account: &str, id: &str) -> Result<()> {
@@ -1572,7 +1571,7 @@ impl Store {
         let conn = self.conn();
         let mut stmt = conn.prepare("SELECT person, handle FROM passkey_users")?;
         let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?;
-        Ok(rows.collect::<std::result::Result<_, _>>()?)
+        rows.collect::<std::result::Result<_, _>>()
     }
 
     pub fn add_passkey(&self, account: &str, display_name: &str, data: &str) -> Result<Passkey> {
@@ -1615,7 +1614,7 @@ impl Store {
                 last_used_time: r.get(4)?,
             })
         })?;
-        Ok(rows.collect::<std::result::Result<_, _>>()?)
+        rows.collect::<std::result::Result<_, _>>()
     }
 
     /// Saves a passkey after use: its sign counter may have changed.
@@ -1660,7 +1659,7 @@ impl Store {
                 "create_time": time,
             }))
         })?;
-        Ok(rows.collect::<std::result::Result<_, _>>()?)
+        rows.collect::<std::result::Result<_, _>>()
     }
 
     /// Lets an app see an account's personal records.
@@ -1875,7 +1874,7 @@ impl ClientCert {
     }
 }
 
-fn row_to_client_cert(r: &rusqlite::Row<'_>) -> rusqlite::Result<ClientCert> {
+fn row_to_client_cert(r: &SqlRow) -> Result<ClientCert> {
     Ok(ClientCert {
         id: r.get(0)?,
         person: r.get(1)?,

@@ -55,6 +55,7 @@ pub async fn start(
 #[derive(Default)]
 pub struct ServeOptions {
     pub public_site: Option<crate::StaticSiteConfig>,
+    pub db_backend: Option<std::sync::Arc<dyn homestead_core::DbBackend>>,
     pub blob_backend: Option<std::sync::Arc<dyn homestead_core::BlobBackend>>,
     pub cors_origins: Vec<String>,
 }
@@ -170,9 +171,27 @@ async fn start_with_options(
     options: ServeOptions,
     on_hub_init: Option<HubInitHook>,
 ) -> Result<Running, String> {
-    let store = match options.blob_backend {
-        Some(backend) => Store::open_with_blob_backend(db, backend),
-        None => Store::open(db),
+    let store = match options.db_backend {
+        Some(db_backend) => {
+            let blob_dir = std::path::PathBuf::from(format!("{db}.files"));
+            let blob_backend = match options.blob_backend {
+                Some(b) => b,
+                None => std::sync::Arc::new(
+                    homestead_core::LocalFsBlobBackend::new(blob_dir.clone())
+                        .map_err(|e| format!("could not initialize blob dir: {e}"))?,
+                ),
+            };
+            let ai_secret_path = db_backend.local_sqlite_path().map(|p| {
+                let mut s = p.as_os_str().to_owned();
+                s.push(".ai-secrets");
+                std::path::PathBuf::from(s)
+            });
+            Store::open_with_db_and_blobs(db_backend, blob_dir, blob_backend, ai_secret_path)
+        }
+        None => match options.blob_backend {
+            Some(backend) => Store::open_with_blob_backend(db, backend),
+            None => Store::open(db),
+        },
     }
     .map_err(|e| format!("could not open {db}: {e}"))?;
     let needs_setup = store.needs_setup().unwrap_or(true);

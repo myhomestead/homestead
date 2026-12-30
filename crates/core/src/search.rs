@@ -8,8 +8,7 @@
 
 use std::collections::{HashMap, HashSet};
 
-use rusqlite::types::Value as SqlValue;
-use rusqlite::{params, params_from_iter, Connection};
+use crate::db::{params, params_from_iter, DbConn as Connection, SqlValue};
 use serde::Serialize;
 use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
@@ -279,7 +278,7 @@ pub(crate) fn fetch_blob_texts_conn(conn: &Connection, blob_ids: &[String]) -> V
         return Vec::new();
     };
     let params: Vec<SqlValue> = blob_ids.iter().cloned().map(SqlValue::Text).collect();
-    let Ok(rows) = stmt.query_map(params_from_iter(params), |r| r.get::<_, String>(0)) else {
+    let Ok(rows) = stmt.query_map(params_from_iter(params), |r| r.get::<String>(0)) else {
         return Vec::new();
     };
     rows.flatten()
@@ -464,23 +463,19 @@ pub(crate) fn rebuild_fts_conn(conn: &Connection, collection: Option<&str>) -> R
             "SELECT collection, parent, id, owner, data, revision, create_time, update_time, delete_time, created_by
              FROM records WHERE collection = ?1 AND delete_time IS NULL",
         )?;
-        let out = stmt
-            .query_map(params![c], crate::store::row_to_resource_pub)?
+        stmt.query_map(params![c], crate::store::row_to_resource_pub)?
             .collect::<std::result::Result<Vec<_>, _>>()?
             .into_iter()
-            .collect::<Result<Vec<_>>>()?;
-        out
+            .collect::<Result<Vec<_>>>()?
     } else {
         let mut stmt = conn.prepare(
             "SELECT collection, parent, id, owner, data, revision, create_time, update_time, delete_time, created_by
              FROM records WHERE delete_time IS NULL",
         )?;
-        let out = stmt
-            .query_map([], crate::store::row_to_resource_pub)?
+        stmt.query_map([], crate::store::row_to_resource_pub)?
             .collect::<std::result::Result<Vec<_>, _>>()?
             .into_iter()
-            .collect::<Result<Vec<_>>>()?;
-        out
+            .collect::<Result<Vec<_>>>()?
     };
     let mut count = 0usize;
     for res in &rows {
@@ -916,7 +911,7 @@ impl Store {
                     id: r.get(2)?,
                     owner: r.get(3)?,
                     title: r.get(4)?,
-                    snippet: r.get::<_, Option<String>>(5)?.unwrap_or_default(),
+                    snippet: r.get::<Option<String>>(5)?.unwrap_or_default(),
                     rank,
                     score: normalize_bm25(rank),
                     match_source: "fts".into(),

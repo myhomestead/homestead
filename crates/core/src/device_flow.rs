@@ -11,7 +11,7 @@
 //!    `device_code`, and `client_id` until it receives a scoped, attenuated `is_agent = true` token.
 
 use rand::Rng;
-use rusqlite::{params, OptionalExtension};
+use crate::db::{params, OptionalExt as OptionalExtension};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 

@@ -10,7 +10,7 @@
 //! Each approval makes one **connection** backed by an agent app with the
 //! approved builder and/or per-collection assistant scopes.
 
-use rusqlite::{params, OptionalExtension};
+use crate::db::{params, DbConn, OptionalExt as OptionalExtension};
 use serde::Serialize;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -403,7 +403,7 @@ impl Store {
              INNER JOIN agent_connections a ON a.client_id = c.id
              WHERE a.revoke_time IS NULL",
         )?;
-        let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+        let rows = stmt.query_map([], |r| r.get::<String>(0))?;
         for row in rows {
             let raw = row?;
             let uris: Vec<String> = serde_json::from_str(&raw).unwrap_or_default();
@@ -839,7 +839,7 @@ impl Store {
     }
 
     fn issue_agent_tokens_conn(
-        conn: &rusqlite::Connection,
+        conn: &DbConn,
         connection: &str,
         expected_refresh_hash: Option<&str>,
     ) -> std::result::Result<Tokens, OAuthError> {
@@ -1004,7 +1004,7 @@ impl Store {
                 path: format!("agent-connections/{id}"),
                 id,
                 kind: "agent".into(),
-                app: format!("apps/{}", r.get::<_, String>(1)?),
+                app: format!("apps/{}", r.get::<String>(1)?),
                 person: r.get(2)?,
                 read_scopes: serde_json::from_str(&scopes).unwrap_or_default(),
                 propose_scopes: serde_json::from_str(&propose_raw).unwrap_or_default(),
@@ -1017,7 +1017,7 @@ impl Store {
                 client_name: r.get(7)?,
             })
         })?;
-        Ok(rows.collect::<std::result::Result<_, _>>()?)
+        rows.collect::<std::result::Result<_, _>>()
     }
 
     pub fn agent_connection_owner(&self, id: &str) -> Result<String> {
@@ -1044,7 +1044,7 @@ impl Store {
 
 /// Assistant data scopes an agent holds right now (either persistent with
 /// `read_until IS NULL`, or within an unexpired timed window).
-pub(crate) fn temporary_scopes(conn: &rusqlite::Connection, app: &str) -> Result<Vec<String>> {
+pub(crate) fn temporary_scopes(conn: &DbConn, app: &str) -> Result<Vec<String>> {
     let row: Option<(String, Option<String>, String, String, i64)> = conn
         .query_row(
             "SELECT read_scopes, read_until, propose_scopes, write_scopes, blobs_read

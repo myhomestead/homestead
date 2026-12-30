@@ -9,13 +9,13 @@ use serde_json::{json, Value};
 const HELP: &str = "homestead: single-binary AI-native AEP backend (SQLite + Data UI + OpenAPI + MCP + AI)
 
 Server, Static Hosting & Dev:
-  homestead serve [--dir <path>] [--db <path>] [--listen <addr>] [--origin <url>] [--port <n>] [--public-dir <dir>] [--no-spa-fallback] [--cors-origins <origins>] [--blob-backend local|s3|r2] [--blob-dir <dir>] [--blob-s3-bucket <bucket>] [--blob-s3-endpoint <url>] [--blob-s3-region <region>] [--blob-s3-prefix <prefix>] [--open]
+  homestead serve [--dir <path>] [--db <path>] [--database-url <url>] [--listen <addr>] [--origin <url>] [--port <n>] [--public-dir <dir>] [--no-spa-fallback] [--cors-origins <origins>] [--blob-backend local|s3|r2] [--blob-dir <dir>] [--blob-s3-bucket <bucket>] [--blob-s3-endpoint <url>] [--blob-s3-region <region>] [--blob-s3-prefix <prefix>] [--open]
   homestead dev [--port <n>] [--dir <path>] [--public-dir <dir>] [--typegen <file>] [--open]
   homestead up [<dir|file|github:owner/repo[@ref]>] [--port <n>] [--dir <path>] [--mount app|root] [--adopt] [--force-conflicts] [--allow-breaking] [--allow-security-changes] [--prune] [--force-delete-data] [--no-serve] [--yes] [--open]
-  homestead superuser create --email <email> --password <pw> [--name <display_name>] [--dir <path>] [--db <path>]
-  homestead superuser upsert --email <email> --password <pw> [--name <display_name>] [--dir <path>] [--db <path>]
-  homestead superuser list [--dir <path>] [--db <path>] [--json]
-  homestead superuser delete <email-or-id> [--dir <path>] [--db <path>]
+  homestead superuser create --email <email> --password <pw> [--name <display_name>] [--dir <path>] [--db <path>] [--database-url <url>]
+  homestead superuser upsert --email <email> --password <pw> [--name <display_name>] [--dir <path>] [--db <path>] [--database-url <url>]
+  homestead superuser list [--dir <path>] [--db <path>] [--database-url <url>] [--json]
+  homestead superuser delete <email-or-id> [--dir <path>] [--db <path>] [--database-url <url>]
   homestead status [--json]
   homestead login --hub <url> (--token <token> | --email <email> --password <pw> [--user] | --device [--scopes <s1,s2>] [--name <label>] [--ttl <secs>])
   homestead mcp
@@ -153,6 +153,7 @@ async fn main() {
                 a.as_str(),
                 "--dir"
                     | "--db"
+                    | "--database-url"
                     | "--listen"
                     | "--origin"
                     | "--port"
@@ -292,6 +293,19 @@ async fn main() {
                     }
                 }
             }
+            let db_cfg = homestead_core::DatabaseConfig::from_env_with_overrides(
+                PathBuf::from(&db),
+                homestead_core::DatabaseEnvOverrides {
+                    url: flag("--database-url"),
+                },
+            )
+            .unwrap_or_else(|e| fail(format!("invalid database config: {e}")));
+            let db_backend = db_cfg
+                .build()
+                .await
+                .unwrap_or_else(|e| fail(format!("failed to initialize database backend: {e}")));
+            let db_desc = db_backend.describe();
+
             let blob_cfg = homestead_core::BlobBackendConfig::from_env_with_overrides(
                 homestead_core::BlobEnvOverrides {
                     backend: flag("--blob-backend"),
@@ -306,7 +320,7 @@ async fn main() {
             .unwrap_or_else(|e| fail(format!("invalid blob backend config: {e}")));
             let default_blob_dir = PathBuf::from(format!("{db}.files"));
             let blob_backend = blob_cfg
-                .build(default_blob_dir)
+                .build(default_blob_dir.clone())
                 .unwrap_or_else(|e| fail(format!("failed to initialize blob backend: {e}")));
             let blob_desc = blob_backend.describe();
 
@@ -318,9 +332,11 @@ async fn main() {
                 std::env::var("HOMESTEAD_SUPERUSER_PASSWORD"),
             ) {
                 if !env_email.trim().is_empty() && !env_pw.is_empty() {
-                    let store = homestead_core::Store::open_with_blob_backend(
-                        &db,
+                    let store = homestead_core::Store::open_with_db_and_blobs(
+                        db_backend.clone(),
+                        default_blob_dir.clone(),
                         blob_backend.clone(),
+                        None,
                     )
                     .unwrap_or_else(|e| fail(e));
                     let su = store
@@ -335,6 +351,7 @@ async fn main() {
                 &origin,
                 homestead_server::serve::ServeOptions {
                     public_site: public_site.clone(),
+                    db_backend: Some(db_backend),
                     blob_backend: Some(blob_backend),
                     cors_origins: cors_origins.clone(),
                 },
@@ -351,7 +368,7 @@ async fn main() {
             println!("  AEP API:  {}/v1/", running.local);
             println!("  OpenAPI:  {}/v1/openapi.json", running.local);
             println!("  MCP:      {}/mcp", running.local);
-            println!("  Database: {db}");
+            println!("  Database: {db_desc}");
             println!("  Blobs:    {blob_desc}");
             if !cors_origins.is_empty() {
                 println!("  CORS:     {}", cors_origins.join(", "));
@@ -379,7 +396,22 @@ async fn main() {
                     .to_string_lossy()
                     .into_owned()
             });
-            let store = homestead_core::Store::open(&db).unwrap_or_else(|e| fail(e));
+            let db_cfg = homestead_core::DatabaseConfig::from_env_with_overrides(
+                PathBuf::from(&db),
+                homestead_core::DatabaseEnvOverrides {
+                    url: flag("--database-url"),
+                },
+            )
+            .unwrap_or_else(|e| fail(format!("invalid database config: {e}")));
+            let db_backend = db_cfg
+                .build()
+                .await
+                .unwrap_or_else(|e| fail(format!("failed to initialize database backend: {e}")));
+            let store = homestead_core::Store::open_with_db(
+                db_backend,
+                PathBuf::from(format!("{db}.files")),
+            )
+            .unwrap_or_else(|e| fail(e));
             let sub = positional.get(1).map(|s| s.as_str());
             match sub {
                 Some("create") | Some("upsert") => {
@@ -1681,7 +1713,22 @@ async fn main() {
                     .map(|p| p.to_string_lossy().into_owned()),
             };
 
-            let store = homestead_core::Store::open(&db).unwrap_or_else(|e| fail(e));
+            let db_cfg = homestead_core::DatabaseConfig::from_env_with_overrides(
+                PathBuf::from(&db),
+                homestead_core::DatabaseEnvOverrides {
+                    url: flag("--database-url"),
+                },
+            )
+            .unwrap_or_else(|e| fail(format!("invalid database config: {e}")));
+            let db_backend = db_cfg
+                .build()
+                .await
+                .unwrap_or_else(|e| fail(format!("failed to initialize database backend: {e}")));
+            let store = homestead_core::Store::open_with_db(
+                db_backend,
+                PathBuf::from(format!("{db}.files")),
+            )
+            .unwrap_or_else(|e| fail(e));
             let plan = store
                 .plan_blueprint(&loaded.manifest, &opts)
                 .unwrap_or_else(|e| fail(e));
@@ -1791,7 +1838,22 @@ async fn main() {
 
             // Auto-bootstrap a local dev superuser so first-run requires zero copy-pasting.
             {
-                let store = homestead_core::Store::open(&db).unwrap_or_else(|e| fail(e));
+                let db_cfg = homestead_core::DatabaseConfig::from_env_with_overrides(
+                PathBuf::from(&db),
+                homestead_core::DatabaseEnvOverrides {
+                    url: flag("--database-url"),
+                },
+            )
+            .unwrap_or_else(|e| fail(format!("invalid database config: {e}")));
+            let db_backend = db_cfg
+                .build()
+                .await
+                .unwrap_or_else(|e| fail(format!("failed to initialize database backend: {e}")));
+            let store = homestead_core::Store::open_with_db(
+                db_backend,
+                PathBuf::from(format!("{db}.files")),
+            )
+            .unwrap_or_else(|e| fail(e));
                 if store.needs_setup().unwrap_or(true) {
                     let su = store
                         .upsert_superuser(
@@ -1838,7 +1900,22 @@ async fn main() {
                         .map(|p| p.to_string_lossy().into_owned()),
                     ..Default::default()
                 };
-                let store = homestead_core::Store::open(&db).unwrap_or_else(|e| fail(e));
+                let db_cfg = homestead_core::DatabaseConfig::from_env_with_overrides(
+                PathBuf::from(&db),
+                homestead_core::DatabaseEnvOverrides {
+                    url: flag("--database-url"),
+                },
+            )
+            .unwrap_or_else(|e| fail(format!("invalid database config: {e}")));
+            let db_backend = db_cfg
+                .build()
+                .await
+                .unwrap_or_else(|e| fail(format!("failed to initialize database backend: {e}")));
+            let store = homestead_core::Store::open_with_db(
+                db_backend,
+                PathBuf::from(format!("{db}.files")),
+            )
+            .unwrap_or_else(|e| fail(e));
                 let applied = store
                     .apply_blueprint(&loaded.manifest, &opts, "dev")
                     .unwrap_or_else(|e| fail(e));
