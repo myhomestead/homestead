@@ -11,7 +11,9 @@ Command reference for the `homestead` binary and the declarative `homestead.yaml
 ```sh
 # Production or standalone server
 homestead serve [--dir <path>] [--db <path>] [--listen <addr>] [--origin <url>] \
-  [--port <n>] [--public-dir <dir>] [--no-spa-fallback] [--open]
+  [--port <n>] [--public-dir <dir>] [--no-spa-fallback] \
+  [--blob-backend local|s3|r2] [--blob-dir <dir>] [--blob-s3-bucket <bucket>] \
+  [--blob-s3-endpoint <url>] [--blob-s3-region <region>] [--blob-s3-prefix <prefix>] [--open]
 
 # Project-local dev loop (./.homestead/, watches homestead.yaml, live typegen)
 homestead dev [--port <n>] [--dir <path>] [--public-dir <dir>] [--typegen <file>] [--open]

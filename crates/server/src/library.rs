@@ -768,6 +768,7 @@ pub struct HomesteadConfig {
     local_key: Option<String>,
     sandbox: Option<String>,
     allow_local_hook_urls: Option<bool>,
+    blob_backend: Option<Arc<dyn homestead_core::BlobBackend>>,
 }
 
 impl HomesteadConfig {
@@ -781,6 +782,7 @@ impl HomesteadConfig {
             local_key: None,
             sandbox: None,
             allow_local_hook_urls: None,
+            blob_backend: None,
         }
     }
 
@@ -794,6 +796,7 @@ impl HomesteadConfig {
             local_key: None,
             sandbox: None,
             allow_local_hook_urls: Some(true),
+            blob_backend: None,
         }
     }
 
@@ -819,6 +822,12 @@ impl HomesteadConfig {
 
     pub fn with_allow_local_hook_urls(mut self, allow: bool) -> Self {
         self.allow_local_hook_urls = Some(allow);
+        self
+    }
+
+    /// Configures a custom [`homestead_core::BlobBackend`] (such as S3 / Cloudflare R2).
+    pub fn with_blob_backend(mut self, backend: Arc<dyn homestead_core::BlobBackend>) -> Self {
+        self.blob_backend = Some(backend);
         self
     }
 }
@@ -993,9 +1002,11 @@ impl HomesteadBuilder {
 
     /// Constructs the [`Homestead`] instance, applying all presets and wiring extensions.
     pub fn build(self) -> std::result::Result<Homestead, String> {
-        let store = match &self.config.db {
-            DbSource::InMemory => Store::open_in_memory(),
-            DbSource::File(p) => Store::open(p),
+        let store = match (&self.config.db, self.config.blob_backend.clone()) {
+            (DbSource::InMemory, None) => Store::open_in_memory(),
+            (DbSource::InMemory, Some(b)) => Store::open_in_memory_with_blob_backend(b),
+            (DbSource::File(p), None) => Store::open(p),
+            (DbSource::File(p), Some(b)) => Store::open_with_blob_backend(p, b),
         }
         .map_err(|e| format!("could not open Homestead store: {e}"))?;
 

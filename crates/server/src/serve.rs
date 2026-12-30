@@ -57,7 +57,7 @@ pub async fn start_homestead(
     listener: tokio::net::TcpListener,
     origin: &str,
 ) -> Result<Running, String> {
-    start_with_options(db, listener, origin, None, None, None).await
+    start_with_options(db, listener, origin, None, None, None, None).await
 }
 
 /// Starts a standalone `homestead` server with an optional root static site (`--public-dir`).
@@ -67,7 +67,18 @@ pub async fn start_homestead_with_site(
     origin: &str,
     public_site: Option<crate::StaticSiteConfig>,
 ) -> Result<Running, String> {
-    start_with_options(db, listener, origin, None, public_site, None).await
+    start_with_options(db, listener, origin, None, public_site, None, None).await
+}
+
+/// Starts a standalone `homestead` server with an optional root static site and custom [`homestead_core::BlobBackend`].
+pub async fn start_homestead_with_site_and_blobs(
+    db: &str,
+    listener: tokio::net::TcpListener,
+    origin: &str,
+    public_site: Option<crate::StaticSiteConfig>,
+    blob_backend: Option<std::sync::Arc<dyn homestead_core::BlobBackend>>,
+) -> Result<Running, String> {
+    start_with_options(db, listener, origin, None, public_site, blob_backend, None).await
 }
 
 /// Like [`start`], with an optional default workspace folder.
@@ -77,7 +88,7 @@ pub async fn start_with_apps_dir(
     origin: &str,
     default_apps_dir: Option<std::path::PathBuf>,
 ) -> Result<Running, String> {
-    start_with_options(db, listener, origin, default_apps_dir, None, None).await
+    start_with_options(db, listener, origin, default_apps_dir, None, None, None).await
 }
 
 /// Starts a server with a custom hook invoked on the constructed `Arc<Hub>`
@@ -95,6 +106,7 @@ pub async fn start_with_init(
         origin,
         default_apps_dir,
         None,
+        None,
         Some(Box::new(on_hub_init)),
     )
     .await
@@ -108,9 +120,14 @@ async fn start_with_options(
     origin: &str,
     _default_apps_dir: Option<std::path::PathBuf>,
     public_site: Option<crate::StaticSiteConfig>,
+    blob_backend: Option<std::sync::Arc<dyn homestead_core::BlobBackend>>,
     on_hub_init: Option<HubInitHook>,
 ) -> Result<Running, String> {
-    let store = Store::open(db).map_err(|e| format!("could not open {db}: {e}"))?;
+    let store = match blob_backend {
+        Some(backend) => Store::open_with_blob_backend(db, backend),
+        None => Store::open(db),
+    }
+    .map_err(|e| format!("could not open {db}: {e}"))?;
     let needs_setup = store.needs_setup().unwrap_or(true);
     let local_key = crate::local_key_for(db)
         .map_err(|e| format!("could not write the local sign-in key: {e}"))?;

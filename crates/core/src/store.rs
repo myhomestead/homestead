@@ -197,8 +197,10 @@ pub type OutboxObserver = Arc<dyn Fn(&[crate::hooks::Invocation]) + Send + Sync>
 
 pub struct Store {
     conn: Mutex<Connection>,
-    /// Folder holding uploaded files, by content hash.
+    /// Folder holding local temp staging files and (when using LocalFsBlobBackend) uploaded files.
     pub(crate) blob_dir: std::path::PathBuf,
+    /// Pluggable content-addressed blob storage backend (Local FS by default, or S3/R2).
+    pub(crate) blob_backend: Arc<dyn crate::blob_store::BlobBackend>,
     /// Optional local `0o600` sidecar file (`<db>.ai-secrets`) holding cloud AI
     /// API keys and ChatGPT OAuth tokens strictly outside SQLite and `blob_dir`.
     pub(crate) ai_secret_path: Option<std::path::PathBuf>,
@@ -349,21 +351,60 @@ impl Store {
         let path = path.as_ref();
         let mut dir = path.as_os_str().to_owned();
         dir.push(".files");
+        let dir_path = std::path::PathBuf::from(dir);
+        let backend = Arc::new(crate::blob_store::LocalFsBlobBackend::new(dir_path.clone())?);
+        Self::open_with_blob_backend(path, backend)
+    }
+
+    /// Opens the database at `path` using a custom [`crate::BlobBackend`] (such as S3 / Cloudflare R2).
+    pub fn open_with_blob_backend(
+        path: impl AsRef<Path>,
+        blob_backend: Arc<dyn crate::blob_store::BlobBackend>,
+    ) -> Result<Self> {
+        let path = path.as_ref();
+        let mut dir = path.as_os_str().to_owned();
+        dir.push(".files");
         let mut secret = path.as_os_str().to_owned();
         secret.push(".ai-secrets");
-        Self::init(Connection::open(path)?, dir.into(), Some(secret.into()))
+        Self::init(
+            Connection::open(path)?,
+            dir.into(),
+            blob_backend,
+            Some(secret.into()),
+        )
     }
 
     /// An in-memory database, with uploaded blobs in a fresh temporary folder.
     pub fn open_in_memory() -> Result<Self> {
         let id = ids::random(12);
         let dir = std::env::temp_dir().join(format!("homestead-{id}"));
-        Self::init(Connection::open_in_memory()?, dir, None)
+        let backend = Arc::new(crate::blob_store::LocalFsBlobBackend::new(dir.clone())?);
+        Self::init(Connection::open_in_memory()?, dir, backend, None)
+    }
+
+    /// An in-memory database backed by a custom [`crate::BlobBackend`].
+    pub fn open_in_memory_with_blob_backend(
+        blob_backend: Arc<dyn crate::blob_store::BlobBackend>,
+    ) -> Result<Self> {
+        let id = ids::random(12);
+        let dir = std::env::temp_dir().join(format!("homestead-{id}"));
+        Self::init(Connection::open_in_memory()?, dir, blob_backend, None)
+    }
+
+    /// Returns the active [`crate::BlobBackend`].
+    pub fn blob_backend(&self) -> &Arc<dyn crate::blob_store::BlobBackend> {
+        &self.blob_backend
+    }
+
+    /// Returns `true` when blobs are stored on the local filesystem.
+    pub fn is_local_blob_backend(&self) -> bool {
+        self.blob_backend.kind() == "local"
     }
 
     fn init(
         conn: Connection,
         blob_dir: std::path::PathBuf,
+        blob_backend: Arc<dyn crate::blob_store::BlobBackend>,
         ai_secret_path: Option<std::path::PathBuf>,
     ) -> Result<Self> {
         std::fs::create_dir_all(&blob_dir)
@@ -377,6 +418,7 @@ impl Store {
         Ok(Store {
             conn: Mutex::new(conn),
             blob_dir,
+            blob_backend,
             ai_secret_path,
             ai_secrets: Mutex::new(initial_secrets),
             group_cache: Mutex::new(HashMap::new()),

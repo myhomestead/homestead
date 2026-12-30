@@ -638,9 +638,20 @@ impl Store {
             let mut files = 0;
             let mut bytes = 0u64;
             bytes += entry(&mut w, "homestead.db", &snapshot)?;
-            for (rel, path) in walk(&self.blob_dir)? {
-                bytes += entry(&mut w, &format!("files/{rel}"), &path)?;
-                files += 1;
+            if self.is_local_blob_backend() {
+                for (rel, path) in walk(&self.blob_dir)? {
+                    bytes += entry(&mut w, &format!("files/{rel}"), &path)?;
+                    files += 1;
+                }
+            } else {
+                for (sha256, _size_bytes, _ct) in self.distinct_blob_objects()? {
+                    let rel = format!("{}/{sha256}", &sha256[..2]);
+                    let staged = self.stage_blob_to_temp(&sha256)?;
+                    let added = entry(&mut w, &format!("files/{rel}"), &staged);
+                    let _ = std::fs::remove_file(&staged);
+                    bytes += added?;
+                    files += 1;
+                }
             }
             w.write(&[0])?;
             w.finish()?;
@@ -683,26 +694,56 @@ impl Store {
             let mut blob_bytes_total = 0u64;
 
             if mode == BackupBlobMode::Deduplicated {
-                for (rel, path) in walk(&self.blob_dir)? {
-                    let size_bytes = std::fs::metadata(&path).map_err(io)?.len();
-                    let sha256 = infer_or_hash_blob_sha256(&rel, &path)?;
-                    let blob_id = backup_blob_id(&data_key, &rel, &sha256);
-                    let dest = repo_blob_path(backup_dir, &blob_id);
-                    let already_present = std::fs::metadata(&dest)
-                        .is_ok_and(|m| m.is_file() && m.len() > 0);
-                    if already_present {
-                        reused_blobs += 1;
-                    } else {
-                        write_encrypted_blob(&path, &dest, &data_key, &blob_id, &sha256)?;
-                        new_blobs += 1;
+                if self.is_local_blob_backend() {
+                    for (rel, path) in walk(&self.blob_dir)? {
+                        let size_bytes = std::fs::metadata(&path).map_err(io)?.len();
+                        let sha256 = infer_or_hash_blob_sha256(&rel, &path)?;
+                        let blob_id = backup_blob_id(&data_key, &rel, &sha256);
+                        let dest = repo_blob_path(backup_dir, &blob_id);
+                        let already_present = std::fs::metadata(&dest)
+                            .is_ok_and(|m| m.is_file() && m.len() > 0);
+                        if already_present {
+                            reused_blobs += 1;
+                        } else {
+                            write_encrypted_blob(&path, &dest, &data_key, &blob_id, &sha256)?;
+                            new_blobs += 1;
+                        }
+                        blob_bytes_total = blob_bytes_total.saturating_add(size_bytes);
+                        manifest_blobs.push(ManifestBlob {
+                            rel,
+                            sha256,
+                            blob_id,
+                            size_bytes,
+                        });
                     }
-                    blob_bytes_total = blob_bytes_total.saturating_add(size_bytes);
-                    manifest_blobs.push(ManifestBlob {
-                        rel,
-                        sha256,
-                        blob_id,
-                        size_bytes,
-                    });
+                } else {
+                    for (sha256, db_size, _ct) in self.distinct_blob_objects()? {
+                        let rel = format!("{}/{sha256}", &sha256[..2]);
+                        let blob_id = backup_blob_id(&data_key, &rel, &sha256);
+                        let dest = repo_blob_path(backup_dir, &blob_id);
+                        let already_present = std::fs::metadata(&dest)
+                            .is_ok_and(|m| m.is_file() && m.len() > 0);
+                        let size_bytes = if already_present {
+                            reused_blobs += 1;
+                            db_size
+                        } else {
+                            let staged = self.stage_blob_to_temp(&sha256)?;
+                            let sz = std::fs::metadata(&staged).map_err(io)?.len();
+                            let write_res =
+                                write_encrypted_blob(&staged, &dest, &data_key, &blob_id, &sha256);
+                            let _ = std::fs::remove_file(&staged);
+                            write_res?;
+                            new_blobs += 1;
+                            sz
+                        };
+                        blob_bytes_total = blob_bytes_total.saturating_add(size_bytes);
+                        manifest_blobs.push(ManifestBlob {
+                            rel,
+                            sha256,
+                            blob_id,
+                            size_bytes,
+                        });
+                    }
                 }
             }
 
@@ -1170,15 +1211,72 @@ impl Store {
         }
         self.clear_ai_secret_after_restore();
         if files_dir.is_dir() {
-            for (rel, path) in walk(files_dir)? {
-                let dest = self.blob_dir.join(&rel);
-                if let Some(parent) = dest.parent() {
-                    std::fs::create_dir_all(parent).map_err(io)?;
+            if self.is_local_blob_backend() {
+                for (rel, path) in walk(files_dir)? {
+                    let dest = self.blob_dir.join(&rel);
+                    if let Some(parent) = dest.parent() {
+                        std::fs::create_dir_all(parent).map_err(io)?;
+                    }
+                    std::fs::copy(&path, &dest).map_err(io)?;
                 }
-                std::fs::copy(&path, &dest).map_err(io)?;
+            } else {
+                for (rel, path) in walk(files_dir)? {
+                    let sha256 = infer_or_hash_blob_sha256(&rel, &path)?;
+                    let size_bytes = std::fs::metadata(&path).map_err(io)?.len();
+                    let tmp = self.blob_temp_path()?;
+                    std::fs::copy(&path, &tmp).map_err(io)?;
+                    let ct = self
+                        .conn()
+                        .query_row(
+                            "SELECT content_type FROM blobs WHERE sha256 = ?1 LIMIT 1",
+                            rusqlite::params![sha256],
+                            |r| r.get::<_, String>(0),
+                        )
+                        .unwrap_or_else(|_| "application/octet-stream".to_string());
+                    self.blob_backend
+                        .put_from_temp_file(&sha256, &tmp, size_bytes, &ct)?;
+                }
             }
         }
         Ok(())
+    }
+
+    fn distinct_blob_objects(&self) -> Result<Vec<(String, u64, String)>> {
+        let conn = self.conn();
+        let mut stmt = conn.prepare(
+            "SELECT sha256, MAX(size_bytes), MIN(content_type)
+             FROM blobs
+             GROUP BY sha256
+             ORDER BY sha256 ASC",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            let sz: i64 = r.get(1)?;
+            Ok((r.get::<_, String>(0)?, sz.max(0) as u64, r.get::<_, String>(2)?))
+        })?;
+        Ok(rows.collect::<std::result::Result<_, _>>()?)
+    }
+
+    fn stage_blob_to_temp(&self, sha256: &str) -> Result<PathBuf> {
+        let tmp = self.blob_temp_path()?;
+        let res = (|| -> Result<()> {
+            let mut out = std::fs::File::create(&tmp).map_err(io)?;
+            match self.blob_backend.open_stream(sha256, None)? {
+                crate::blob_store::BlobReadStream::LocalFile(p) => {
+                    let mut src = std::fs::File::open(p).map_err(io)?;
+                    std::io::copy(&mut src, &mut out).map_err(io)?;
+                }
+                crate::blob_store::BlobReadStream::Reader(mut r) => {
+                    std::io::copy(&mut r, &mut out).map_err(io)?;
+                }
+            }
+            out.sync_all().map_err(io)?;
+            Ok(())
+        })();
+        if let Err(e) = res {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(e);
+        }
+        Ok(tmp)
     }
 }
 
