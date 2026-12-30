@@ -324,6 +324,7 @@ pub(crate) fn ensure_schema(conn: &Connection) -> Result<()> {
         ("proposals", "undone_time", "TEXT"),
         ("proposals", "approvers", "TEXT NOT NULL DEFAULT '[]'"),
         ("auth_verification_tokens", "groups_json", "TEXT NOT NULL DEFAULT '[]'"),
+        ("auth_verification_tokens", "metadata_json", "TEXT NOT NULL DEFAULT '{}'"),
     ] {
         add_column(conn, table, column, decl)?;
     }

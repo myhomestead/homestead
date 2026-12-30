@@ -833,6 +833,7 @@ export interface VerificationTokenResult {
   principal?: string;
   email?: string;
   groups?: string[];
+  metadata?: Record<string, unknown>;
   expire_time: string;
 }
 
@@ -840,6 +841,7 @@ export interface UserInvite {
   id: string;
   email?: string;
   groups?: string[];
+  metadata?: Record<string, unknown>;
   created_by: string;
   create_time: string;
   expire_time: string;
@@ -860,7 +862,7 @@ export interface AuthApi extends Partial<OAuthController> {
   changePassword(input: { current_password: string; new_password: string; revoke_other_sessions?: boolean }): Promise<{ changed: boolean }>;
   requestPasswordReset(input: { email: string }): Promise<{ requested: boolean }>;
   confirmPasswordReset(input: { token: string; new_password: string }): Promise<{ reset: boolean }>;
-  createInvite(input?: { email?: string; groups?: string[]; ttl_seconds?: number }): Promise<VerificationTokenResult>;
+  createInvite(input?: { email?: string; groups?: string[]; metadata?: Record<string, unknown>; ttl_seconds?: number }): Promise<VerificationTokenResult>;
   listInvites(): Promise<UserInvite[]>;
   revokeInvite(id: string): Promise<{ revoked: boolean; id: string }>;
   getSettings(): Promise<AuthSettings>;
@@ -1060,6 +1062,10 @@ export interface HomesteadClient<Schema extends Record<string, Resource> = Recor
     afterCreate(collection: string, fn: (ctx: Record<string, unknown> & { hs: HomesteadClient | null; hb: HomesteadClient | null; heartbeat(secs?: number): Promise<unknown> }) => unknown): unknown;
     afterUpdate(collection: string, fn: (ctx: Record<string, unknown> & { hs: HomesteadClient | null; hb: HomesteadClient | null; heartbeat(secs?: number): Promise<unknown> }) => unknown): unknown;
     afterDelete(collection: string, fn: (ctx: Record<string, unknown> & { hs: HomesteadClient | null; hb: HomesteadClient | null; heartbeat(secs?: number): Promise<unknown> }) => unknown): unknown;
+    onHook(event: string, collection: string, fn: (ctx: Record<string, unknown> & { hs: HomesteadClient | null; hb: HomesteadClient | null; heartbeat(secs?: number): Promise<unknown> }) => unknown): unknown;
+    onAuthInviteCreated(fn: (ctx: Record<string, unknown> & { verification_token: string; token_id: string; email?: string | null; groups: string[]; metadata: Record<string, unknown>; expire_time: string; created_by: string; hs: HomesteadClient | null; hb: HomesteadClient | null; heartbeat(secs?: number): Promise<unknown> }) => unknown): unknown;
+    onAuthPasswordResetRequested(fn: (ctx: Record<string, unknown> & { verification_token: string; token_id: string; email?: string | null; principal?: string | null; expire_time: string; hs: HomesteadClient | null; hb: HomesteadClient | null; heartbeat(secs?: number): Promise<unknown> }) => unknown): unknown;
+    onAuthEmailVerificationRequested(fn: (ctx: Record<string, unknown> & { verification_token: string; token_id: string; email?: string | null; principal?: string | null; expire_time: string; hs: HomesteadClient | null; hb: HomesteadClient | null; heartbeat(secs?: number): Promise<unknown> }) => unknown): unknown;
     action(nameOrKey: string, fn: (ctx: Record<string, unknown> & { hs: HomesteadClient | null; hb: HomesteadClient | null; heartbeat(secs?: number): Promise<unknown> }) => unknown): unknown;
     pollOnce(options?: { waitMs?: number; maxItems?: number; leaseSeconds?: number }): Promise<Array<{ invocation_id: string; ok: boolean; error?: unknown; unhandled?: boolean }>>;
     start(): Promise<void>;

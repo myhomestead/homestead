@@ -59,8 +59,22 @@ The built-in `users` collection works like any other AEP collection (`GET`, `POS
 
 Set `signup_mode` in **Users & Auth** (`#/users`) or with `PATCH /v1/auth/settings`:
 - `open` lets anyone register through `POST /v1/auth:signUp`.
-- `invite_only` requires an invite token minted by a superuser (`POST /v1/auth:createInvite` or `hs.auth.createInvite()`).
+- `invite_only` requires an invite token minted by a superuser, `groups/admins` member, or delegated group manager (`POST /v1/auth:createInvite` or `hs.auth.createInvite()`). Invites can carry optional `groups` (assigned atomically on sign-up) and a small JSON `metadata` object (up to 4 KB) forwarded to `auth_invite_created` hooks and attached as `invite.metadata` on the `users` `after_create` hook payload.
 - `closed` restricts account creation to superusers.
+
+### Auth lifecycle hooks (email delivery without built-in SMTP)
+
+Homestead emits async lifecycle hook events on the built-in `auth` collection so Pull Workers or Direct HTTP webhooks can deliver invite, password-reset, and email-verification emails through any provider (Resend, Postmark, SendGrid, SES, or a local dev worker):
+
+- `auth_invite_created` — fires atomically when `POST /v1/auth:createInvite` creates a `user_invite` token.
+- `auth_password_reset_requested` — fires atomically when `POST /v1/auth:requestPasswordReset` matches an active user (the HTTP route still returns a uniform `200 { requested: true }`; when at least one enabled `auth_password_reset_requested` hook exists, Homestead suppresses the `stderr` token log fallback).
+- `auth_email_verification_requested` — fires atomically when an `email_verify` token is created.
+
+Each invocation payload carries `verification_token`, `token_id`, `token_kind`, `email`, `principal`, `groups`, `metadata`, `expire_time`, and `created_by`. Security guardrails:
+
+- `auth_*` hooks must target `collection: "auth"` and support `pull` and `http` transports only (`transport: "ai"` is rejected).
+- `GET /v1/invocations` and `GET /v1/invocations/{id}` always redact `verification_token` as `"[redacted]"`.
+- Once an invocation reaches a terminal state (`succeeded`, `dead_letter`, `failed`, or `timed_out`), Homestead scrubs `verification_token` from SQLite `payload_json` so raw one-time tokens never persist in backups.
 
 ### Sign in from a frontend (`@myhomestead/sdk`)
 

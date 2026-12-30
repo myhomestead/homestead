@@ -692,6 +692,24 @@ fn validate_manifest_structure(m: &ManifestV1) -> Result<()> {
                 "hooks/{id} must specify exactly one of `worker`, `http_url`, or `ai`"
             )));
         }
+        if hook.event.is_auth_event() {
+            if hook.collection.trim() != "auth" {
+                return Err(Error::invalid(format!(
+                    "hooks/{id}: {} hooks must target collection \"auth\"",
+                    hook.event.as_str()
+                )));
+            }
+            if hook.ai.is_some() {
+                return Err(Error::invalid(format!(
+                    "hooks/{id}: {} hooks cannot use `ai` transport because payloads contain sensitive one-time tokens",
+                    hook.event.as_str()
+                )));
+            }
+        } else if hook.collection.trim() == "auth" {
+            return Err(Error::invalid(format!(
+                "hooks/{id}: collection \"auth\" only supports auth_* lifecycle hook events"
+            )));
+        }
     }
     for (id, action) in &m.actions {
         ids::validate(id)
@@ -2106,8 +2124,10 @@ impl Store {
         for (id, spec) in &manifest.hooks {
             let allow_proposals_coll =
                 spec.event.is_proposal_event() && spec.collection == "proposals";
+            let allow_auth_coll = spec.event.is_auth_event() && spec.collection == "auth";
             if spec.collection != "*"
                 && !allow_proposals_coll
+                && !allow_auth_coll
                 && !planned_collection_names.contains(&spec.collection)
             {
                 return Err(Error::invalid(format!(
@@ -4301,6 +4321,85 @@ groups:
                 .contains("changes string constraints on field \"merchant\""),
             "unexpected message: {}",
             conflict.message
+        );
+    }
+
+    #[test]
+    fn blueprint_supports_auth_lifecycle_hooks_and_blocks_ai_transport() {
+        let yaml = r#"
+api_version: homestead/v1
+blueprint:
+  id: auth-mailer
+  name: Auth Mailer
+  version: 0.1.0
+workers:
+  mailer:
+    display_name: Outbound Mailer
+hooks:
+  send-invite:
+    collection: auth
+    event: auth_invite_created
+    worker: mailer
+    token_mode: none
+  send-reset:
+    collection: auth
+    event: auth_password_reset_requested
+    worker: mailer
+    token_mode: none
+"#;
+        let store = Store::open_in_memory().unwrap();
+        let manifest = parse_manifest(yaml).unwrap();
+        let applied = store
+            .apply_blueprint(&manifest, &PlanOptions::default(), "superusers/admin")
+            .unwrap();
+        assert_eq!(applied.blueprint.id, "auth-mailer");
+        let h = store.get_hook("send-invite").unwrap();
+        assert_eq!(h.collection, "auth");
+        assert_eq!(h.event, HookEvent::AuthInviteCreated);
+        assert!(store
+            .has_enabled_auth_hook(HookEvent::AuthPasswordResetRequested)
+            .unwrap());
+
+        // Rejects ai transport on auth_* hooks.
+        let bad_ai_yaml = r#"
+api_version: homestead/v1
+blueprint:
+  id: bad-auth-ai
+  name: Bad Auth AI
+  version: 0.1.0
+hooks:
+  send-invite:
+    collection: auth
+    event: auth_invite_created
+    ai:
+      prompt: "Draft an invite email"
+"#;
+        let err = parse_manifest(bad_ai_yaml).unwrap_err();
+        assert!(
+            err.to_string().contains("cannot use `ai` transport"),
+            "unexpected error: {err}"
+        );
+
+        // Rejects auth_* hooks targeting a non-auth collection.
+        let bad_coll_yaml = r#"
+api_version: homestead/v1
+blueprint:
+  id: bad-auth-coll
+  name: Bad Auth Coll
+  version: 0.1.0
+workers:
+  mailer:
+    display_name: Mailer
+hooks:
+  send-invite:
+    collection: users
+    event: auth_invite_created
+    worker: mailer
+"#;
+        let err = parse_manifest(bad_coll_yaml).unwrap_err();
+        assert!(
+            err.to_string().contains("must target collection \"auth\""),
+            "unexpected error: {err}"
         );
     }
 }

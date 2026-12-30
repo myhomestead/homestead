@@ -952,6 +952,76 @@ test("createClient exposes workers, hooks, actions, invocations, collection.acti
   assert.equal(comp3.body.output.reason, "dup");
 });
 
+test("worker handles auth lifecycle hooks with verification_token and metadata", async () => {
+  const { createClient } = await import("../homestead.js");
+  const completed = [];
+  const fetch = async (url, init = {}) => {
+    const u = String(url);
+    const body = init.body ? JSON.parse(init.body) : null;
+    if (u.endsWith("/v1/workers/mailer:poll")) {
+      return new Response(
+        JSON.stringify({
+          invocations: [
+            {
+              invocation_id: "inv_auth_1",
+              lease_token: "lt_auth_1",
+              kind: "auth_invite_created",
+              collection: "auth",
+              token_id: "vt_1",
+              verification_token: "hbv_invite_secret",
+              email: "alice@example.com",
+              groups: ["groups/members"],
+              metadata: { church_name: "Grace Community" },
+              expire_time: "2026-05-07T00:00:00Z",
+              created_by: "users/admin",
+            },
+            {
+              invocation_id: "inv_auth_2",
+              lease_token: "lt_auth_2",
+              kind: "auth_password_reset_requested",
+              collection: "auth",
+              token_id: "vt_2",
+              verification_token: "hbv_reset_secret",
+              email: "alice@example.com",
+              principal: "users/u1",
+              expire_time: "2026-05-01T00:30:00Z",
+            },
+          ],
+        }),
+        { status: 200 },
+      );
+    }
+    if (u.includes(":complete")) {
+      completed.push({ url: u, body });
+    }
+    return new Response(JSON.stringify({ ok: true }), { status: 200 });
+  };
+
+  const hs = createClient({ url: "http://localhost:8787", token: "hsx_su", fetch, offline: false });
+  const received = [];
+  const worker = hs.worker("mailer", { token: "hbw_mailer" });
+  worker
+    .onAuthInviteCreated((ctx) => {
+      assert.equal(ctx.hs, null);
+      received.push({ kind: "invite", tok: ctx.verification_token, church: ctx.metadata.church_name });
+      return { delivered: true };
+    })
+    .onAuthPasswordResetRequested((ctx) => {
+      assert.equal(ctx.hs, null);
+      received.push({ kind: "reset", tok: ctx.verification_token, principal: ctx.principal });
+      return { delivered: true };
+    });
+
+  const res = await worker.pollOnce({ waitMs: 0 });
+  assert.equal(res.length, 2);
+  assert.ok(res.every((r) => r.ok));
+  assert.deepEqual(received, [
+    { kind: "invite", tok: "hbv_invite_secret", church: "Grace Community" },
+    { kind: "reset", tok: "hbv_reset_secret", principal: "users/u1" },
+  ]);
+  assert.equal(completed.length, 2);
+});
+
 
 
 

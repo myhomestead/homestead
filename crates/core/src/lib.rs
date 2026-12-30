@@ -48,7 +48,7 @@ pub use auth::{
 };
 pub use auth_v2::{
     AuthSettings, AuthSettingsPatch, PublicAuthConfig, SignupMode, Superuser, UserInvite,
-    VerificationTokenResult,
+    VerificationTokenResult, MAX_INVITE_METADATA_BYTES,
 };
 pub use oauth_providers::{
     CompletedOAuthLogin, ConsumedOAuthState, ExternalUserProfile, OAuthIdentity,
@@ -66,13 +66,14 @@ pub use guardrails::{
     SetAgentWriteLimitsInput,
 };
 pub use hooks::{
-    next_cron_time, validate_cron_expr, Action, ActionScope, ActionSummary, AiHandlerConfig,
-    AiHandlerMode, BeforeHookDecision, CreateActionInput, CreateHookInput, CreateScheduleInput,
-    CreateWorkerInput, CreatedWorker, ExecutionMode, FailurePolicy, Hook, HookEvent, HookSummary,
-    HookTokenMeta, Invocation, InvocationStatus, ListInvocationsParams, OutboxEventContext,
-    Schedule, ScheduleTargetKind, TokenMode, TransportKind, UpdateActionInput, UpdateHookInput,
-    UpdateScheduleInput, UpdateWorkerInput, Worker, DEFAULT_MAX_TRIGGER_DEPTH,
-    HARD_MAX_TRIGGER_DEPTH,
+    is_sensitive_auth_kind, next_cron_time, scrub_sensitive_invocation_payload, validate_cron_expr,
+    Action, ActionScope, ActionSummary, AiHandlerConfig, AiHandlerMode, BeforeHookDecision,
+    CreateActionInput, CreateHookInput, CreateScheduleInput, CreateWorkerInput, CreatedWorker,
+    ExecutionMode, FailurePolicy, Hook, HookEvent, HookSummary, HookTokenMeta, Invocation,
+    InvocationStatus, ListInvocationsParams, OutboxEventContext, Schedule, ScheduleTargetKind,
+    TokenMode, TransportKind, UpdateActionInput, UpdateHookInput, UpdateScheduleInput,
+    UpdateWorkerInput, Worker, DEFAULT_MAX_TRIGGER_DEPTH, HARD_MAX_TRIGGER_DEPTH,
+    REDACTED_SECRET_PLACEHOLDER,
 };
 pub use manifest::{
     expand_env_vars, parse_manifest, render_mcp_prompt, serialize_manifest_yaml,
