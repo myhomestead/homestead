@@ -259,23 +259,26 @@ impl Store {
 
     /// Resolves transitive non-expired `groups/{id}` containing `subject` (cached).
     pub fn resolve_groups(&self, subject: &str) -> Result<Vec<String>> {
-        if let Some(cached) = self
+        let ttl = self.remote_cache_ttl();
+        if let Some((cached_at, cached)) = self
             .group_cache
             .lock()
             .expect("group_cache lock")
             .get(subject)
             .cloned()
         {
-            return Ok(cached);
+            if ttl.is_none_or(|max_age| cached_at.elapsed() < max_age) {
+                return Ok(cached);
+            }
         }
         let resolved = {
             let conn = self.conn();
             resolve_groups_conn(&conn, subject)?
         };
-        self.group_cache
-            .lock()
-            .expect("group_cache lock")
-            .insert(subject.to_string(), resolved.clone());
+        self.group_cache.lock().expect("group_cache lock").insert(
+            subject.to_string(),
+            (std::time::Instant::now(), resolved.clone()),
+        );
         Ok(resolved)
     }
 

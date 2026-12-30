@@ -78,6 +78,7 @@ pub fn router_shared(hub: Arc<Hub>) -> Router {
         backups::start(hub.clone());
         hooks_runtime::start(hub.clone());
         search::SearchIndexer::start(hub.clone());
+        sync::start_remote_change_poller(hub.clone());
         let startup_hooks = hub.extensions.take_startup_hooks();
         if !startup_hooks.is_empty() {
             let hb = HomesteadHandle { hub: hub.clone() };

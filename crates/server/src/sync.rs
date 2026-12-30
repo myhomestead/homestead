@@ -534,3 +534,216 @@ pub async fn access_log(
     let days = q.days.unwrap_or(7).clamp(1, 90);
     ok_json(json!({"results": hub.store.access_log(q.principal.as_deref(), days)?}))
 }
+
+/// Starts a lightweight background change & schema poller when backed by a remote database
+/// (e.g. Turso / libSQL), so SSE `/v1/changes:stream`, long-polling `/v1/changes`, MCP
+/// subscriptions, and in-memory group/policy caches stay synchronized across stateless replicas.
+///
+/// No-op for local single-process SQLite databases. Controlled via
+/// `HOMESTEAD_REMOTE_POLL_INTERVAL_MS` (default `1000` ms, `0` disables).
+pub(crate) fn start_remote_change_poller(hub: std::sync::Arc<Hub>) {
+    if !hub.store.db_backend().is_remote() {
+        return;
+    }
+    let interval_ms = std::env::var("HOMESTEAD_REMOTE_POLL_INTERVAL_MS")
+        .ok()
+        .and_then(|s| s.trim().parse::<u64>().ok())
+        .unwrap_or(1_000);
+    if interval_ms == 0 {
+        return;
+    }
+    start_remote_change_poller_with_interval(
+        hub,
+        Duration::from_millis(interval_ms.clamp(50, 30_000)),
+    );
+}
+
+pub(crate) fn start_remote_change_poller_with_interval(
+    hub: std::sync::Arc<Hub>,
+    interval: Duration,
+) {
+    if !hub.store.db_backend().is_remote() {
+        return;
+    }
+    let weak = std::sync::Arc::downgrade(&hub);
+    let mut last_fp = hub.store.schema_fingerprint().unwrap_or_default();
+    tokio::spawn(async move {
+        let mut ticker = tokio::time::interval(interval);
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        ticker.tick().await; // consume immediate initial tick
+        loop {
+            ticker.tick().await;
+            let Some(hub) = weak.upgrade() else {
+                break;
+            };
+            let hub_bg = std::sync::Arc::clone(&hub);
+            let snapshot = tokio::task::spawn_blocking(move || {
+                let seq = hub_bg.store.latest_change().ok();
+                let fp = hub_bg.store.schema_fingerprint().ok();
+                (seq, fp)
+            })
+            .await;
+            let Ok((seq_opt, fp_opt)) = snapshot else {
+                continue;
+            };
+            let mut saw_remote_mutation = false;
+            if let Some(seq) = seq_opt {
+                if hub.notify_remote_change_seq(seq) {
+                    saw_remote_mutation = true;
+                    hub.hooks.wake_http_dispatcher();
+                }
+            }
+            if let Some(fp) = fp_opt {
+                if fp != last_fp {
+                    last_fp = fp;
+                    saw_remote_mutation = true;
+                    hub.notify_remote_schema_change();
+                }
+            }
+            if saw_remote_mutation {
+                hub.store.invalidate_caches();
+            }
+        }
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use std::any::Any;
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    use homestead_core::{
+        Collection, DbBackend, DbExecutor, DbFuture, DbTransaction, Field, Kind, SqlDialect,
+        SqlRow, SqlValue, SqliteBackend, Store,
+    };
+
+    use crate::{Config, Hub};
+
+    #[derive(Debug)]
+    struct SharedRemoteSim(SqliteBackend);
+
+    impl DbExecutor for SharedRemoteSim {
+        fn dialect(&self) -> SqlDialect {
+            self.0.dialect()
+        }
+        fn execute<'a>(&'a self, sql: &'a str, params: &'a [SqlValue]) -> DbFuture<'a, u64> {
+            self.0.execute(sql, params)
+        }
+        fn execute_batch<'a>(&'a self, sql: &'a str) -> DbFuture<'a, ()> {
+            self.0.execute_batch(sql)
+        }
+        fn query<'a>(&'a self, sql: &'a str, params: &'a [SqlValue]) -> DbFuture<'a, Vec<SqlRow>> {
+            self.0.query(sql, params)
+        }
+        fn last_insert_rowid<'a>(&'a self) -> DbFuture<'a, i64> {
+            self.0.last_insert_rowid()
+        }
+    }
+
+    impl DbBackend for SharedRemoteSim {
+        fn kind(&self) -> &'static str {
+            "remote-sim"
+        }
+        fn describe(&self) -> String {
+            "remote-sim".into()
+        }
+        fn is_remote(&self) -> bool {
+            true
+        }
+        fn begin<'a>(&'a self) -> DbFuture<'a, Box<dyn DbTransaction>> {
+            self.0.begin()
+        }
+        fn as_any(&self) -> &dyn Any {
+            self
+        }
+    }
+
+    #[tokio::test]
+    async fn remote_poller_wakes_change_and_schema_watchers_on_peer_writes() {
+        let dir_a = std::env::temp_dir().join(format!("hs-sync-a-{}", homestead_core::ids::random(8)));
+        let dir_b = std::env::temp_dir().join(format!("hs-sync-b-{}", homestead_core::ids::random(8)));
+        let shared: Arc<dyn DbBackend> =
+            Arc::new(SharedRemoteSim(SqliteBackend::open_in_memory().unwrap()));
+
+        let store_a = Store::open_with_db(Arc::clone(&shared), dir_a.clone()).unwrap();
+        let store_b = Store::open_with_db(Arc::clone(&shared), dir_b.clone()).unwrap();
+
+        let hub_a = Arc::new(
+            Hub::new(
+                store_a,
+                Config {
+                    origin: "http://localhost:8787".into(),
+                    setup_code: None,
+                    sandbox: None,
+                    local_key: None,
+                },
+            )
+            .unwrap(),
+        );
+        hub_a.set_shared();
+        super::start_remote_change_poller_with_interval(
+            Arc::clone(&hub_a),
+            Duration::from_millis(50),
+        );
+
+        let mut changes_rx = hub_a.subscribe_changes();
+        let mut schema_rx = hub_a.subscribe_schema_changes();
+
+        // Peer replica registers a collection and creates a record directly in the shared DB.
+        let su = store_b
+            .upsert_superuser("admin@grace.org", "super-secret-pw", Some("Admin"), "test")
+            .unwrap();
+        store_b
+            .register_collection(
+                &Collection {
+                    name: "events".into(),
+                    parent: None,
+                    type_name: "event".into(),
+                    id_prefix: "ev".into(),
+                    description: "Events".into(),
+                    fields: vec![Field {
+                        name: "title".into(),
+                        kind: Kind::String {
+                            min_length: None,
+                            max_length: None,
+                            pattern: None,
+                        },
+                        required: true,
+                        description: String::new(),
+                        searchable: Some(true),
+                        default: None,
+                        default_now: false,
+                        immutable: false,
+                    }],
+                    policy: None,
+                },
+                &su.path,
+            )
+            .unwrap();
+        store_b
+            .create(
+                "events",
+                None,
+                serde_json::json!({ "title": "Potluck" }),
+                &su.path,
+            )
+            .unwrap();
+
+        tokio::time::timeout(Duration::from_secs(2), changes_rx.changed())
+            .await
+            .expect("changes_rx should wake on peer write")
+            .unwrap();
+        assert!(*changes_rx.borrow() >= 1);
+
+        tokio::time::timeout(Duration::from_secs(2), schema_rx.changed())
+            .await
+            .expect("schema_rx should wake on peer schema update")
+            .unwrap();
+        assert!(*schema_rx.borrow() >= 1);
+
+        drop(hub_a);
+        let _ = std::fs::remove_dir_all(&dir_a);
+        let _ = std::fs::remove_dir_all(&dir_b);
+    }
+}
