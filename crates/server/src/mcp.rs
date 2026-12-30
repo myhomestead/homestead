@@ -1830,7 +1830,7 @@ pub(crate) async fn call_tool(
             who.check(Access::Read, "blobs", None)?;
             let raw = s(args, "blob")?;
             let id = raw.strip_prefix("blobs/").unwrap_or(raw);
-            let (meta, bytes) = hub.store.read_blob(id)?;
+            let meta = hub.store.blob(id)?;
             let actor = hub.store.actor_context(who)?.as_agent_channel();
             if !hub
                 .store
@@ -1838,6 +1838,7 @@ pub(crate) async fn call_tool(
             {
                 return Err(Error::NotFound(format!("blobs/{id} not found")));
             }
+            let (meta, bytes) = hub.store.read_blob(id)?;
             let max_chars = args
                 .get("max_chars")
                 .and_then(Value::as_u64)

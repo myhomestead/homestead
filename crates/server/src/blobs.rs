@@ -494,7 +494,13 @@ pub async fn get(
         Some((id, "download")) => serve_download(hub, who, id, q, headers, false).await,
         Some((id, "inspect")) => {
             authorize_inspect(&hub, &who, id)?;
-            let derived = crate::preprocess::inspect_blob(&hub.store, &format!("blobs/{id}"), false)?;
+            let h = hub.clone();
+            let blob_path = format!("blobs/{id}");
+            let derived = tokio::task::spawn_blocking(move || {
+                crate::preprocess::inspect_blob(&h.store, &blob_path, false)
+            })
+            .await
+            .map_err(|e| ApiError(Error::Internal(e.to_string())))??;
             ok_json(derived)
         }
         Some((_, other)) => Err(ApiError(Error::NotFound(format!(
@@ -530,7 +536,13 @@ pub async fn method(
     match method {
         "reprocess" => {
             authorize_delete(&hub, &who, id)?;
-            let derived = crate::preprocess::inspect_blob(&hub.store, &format!("blobs/{id}"), true)?;
+            let h = hub.clone();
+            let blob_path = format!("blobs/{id}");
+            let derived = tokio::task::spawn_blocking(move || {
+                crate::preprocess::inspect_blob(&h.store, &blob_path, true)
+            })
+            .await
+            .map_err(|e| ApiError(Error::Internal(e.to_string())))??;
             ok_json(derived)
         }
         other => Err(ApiError(Error::NotFound(format!(
@@ -553,7 +565,10 @@ pub async fn delete(
         .evaluate_blob_policy(&who, Some(&blob), Some(&blob.owner), Access::Write);
     match decision {
         homestead_core::Decision::Allow => {
-            hub.store.delete_blob(&id)?;
+            let h = hub.clone();
+            tokio::task::spawn_blocking(move || h.store.delete_blob(&id))
+                .await
+                .map_err(|e| ApiError(Error::Internal(e.to_string())))??;
             ok_json(json!({}))
         }
         homestead_core::Decision::RequireProposal { reason } => {
