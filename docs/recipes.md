@@ -6,7 +6,7 @@ Five complete, copy-pasteable patterns combining `homestead.yaml`, Permissions v
 
 ## 1. Multi-Tenant SaaS Workspace
 
-Isolate customer workspaces using `groups/{tenant}`, give workspace managers approval rights over AI actions, and ensure users never see records belonging to another tenant.
+Isolate customer workspaces with `groups/{tenant}`. Workspace members can approve AI proposals on their own tenant's records, while users never see records owned by another tenant.
 
 ```yaml
 api_version: homestead/v1
@@ -32,9 +32,8 @@ collections:
       delete:
         require_proposal: "actor.is_agent"
       approve:
-        # Any manager of the owning group can approve proposals automatically;
-        # optionally allow any member of that group to approve:
-        allow: "in_group(actor, record.owner)"
+        # Group managers can approve automatically; this also lets any member of the target group approve
+        allow: "in_group(actor, proposal.target_owner)"
         deny: "proposal.acting_person == actor.path"
       fields:
         internal_billing_code:
@@ -55,7 +54,7 @@ await hs.collection("projects").create({
 
 ## 2. In-App React Agent Approval Queue (`canDecide: true`)
 
-Embed a live "Pending My Approval" inbox directly inside your own frontend so team managers don't need Admin Console access to review agent proposals:
+Embed a live "Pending My Approval" inbox directly in your own frontend. Team managers can review, request changes on, or approve agent proposals without Admin Console access.
 
 ```tsx
 import { useEffect, useState } from "react";
@@ -113,7 +112,7 @@ export function ApprovalQueue() {
 
 ## 3. Receipt Upload & Zero-Worker Vision OCR Pipeline
 
-Upload a receipt image or PDF as a `blobs/{id}`, attach it to an `expenses` record, and let a zero-worker AI `before_create` hook automatically extract the merchant, total, and category using the `vision` tier—no separate OCR service needed:
+Upload a receipt image or PDF as a `blobs/{id}` and attach it to an `expenses` record. A zero-worker AI `before_create` hook extracts the merchant, total, and category via the `vision` tier—no separate OCR service required.
 
 ```yaml
 api_version: homestead/v1
@@ -160,7 +159,7 @@ const expense = await hs.collection("expenses").create({ receipt: blob.path });
 
 ## 4. Public Blog with Private Drafts & Moderated Waitlist
 
-Host your frontend directly from Homestead (`--public-dir ./dist`), allow anonymous visitors to read published posts and submit waitlist signups, and keep unpublished drafts + internal editor notes strictly authenticated:
+Host your frontend directly from Homestead (`--public-dir ./dist`). Anonymous visitors can read published posts and submit waitlist signups, while unpublished drafts and internal editor notes stay authenticated.
 
 ```yaml
 api_version: homestead/v1
@@ -204,7 +203,7 @@ collections:
 
 ## 5. Nightly Proactive AI Digest (Propose-Only Cron Schedule)
 
-Schedule a built-in AI job every weekday morning to summarize open issues and stage a **human-reviewed Proposal** in `digests`—so nothing publishes to your team before a human clicks **Approve**:
+Schedule a built-in AI job every weekday morning to summarize open work. Setting `mode: propose` stages each digest in the Review Inbox so nothing publishes before a human clicks **Approve**.
 
 ```yaml
 api_version: homestead/v1

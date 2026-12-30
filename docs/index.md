@@ -46,10 +46,10 @@ homestead dev --open --typegen src/homestead.d.ts
 
 ## What's Inside the Single Binary
 
-| Capability | What You Get Out of the Box | Learn More |
-| --- | --- | --- |
-| **Database & Search** | Dynamic collections on SQLite (WAL), 10 field kinds, nested subcollections, cross-record links, content-addressed files, FTS5 + semantic search, real-time SSE, offline IndexedDB sync. | [Collections](collections.md) · [Querying & Realtime](querying-and-realtime.md) |
-| **Auth & Permissions** | Isolated `superusers` vs. `users`, separate `hs_admin` / `hs_session` cookies, Argon2id, WebAuthn passkeys, OAuth2/OIDC, groups, expiring grants, CEL policies, and field redaction. | [Authentication](authentication.md) · [Permissions](permissions.md) |
-| **AI Agents & Approvals** | Built-in OAuth 2.1 Streamable HTTP MCP server (`/mcp`) with 36 permission-filtered tools, tri-state `200`/`202`/`403` writes, revision loops, kill switch, velocity limits, and 1-click undo. | [AI Agents & MCP](agents.md) · [Approvals](approvals.md) · [Guardrails](guardrails.md) |
-| **Automation & Brokered AI** | Synchronous `before_*` hooks, durable outbox `after_*` & proposal hooks, Custom Actions, cron schedules, Pull Workers, signed webhooks, and an OpenAI-compatible AI proxy. | [Hooks & Schedules](automation.md) · [Pull Workers](workers.md) · [Brokered AI](ai.md) |
-| **Deploy & Extend** | Declarative `homestead.yaml` Blueprints, static frontend hosting (`--public-dir`), encrypted deduplicated backups, and a Rust embedding API (`Homestead::builder`). | [Blueprints](blueprints.md) · [Production](production.md) · [Rust Library](rust-library.md) |
+| Area | Included Out of the Box |
+| --- | --- |
+| **[Collections](collections.md) & [Search](querying-and-realtime.md)** | Dynamic collections on SQLite (WAL), 10 field kinds, nested subcollections, cross-record links, content-addressed files, FTS5 + semantic search, SSE `watch()`, and offline IndexedDB sync. |
+| **[Auth](authentication.md) & [Permissions](permissions.md)** | Isolated `superusers` vs. `users`, separate `hs_admin` / `hs_session` cookies, Argon2id, WebAuthn passkeys, OAuth2/OIDC, groups, expiring grants, CEL policies, and field redaction. |
+| **[Agents](agents.md), [Approvals](approvals.md) & [Guardrails](guardrails.md)** | Built-in OAuth 2.1 Streamable HTTP MCP server (`/mcp`) with 36 permission-filtered tools, tri-state `200`/`202`/`403` writes, revision loops, kill switch, velocity limits, and 1-click undo. |
+| **[Hooks](automation.md), [Workers](workers.md) & [AI](ai.md)** | Synchronous `before_*` hooks, durable outbox `after_*` & proposal hooks, Custom Actions, cron schedules, Pull Workers, signed webhooks, and an OpenAI-compatible AI proxy. |
+| **[Blueprints](blueprints.md), [Production](production.md) & [Rust](rust-library.md)** | Declarative `homestead.yaml` Blueprints, static frontend hosting (`--public-dir`), encrypted deduplicated [backups](backups.md), and a Rust embedding API (`Homestead::builder`). |

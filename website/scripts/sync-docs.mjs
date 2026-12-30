@@ -339,11 +339,40 @@ for (const { rel, abs } of mdFiles) {
   const withAsides = convertGithubAlertsToAsides(linkedForStarlight);
   const { content: starlightBody, usedComponents } = transformComponentsForStarlight(withAsides);
 
-  const frontmatterLines = ['---', `title: ${JSON.stringify(title)}`];
+  const canonicalDocUrl = slug === 'index' ? `${SITE_URL}/docs/` : `${SITE_URL}/docs/${slug}/`;
+  const rawMdHref = `/docs/${slug}.md`;
+  const jsonLd = JSON.stringify({
+    '@context': 'https://schema.org',
+    '@type': 'TechArticle',
+    headline: title,
+    description: description ?? title,
+    url: canonicalDocUrl,
+    isPartOf: {
+      '@type': 'WebSite',
+      name: 'Homestead',
+      url: SITE_URL,
+    },
+  });
+
+  const frontmatterLines = [
+    '---',
+    `title: ${JSON.stringify(title)}`,
+  ];
   if (description) {
     frontmatterLines.push(`description: ${JSON.stringify(description)}`);
   }
   frontmatterLines.push(`editUrl: ${JSON.stringify(`https://github.com/myhomestead/homestead/edit/main/docs/${rel}`)}`);
+  frontmatterLines.push('head:');
+  frontmatterLines.push('  - tag: link');
+  frontmatterLines.push('    attrs:');
+  frontmatterLines.push('      rel: alternate');
+  frontmatterLines.push('      type: text/markdown');
+  frontmatterLines.push(`      href: ${JSON.stringify(rawMdHref)}`);
+  frontmatterLines.push(`      title: ${JSON.stringify(`${title} (Markdown)`)}`);
+  frontmatterLines.push('  - tag: script');
+  frontmatterLines.push('    attrs:');
+  frontmatterLines.push('      type: application/ld+json');
+  frontmatterLines.push(`    content: ${JSON.stringify(jsonLd)}`);
   frontmatterLines.push('---');
 
   const imports =
@@ -363,6 +392,21 @@ for (const { rel, abs } of mdFiles) {
 
   docsBySlug.set(slug, { slug, title, rawMarkdown });
 }
+
+// Write root agent homepage at /index.md
+const rootIndexMd = `# Homestead
+
+> Open-source, self-hosted Backend-as-a-Service (BaaS) in a single Rust binary backed by one SQLite database—built for both web/mobile apps and AI agents.
+
+## Start Here
+- **LLM Documentation Index:** ${SITE_URL}/llms.txt
+- **Complete Single-File Docs:** ${SITE_URL}/llms-full.txt
+- **Welcome & Quickstart:** ${SITE_URL}/docs/index.md · ${SITE_URL}/docs/quickstart.md
+- **Expense Approval Agent Tutorial:** ${SITE_URL}/docs/tutorial.md
+- **SDK, CLI & API References:** ${SITE_URL}/docs/reference/sdk.md · ${SITE_URL}/docs/reference/cli-and-yaml.md · ${SITE_URL}/docs/reference/api-cel-mcp.md
+- **GitHub Repository:** https://github.com/myhomestead/homestead
+`;
+await writeFile(join(publicRoot, 'index.md'), rootIndexMd);
 
 // Build llms.txt (concise, curated index following https://llmstxt.org).
 const orderedSlugs = [];

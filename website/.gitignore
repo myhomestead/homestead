@@ -4,5 +4,6 @@ dist/
 .wrangler/
 src/content/docs/docs/
 public/docs/
+public/index.md
 public/llms.txt
 public/llms-full.txt

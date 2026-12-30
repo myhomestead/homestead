@@ -53,13 +53,13 @@ Go from zero to a running SQLite backend with an Admin Console, typed SDK, and a
    Pick either a project-local dev server or a persistent standalone server:
 
    <!-- tabs:start -->
-   #### Project Dev (`homestead dev`)
+   #### `homestead dev`
    ```sh
    homestead dev --open --typegen src/homestead.d.ts
    ```
    Creates `./.homestead/data/homestead.db`, bootstraps a local dev superuser (`dev@localhost`), watches `./homestead.yaml` if present, and regenerates `src/homestead.d.ts` on every schema change.
 
-   #### Standalone (`homestead serve`)
+   #### `homestead serve`
    ```sh
    homestead serve --open
    ```
@@ -85,7 +85,7 @@ Go from zero to a running SQLite backend with an Admin Console, typed SDK, and a
    Define a `tasks` collection via `homestead.yaml` or the CLI:
 
    <!-- tabs:start -->
-   #### Declarative (`homestead.yaml`)
+   #### `homestead.yaml`
    Create `homestead.yaml` in your project directory (if `homestead dev` is running, it applies automatically on save):
 
    ```yaml
@@ -107,7 +107,7 @@ Go from zero to a running SQLite backend with an Admin Console, typed SDK, and a
            require_proposal: "actor.is_agent"
    ```
 
-   #### CLI (`homestead collection`)
+   #### CLI
    ```sh
    homestead login --hub http://localhost:8787 \
      --email admin@example.com --password 'change-me-now'
@@ -127,8 +127,14 @@ Go from zero to a running SQLite backend with an Admin Console, typed SDK, and a
    Your web/mobile apps and AI agents share the exact same database, schemas, and permission engine.
 
    <!-- tabs:start -->
-   #### TypeScript / JavaScript (`@myhomestead/sdk`)
+   #### TypeScript SDK
+   Mint a scoped app token via CLI (or copy one from **API Tokens** at `#/tokens` in the Console) and install `@myhomestead/sdk`:
+
    ```sh
+   # Mint a scoped app token and export it as HOMESTEAD_TOKEN
+   homestead token create my-app --name "My App" --kind app --scopes "tasks:write"
+   export HOMESTEAD_TOKEN="<printed-token>"
+
    npm install @myhomestead/sdk
    ```
 
@@ -153,7 +159,7 @@ Go from zero to a running SQLite backend with an Admin Console, typed SDK, and a
    });
    ```
 
-   #### Claude Code / Cursor (MCP)
+   #### Claude Code / MCP
    ```sh
    # Add Homestead directly to Claude Code
    claude mcp add --transport http homestead http://localhost:8787/mcp
@@ -168,19 +174,27 @@ Go from zero to a running SQLite backend with an Admin Console, typed SDK, and a
    /plugin install homestead@homestead
    ```
 
-   #### Headless CLI / Script Token
+   #### CLI Device Flow
    ```sh
    # Mint a scoped, time-limited token via RFC 8628 device flow
    homestead login --hub http://localhost:8787 \
-     --device --scopes "tasks:read,tasks:propose"
+     --device --scopes "tasks:propose"
    ```
    <!-- tabs:end -->
 
 5. ### Watch an Agent Hit a Human Approval
 
-   With the policy above, an AI agent can read and create tasks immediately (`200 OK`), while trying to delete a task returns `202 Accepted` and stages a reviewable diff in the Console **Review Inbox** (`#/inbox`) or CLI:
+   With the policy above, an AI agent can read and create tasks immediately (`200 OK`), while trying to delete a task returns **`202 Accepted`** and stages a reviewable diff in the Console **Review Inbox** (`#/inbox`). Try it from your terminal with an agent token:
 
    ```sh
+   # Mint a scoped agent token (`--kind agent` enforces `actor.is_agent == true`)
+   homestead token create demo-agent --kind agent --scopes "tasks:write"
+
+   # Trigger a delete as the agent -> returns HTTP 202 Accepted + Operation
+   curl -i -X DELETE http://localhost:8787/v1/tasks/<task-id> \
+     -H "Authorization: Bearer <agent-token>"
+
+   # Approve the staged proposal as a human operator
    homestead proposal list --status pending
    homestead proposal approve <proposal-id> --note "Confirmed"
    ```

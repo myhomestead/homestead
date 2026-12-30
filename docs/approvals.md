@@ -28,7 +28,7 @@ Scopes, collection CEL rules, field rules, `before_*` hooks, and runtime guardra
          delete:
            require_proposal: "actor.is_agent"
    ```
-3. **Dynamic `before_*` hook escalation:** A Pull Worker, HTTP webhook, or AI hook can check live external context (like a monthly budget) and return `{ "decision": "require_proposal", "reason": "Over monthly budget" }`.
+3. **Dynamic `before_*` hook escalation:** Set `can_require_proposal: true` on a `before_*` hook so a Pull Worker, HTTP webhook, or AI hook can check live external context (like a monthly budget) and return `{ "decision": "require_proposal", "reason": "Over monthly budget" }`.
 
 ---
 
@@ -87,6 +87,9 @@ collections:
         # Hard deny: no one can approve a proposal they originated (overrides even superuser break-glass)
         deny: "proposal.acting_person == actor.path"
 ```
+
+> [!TIP]
+> **`proposal.target_owner` vs. `record.owner`:** On a `create` proposal, `record` is `null` (the record doesn't exist yet); on a `delete` proposal, `next` is `null`. Prefer `in_group(actor, proposal.target_owner)` for tenant approval rules that cover creates, updates, and deletes uniformly. Similarly, `proposal.proposed_by` is the client/agent that submitted the proposal (`apps/...`), while `proposal.acting_person` is the human user it acted on behalf of (`users/...`, or `null` for headless agents).
 
 ### Personalized Reviewer Queues (`?can_decide=true`)
 
