@@ -13,7 +13,7 @@ claude mcp add --transport http homestead http://localhost:8787/mcp
 ```
 
 #### Claude Code plugin
-Install the plugin from [`integrations/claude-code/`](../integrations/claude-code/README.md) to add both the `homestead` MCP server and the `homestead-handlers-and-ai` skill:
+Install the plugin from [`integrations/claude-code/`](../integrations/claude-code/README.md) to add the `homestead` MCP server and four companion coding skills (`homestead-blueprints`, `homestead-permissions`, `homestead-auth-and-invites`, and `homestead-handlers-and-ai`):
 
 ```text
 /plugin marketplace add myhomestead/homestead
