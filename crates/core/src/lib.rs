@@ -47,7 +47,7 @@ pub use auth::{
     DEFAULT_EMBLEM,
 };
 pub use auth_v2::{
-    AuthSettings, AuthSettingsPatch, PublicAuthConfig, SignupMode, Superuser,
+    AuthSettings, AuthSettingsPatch, PublicAuthConfig, SignupMode, Superuser, UserInvite,
     VerificationTokenResult,
 };
 pub use oauth_providers::{

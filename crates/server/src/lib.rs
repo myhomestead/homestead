@@ -326,6 +326,8 @@ pub fn router_shared(hub: Arc<Hub>) -> Router {
             post(auth_v2::confirm_password_reset),
         )
         .route("/v1/auth:createInvite", post(auth_v2::create_invite))
+        .route("/v1/auth/invites", get(auth_v2::list_invites))
+        .route("/v1/auth/invites/{id}", delete(auth_v2::revoke_invite))
         .route(
             "/v1/auth/oauth/providers",
             get(auth_v2::list_oauth_providers).post(auth_v2::upsert_oauth_provider),

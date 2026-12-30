@@ -832,7 +832,20 @@ export interface VerificationTokenResult {
   kind: string;
   principal?: string;
   email?: string;
+  groups?: string[];
   expire_time: string;
+}
+
+export interface UserInvite {
+  id: string;
+  email?: string;
+  groups?: string[];
+  created_by: string;
+  create_time: string;
+  expire_time: string;
+  consumed_time?: string;
+  principal?: string;
+  status: "pending" | "accepted" | "expired" | string;
 }
 
 export interface AuthApi extends Partial<OAuthController> {
@@ -847,7 +860,9 @@ export interface AuthApi extends Partial<OAuthController> {
   changePassword(input: { current_password: string; new_password: string; revoke_other_sessions?: boolean }): Promise<{ changed: boolean }>;
   requestPasswordReset(input: { email: string }): Promise<{ requested: boolean }>;
   confirmPasswordReset(input: { token: string; new_password: string }): Promise<{ reset: boolean }>;
-  createInvite(input?: { email?: string; ttl_seconds?: number }): Promise<VerificationTokenResult>;
+  createInvite(input?: { email?: string; groups?: string[]; ttl_seconds?: number }): Promise<VerificationTokenResult>;
+  listInvites(): Promise<UserInvite[]>;
+  revokeInvite(id: string): Promise<{ revoked: boolean; id: string }>;
   getSettings(): Promise<AuthSettings>;
   updateSettings(patch: Partial<Omit<AuthSettings, "update_time">>): Promise<AuthSettings>;
   listSuperusers(): Promise<Superuser[]>;
