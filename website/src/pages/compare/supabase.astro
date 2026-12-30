@@ -6,59 +6,59 @@ import CompareLayout from '../../components/CompareLayout.astro';
   title="Homestead vs Supabase for AI Agents | Homestead"
   description="Compare Homestead and Supabase for AI agent backends: single-binary SQLite with built-in MCP, tri-state approval proposals, and Pull Workers vs managed Postgres."
   headline="Homestead vs. Supabase for AI agents."
-  lead="Supabase is an excellent managed Postgres platform for cloud-scale apps. Homestead takes a different path: a single self-hosted Rust binary built from day one for agent identity, MCP tools, and human-in-the-loop approvals."
+  lead="Supabase is a managed Postgres platform for cloud-scale apps. Homestead takes a different path: a single self-hosted Rust binary built for agent identity, MCP tools, and human-in-the-loop approvals."
   alternativeName="Supabase"
   summaryPoints={[
     'One executable and one SQLite file instead of Docker Compose or multi-service cloud infrastructure',
-    'Built-in Proposal staging and Review Inbox UI instead of hand-rolling staging tables on Postgres RLS',
+    'Built-in Proposal staging and Review Inbox UI instead of custom staging tables on Postgres RLS',
     'Consistent server-side actor.is_agent enforcement across MCP, REST, SSE, and field redaction',
   ]}
   rows={[
     {
-      capability: 'Architecture & Operations',
-      homestead: 'Single Rust binary + one SQLite file + homestead.yaml Blueprints & static hosting. Runs locally, on a VPS, or embedded in Rust.',
-      alternative: 'Managed Postgres platform (or multi-container Docker stack with GoTrue, PostgREST, Realtime, Kong, Studio).',
+      capability: 'Architecture and operations',
+      homestead: 'Single Rust binary, one SQLite file, homestead.yaml Blueprints, and static hosting. Runs locally, on a VPS, or embedded in Rust.',
+      alternative: 'Managed Postgres platform, or a multi-container Docker stack with GoTrue, PostgREST, Realtime, Kong, and Studio.',
     },
     {
-      capability: 'Permissions & Approvals',
-      homestead: 'Tri-state CEL rules (Allow / Require approval / Deny), multi-tenant policy.approve + group managers, revision loops, and 1-click undo.',
-      alternative: 'Binary Postgres Row Level Security (RLS). Human approval flows require custom tables, triggers, and UI.',
+      capability: 'Permissions and approvals',
+      homestead: 'Tri-state CEL rules (Allow, Require approval, or Deny), multi-tenant policy.approve rules, group managers, revision loops, and one-click undo.',
+      alternative: 'Binary Postgres Row Level Security (RLS). Human approval flows require custom tables, triggers, and review UI.',
     },
     {
-      capability: 'MCP & Agent Guardrails',
-      homestead: 'Built-in Streamable HTTP MCP (36 permission-filtered tools), zero-polling SSE wakeup, per-agent rate limits, and a live kill switch.',
-      alternative: 'External or hosted MCP tooling; waiting for approval or pausing agents requires custom polling and middleware.',
+      capability: 'MCP and agent guardrails',
+      homestead: 'Built-in Streamable HTTP MCP (36 permission-filtered tools), SSE wakeups, per-agent rate limits, and a live kill switch.',
+      alternative: 'External or hosted MCP tooling. Waiting for approval or pausing agents requires custom polling and middleware.',
     },
     {
-      capability: 'Field-Level Redaction',
-      homestead: 'Declarative per-field CEL rules (!actor.is_agent) automatically redact sensitive fields on reads, search, and SSE streams.',
+      capability: 'Field-level redaction',
+      homestead: 'Declarative per-field CEL rules (!actor.is_agent) redact private fields on reads, search, and SSE streams.',
       alternative: 'Requires Postgres column grants, database views, or custom RPC functions per actor type.',
     },
     {
-      capability: 'Automation, Schedules & AI',
-      homestead: 'Zero-worker AI hooks & cron schedules, outbound Pull Workers (zero public ports), transactional outbox, and an OpenAI-compatible proxy.',
-      alternative: 'Deno Edge Functions, pg_cron / pg_net webhooks, or external queue workers.',
+      capability: 'Automation, schedules, and AI',
+      homestead: 'Zero-worker AI hooks and cron schedules, outbound Pull Workers with no open ports, transactional outbox, and an OpenAI-compatible proxy.',
+      alternative: 'Deno Edge Functions, pg_cron or pg_net webhooks, or external queue workers.',
     },
     {
-      capability: 'Audit & Agent Activity',
-      homestead: 'Agent Activity view + unified trail stitching live MCP sessions, Proposals, Operations, Revisions, and Invocations with 1-click undo.',
+      capability: 'Audit and Agent Activity',
+      homestead: 'Agent Activity view and unified audit trail across live MCP sessions, Proposals, Operations, Revisions, and Invocations with one-click undo.',
       alternative: 'Requires custom audit triggers or third-party logging tables.',
     },
     {
-      capability: 'Best-Fit Scale',
+      capability: 'Best-fit scale',
       homestead: 'Local-first apps, internal agent tools, team backends, and self-hosted single-node deployments.',
       alternative: 'Large multi-region cloud SaaS requiring horizontal Postgres read replicas and managed hosting.',
     },
   ]}
   chooseHomestead={[
-    'You want a self-hosted, zero-ops agent backend that starts in seconds with homestead dev or homestead up.',
-    'You want built-in human approval checkpoints, revision loops, 1-click undo, Slack/macOS alerts, and an emergency kill switch.',
-    'You want agents and web apps sharing one SQLite vault with strict field redaction and scoped OAuth 2.1 tokens.',
+    'You want a self-hosted agent backend that starts with homestead dev or homestead up.',
+    'You want built-in human approval checkpoints, revision loops, one-click undo, Slack and macOS alerts, and an emergency kill switch.',
+    'You want agents and web apps sharing one SQLite database with field redaction and scoped OAuth 2.1 tokens.',
     'You want to avoid running a multi-container stack or paying per-project cloud minimums.',
   ]}
   chooseAlternative={[
-    'You need full PostgreSQL extensions (pgvector at massive scale, PostGIS, complex SQL analytics) managed in the cloud.',
-    'Your team already invests heavily in Postgres RLS policies and managed cloud infrastructure.',
+    'You need full PostgreSQL extensions such as pgvector at large scale, PostGIS, or complex SQL analytics managed in the cloud.',
+    'Your team already invests in Postgres RLS policies and managed cloud infrastructure.',
     'You need multi-region read replicas and managed enterprise compliance certifications today.',
   ]}
   codeTitle="claude · homestead mcp"
@@ -69,11 +69,11 @@ homestead dev --open --typegen src/homestead.d.ts
 # Connect Claude Code over Streamable HTTP MCP (36 built-in tools)
 claude mcp add --transport http homestead http://localhost:8787/mcp
 
-# Agent writes over $100 pause automatically as 202 Accepted
-# Human approves, requests revisions, or undoes in Console / CLI / Slack`}
+# Agent writes over $100 pause as 202 Accepted.
+# Humans approve, request revisions, or undo in Console, CLI, or Slack.`}
   relatedLinks={[
     { href: '/compare/pocketbase/', label: 'Homestead vs. PocketBase for AI agents' },
     { href: '/compare/human-in-the-loop-mcp/', label: 'Human-in-the-loop MCP server' },
-    { href: '/docs/agents/', label: 'AI Agents & MCP documentation' },
+    { href: '/docs/agents/', label: 'AI agents and MCP documentation' },
   ]}
 />

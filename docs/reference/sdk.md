@@ -1,4 +1,4 @@
-# JavaScript / TypeScript SDK Reference
+# JavaScript and TypeScript SDK reference
 
 `@myhomestead/sdk` is a zero-dependency ES module for browsers, Node 22+, Bun, Deno, Vite, Next.js, Electron, CLIs, and Pull Workers.
 
@@ -6,7 +6,7 @@
 npm install @myhomestead/sdk
 ```
 
-Generate live branded TypeScript types from your running server (or automatically on save with `homestead dev --typegen src/homestead.d.ts`):
+Generate branded TypeScript types from your running server, or keep them updated on save with `homestead dev --typegen src/homestead.d.ts`:
 
 ```sh
 homestead typegen --out src/homestead.d.ts
@@ -14,13 +14,13 @@ homestead typegen --out src/homestead.d.ts
 
 ---
 
-## 1. Initialization (`createClient`)
+## Initialization (`createClient`)
 
 ```ts
 import { createClient } from "@myhomestead/sdk";
 import type { CollectionRecordMap } from "./homestead.d.ts";
 
-// 1. Zero-config inside a Homestead-hosted frontend (--public-dir or Blueprint UI)
+// 1. Same-origin inside a Homestead-hosted frontend (--public-dir or Blueprint UI)
 const hs = createClient<CollectionRecordMap>();
 
 // 2. Bearer token (Node.js, scripts, agents, Pull Workers)
@@ -29,7 +29,7 @@ const hs = createClient<CollectionRecordMap>({
   token: process.env.HOMESTEAD_TOKEN, // string | () => string | null | Promise<string | null>
 });
 
-// 3. External SPA / mobile app (OAuth 2.1 + PKCE S256 + Offline IndexedDB cache)
+// 3. External SPA or mobile app (OAuth 2.1 + PKCE S256 + Offline IndexedDB cache)
 const hs = createClient<CollectionRecordMap>({
   url: "https://api.example.com",
   auth: {
@@ -47,33 +47,34 @@ const hs = createClient<CollectionRecordMap>({
 | --- | --- | --- |
 | `url` | `string` | Base URL of Homestead (optional in Homestead-hosted frontends). |
 | `token` | `string \| (() => string \| null \| Promise<...>)` | Static Bearer token or async getter. |
-| `auth` | `OAuthOptions` | `{ mode: "oauth", clientName, redirectUri, scopes? }` for OAuth 2.1 + PKCE S256. |
+| `auth` | `OAuthOptions` | `{ mode: "oauth", clientName, redirectUri, scopes? }` for OAuth 2.1 with PKCE S256. |
 | `offline` | `boolean` | Enable IndexedDB cache, offline CEL query evaluation, and queued mutations (default `false`). |
-| `offlineStore` / `offlineDbName` | `unknown` / `string` | Custom offline store (e.g. `createMemoryOfflineStore()` for tests) or IndexedDB name. |
+| `offlineStore` | `unknown` | Custom offline store, such as `createMemoryOfflineStore()` for tests. |
+| `offlineDbName` | `string` | Custom IndexedDB database name. |
 | `fetch` | `typeof fetch` | Custom `fetch` implementation. |
 
 ---
 
-## 2. Collections, Records & Links
+## Collections, records, and links
 
-### Typed Collection Handle (`hs.collection(name)`)
+### Typed collection handle (`hs.collection(name)`)
 
-| Method | Signature / Notes |
+| Method | Signature and behavior |
 | --- | --- |
-| `list(params?)` | `{ filter?, where?, orderBy?, maxPageSize?, pageToken?, expand?, fields? }` → `Promise<ListResult<T>>` (`results`, `next_page_token`, `included?`, `links?`). |
+| `list(params?)` | Accepts `{ filter?, where?, orderBy?, maxPageSize?, pageToken?, expand?, fields? }`. Returns `Promise<ListResult<T>>` with `results`, `next_page_token`, optional `included`, and optional `links`. |
 | `listAll(params?)` | Exhausts cursor pagination and returns `Promise<T[]>`. |
-| `iterate(params?)` | `AsyncGenerator<T>` yielding records page-by-page. |
-| `get(idOrPath, opts?)` | Fetch one record; pass `{ expand: [...] }` to return `{ record, included, links }`. |
-| `batchGet(paths, opts?)` | Single round-trip fetch of up to 100 paths (`POST /v1/{collection}:batchGet`). |
-| `create(body, opts?)` | Create record (`{ id?, wait?, timeoutMs? }`). Returns `T \| Operation<T>`. |
-| `update(path, patch, opts?)` | RFC 7396 JSON Merge Patch (`{ etag?, wait?, timeoutMs? }`). Pass `null` to clear optional fields. |
-| `mutate(path, updater, opts?)` | Read-modify-write loop retrying automatically on `412` ETag conflicts (`{ maxRetries? }`). |
-| `delete(path, opts?)` | Soft-delete (`{ etag?, force?, wait?, timeoutMs? }`). |
-| `undelete(path, opts?)` | Restore soft-deleted record. |
-| `revisions(path)` | List append-only AEP-162 revision history. |
-| `watch(onChange, opts?)` | Real-time SSE subscription (`/v1/changes:stream`) with automatic long-poll fallback; returns `unsubscribe()`. |
+| `iterate(params?)` | Returns an `AsyncGenerator<T>` yielding records page by page. |
+| `get(idOrPath, opts?)` | Fetches one record. Pass `{ expand: [...] }` to return `{ record, included, links }`. |
+| `batchGet(paths, opts?)` | Fetches up to 100 paths in one round trip (`POST /v1/{collection}:batchGet`). |
+| `create(body, opts?)` | Creates a record (`{ id?, wait?, timeoutMs? }`). Returns `T \| Operation<T>`. |
+| `update(path, patch, opts?)` | Applies an RFC 7396 JSON Merge Patch (`{ etag?, wait?, timeoutMs? }`). Pass `null` to clear optional fields. |
+| `mutate(path, updater, opts?)` | Runs a read-modify-write loop that retries on `412` ETag conflicts (`{ maxRetries? }`). |
+| `delete(path, opts?)` | Soft-deletes a record (`{ etag?, force?, wait?, timeoutMs? }`). |
+| `undelete(path, opts?)` | Restores a soft-deleted record. |
+| `revisions(path)` | Lists append-only AEP-162 revision history. |
+| `watch(onChange, opts?)` | Opens a real-time SSE subscription (`/v1/changes:stream`) with automatic long-poll fallback and returns `unsubscribe()`. |
 
-### Polymorphic Shortcuts & `hs.records`
+### Polymorphic shortcuts and `hs.records`
 
 ```ts
 // Nested subcollection (`projects/{id}/tasks` or wildcard `projects/-`)
@@ -95,7 +96,7 @@ const stop = hs.records.watch(["expenses", "payouts"], (ev) => {
 
 `hs.records` also exposes `listAll(collection, opts?)`, `iterate(collection, opts?)`, `get(path, opts?)`, `batchGet(collection, paths, opts?)`, `mutate(path, updater, opts?)`, `delete(path, opts?)`, `undelete(path, opts?)`, `revisions(path)`, and `watch(collection | string[], onChange, opts?)`.
 
-### Cross-Record Links (`hs.links`)
+### Cross-record links (`hs.links`)
 
 - `hs.links.list(path, { relation?, direction? })`
 - `hs.links.create(fromPath, relation, toPath, waitOpts?)`
@@ -103,13 +104,13 @@ const stop = hs.records.watch(["expenses", "payouts"], (ev) => {
 
 ### Search (`hs.search`, `hs.searchDetailed`)
 
-- `hs.search(query, { collections?, filter?, mode?, fields?, recencyBoost?, limit? })` → `Promise<SearchHit[]>`
-- `hs.searchDetailed(query, opts?)` → `Promise<{ results, mode_used }>`
-- `hs.reindexSearch({ collection?, force? })` (superuser only)
+- `hs.search(query, { collections?, filter?, mode?, fields?, recencyBoost?, limit? })` returns `Promise<SearchHit[]>`.
+- `hs.searchDetailed(query, opts?)` returns `Promise<{ results, mode_used }>`.
+- `hs.reindexSearch({ collection?, force? })` rebuilds the search index (superuser only).
 
 ---
 
-## 3. Error Handling (`HomesteadError`) & Offline Sync (`hs.offline`)
+## Error handling (`HomesteadError`) and offline sync (`hs.offline`)
 
 ### `HomesteadError`
 
@@ -129,23 +130,23 @@ try {
 }
 ```
 
-### Offline Sync Controller (`hs.offline`)
+### Offline sync controller (`hs.offline`)
 
-When `createClient({ offline: true })` is enabled (or with `createMemoryOfflineStore()` in tests), `hs.offline` manages IndexedDB caching and the queued mutation outbox:
+When `createClient({ offline: true })` is enabled (or with `createMemoryOfflineStore()` in tests), `hs.offline` manages the IndexedDB cache and queued mutation outbox:
 
 | Method | Signature | Description |
 | --- | --- | --- |
 | `status()` | `() => OfflineStatus` | Returns `{ online, pending, syncing, lastSyncTime, conflicts }`. |
-| `subscribe(fn)` | `(listener: (s: OfflineStatus) => void) => () => void` | Subscribe to online/pending/conflict state changes; returns `unsubscribe()`. |
-| `sync()` | `() => Promise<OfflineSyncResult>` | Flush queued mutations (`{ synced, remaining, conflicts }`). |
-| `pending()` | `() => Promise<OfflineMutation[]>` | List queued offline mutations awaiting sync. |
-| `isPending(path)` | `(path: string) => boolean` | Check if a record has un-synced local mutations. |
-| `clearCache(opts?)` | `({ includePending?: boolean }) => Promise<void>` | Clear cached records (and optionally pending mutations). |
-| `discardConflict(id)` | `(id: number) => Promise<void>` | Drop a permanently failed queued mutation from `conflicts`. |
+| `subscribe(fn)` | `(listener: (s: OfflineStatus) => void) => () => void` | Subscribes to online, pending, and conflict state changes, and returns `unsubscribe()`. |
+| `sync()` | `() => Promise<OfflineSyncResult>` | Flushes queued mutations and returns `{ synced, remaining, conflicts }`. |
+| `pending()` | `() => Promise<OfflineMutation[]>` | Lists queued offline mutations awaiting sync. |
+| `isPending(path)` | `(path: string) => boolean` | Reports whether a record has unsynced local mutations. |
+| `clearCache(opts?)` | `({ includePending?: boolean }) => Promise<void>` | Clears cached records and optionally pending mutations. |
+| `discardConflict(id)` | `(id: number) => Promise<void>` | Drops a permanently failed queued mutation from `conflicts`. |
 
 ---
 
-## 4. CEL Query Builder & Offline Evaluator
+## CEL query builder and offline evaluator
 
 ```ts
 import { cel, evaluateCel } from "@myhomestead/sdk";
@@ -169,7 +170,7 @@ Field methods: `eq`, `ne`, `lt`, `lte`, `gt`, `gte`, `contains`, `startsWith`, `
 
 ---
 
-## 5. Proposals, Operations & Tri-State Helpers
+## Proposals, Operations, and tri-state helpers
 
 ```ts
 import { isOperation } from "@myhomestead/sdk";
@@ -181,21 +182,21 @@ if (hs.isOperation(res)) { // or isOperation(res)
 }
 ```
 
-| Namespace | Methods & Return Shapes |
+| Namespace | Methods and return shapes |
 | --- | --- |
 | `hs.isOperation(val)` | TypeScript type guard checking for `202 Accepted` AEP-151 `Operation<T>` (`{ path, id, done, metadata, response?, error? }`). |
-| `hs.operations` | `list({ done?, maxPageSize? })` → `Promise<Operation[]>`; `get(path)` → `Promise<Operation<T>>`; `wait(path, { timeoutMs?, signal? })` → `Promise<Operation<T>>` (resolves on completion with `response` or `error`); `cancel(path)` → `Promise<Operation<T>>`. |
-| `hs.proposals` | `list({ status?, canDecide?, maxPageSize? })` → `Promise<Proposal[]>` (array directly); `get(path \| Proposal)` → `Promise<ProposalDetail>`; `create(req, waitOpts?)`; `approve(path \| Proposal, { edits?, note?, force? })`; `reject(path \| Proposal, { reason? })`; `requestChanges(path \| Proposal, note \| { note })`; `revise(path \| Proposal, { changes, title?, reason?, note? })`; `undo(path \| Proposal)`. |
+| `hs.operations` | `list({ done?, maxPageSize? })` returns `Promise<Operation[]>`. `get(path)` returns `Promise<Operation<T>>`. `wait(path, { timeoutMs?, signal? })` resolves on completion with `response` or `error`. `cancel(path)` returns `Promise<Operation<T>>`. |
+| `hs.proposals` | `list({ status?, canDecide?, maxPageSize? })` returns `Promise<Proposal[]>` directly as an array. `get(path \| Proposal)` returns `Promise<ProposalDetail>`. Also provides `create(req, waitOpts?)`, `approve(path \| Proposal, { edits?, note?, force? })`, `reject(path \| Proposal, { reason? })`, `requestChanges(path \| Proposal, note \| { note })`, `revise(path \| Proposal, { changes, title?, reason?, note? })`, and `undo(path \| Proposal)`. |
 
 ---
 
-## 6. Auth, Users, Groups, Grants & Policies
+## Auth, users, groups, grants, and policies
 
-External browser apps using OAuth 2.1 PKCE work out of the box with Homestead's [Bearer-Only CORS](../authentication.md#bearer-only-cors-for-external-apps) (loopback origins + registered `redirect_uris`). `OAuthOptions` accepts `{ mode: "oauth", clientName?, redirectUri?, scope?, storage?, storageKey? }`.
+External browser apps using OAuth 2.1 PKCE work directly with Homestead's [Bearer-only CORS](../authentication.md#bearer-only-cors-for-external-apps) for loopback origins and registered `redirect_uris`. `OAuthOptions` accepts `{ mode: "oauth", clientName?, redirectUri?, scope?, storage?, storageKey? }`.
 
-| Namespace | Key Methods |
+| Namespace | Key methods |
 | --- | --- |
-| `hs.auth` | `config()`, `me()`, `signUp(...)`, `signInWithPassword(...)`, `signInSuperuser(...)`, `bootstrapSuperuser(...)`, `signOut()`, `changePassword(...)`, `requestPasswordReset(...)`, `confirmPasswordReset(...)`, `createInvite(...)`, `getSettings()`, `updateSettings(...)`, `listSuperusers()`, `createSuperuser(...)`, `deleteSuperuser(...)`, `startOAuth(...)`, `oauthProviders.{list,upsert,delete}`, `identities.{list,unlink}`, `startDeviceFlow(...)`, `pollDeviceToken(...)`, `approveDevice(...)`, `denyDevice(...)`, plus OAuth PKCE methods (`isSignedIn()`, `signIn()`, `handleCallback()`, `refresh()`) when `auth: { mode: "oauth" }` is configured |
+| `hs.auth` | `config()`, `me()`, `signUp(...)`, `signInWithPassword(...)`, `signInSuperuser(...)`, `bootstrapSuperuser(...)`, `signOut()`, `changePassword(...)`, `requestPasswordReset(...)`, `confirmPasswordReset(...)`, `createInvite(...)`, `getSettings()`, `updateSettings(...)`, `listSuperusers()`, `createSuperuser(...)`, `deleteSuperuser(...)`, `startOAuth(...)`, `oauthProviders.{list,upsert,delete}`, `identities.{list,unlink}`, `startDeviceFlow(...)`, `pollDeviceToken(...)`, `approveDevice(...)`, `denyDevice(...)`, plus OAuth PKCE methods (`isSignedIn()`, `signIn()`, `handleCallback()`, `refresh()`) when `auth: { mode: "oauth" }` is set |
 | `hs.users` | `list`, `get`, `create`, `update`, `delete`, `setPassword`, `createPasswordResetToken`, `revokeSessions`, `impersonate` |
 | `hs.groups` | `list`, `get`, `create`, `update`, `delete`, `listMembers`, `addMember(group, { member, role?, expire_time? })`, `removeMember` |
 | `hs.grants` | `list({ subject?, resource?, effect? })`, `forRecord(path)`, `create({ subject, resource, verbs?, effect?, fields?, condition?, expire_time? })`, `delete` |
@@ -204,18 +205,18 @@ External browser apps using OAuth 2.1 PKCE work out of the box with Homestead's 
 
 ---
 
-## 7. Blobs, AI, Schemas, Custom Actions & Pull Workers
+## Blobs, AI, schemas, Custom Actions, and Pull Workers
 
-| Namespace | Key Methods |
+| Namespace | Key methods |
 | --- | --- |
 | `hs.blobs` | `upload(file, { owner? })`, `get(path)`, `url(path, { variant?, format? })`, `download(path, opts?)`, `downloadText(path)`, `inspect(path)`, `reprocess(path)`, `delete(path, waitOpts?)` |
 | `hs.ai` | `available()`, `capabilities()`, `generate(req)`, `stream(req, onDelta?, opts?)`, `classify({ text, labels, context?, tier? })`, `extract({ prompt?, text?, blobs?, schema, tier? })` |
 | `hs.schemas` | `list()`, `get(name)`, `create(spec, waitOpts?)`, `update(name, patch, waitOpts?)`, `delete(name, { force?, ...waitOpts })` |
-| `hs.actions` | `list`, `get`, `create`, `update`, `delete`, `invoke<R>(target, input?, waitOpts?)` → `Promise<R \| Operation<R>>` (sync actions return `{ output }`; async or proposal-gated actions return `202` `Operation`). Also available via `hs.collection(name).action(actionName, ...)`. |
-| `hs.hooks` / `hs.workers` / `hs.invocations` | CRUD management (`list`, `get`, `create`, `update`, `delete`), `workers.rotateToken(id)`, `invocations.replay(id)` |
-| `hs.openapi()` / `hs.info()` | Fetch live OpenAPI 3.1 JSON or server info. |
+| `hs.actions` | `list`, `get`, `create`, `update`, `delete`, `invoke<R>(target, input?, waitOpts?)` returning `Promise<R \| Operation<R>>` (sync actions return `{ output }`, and async or proposal-gated actions return `202` `Operation`). Also available via `hs.collection(name).action(actionName, ...)`. |
+| `hs.hooks`, `hs.workers`, `hs.invocations` | CRUD management (`list`, `get`, `create`, `update`, `delete`), `workers.rotateToken(id)`, and `invocations.replay(id)` |
+| `hs.openapi()`, `hs.info()` | Fetch live OpenAPI 3.1 JSON or server info. |
 
-### Pull Worker Runner (`hs.worker`)
+### Pull Worker runner (`hs.worker`)
 
 ```ts
 const worker = hs.worker("payout-worker", {
@@ -228,11 +229,10 @@ const worker = hs.worker("payout-worker", {
 });
 ```
 
-- **Handlers:** `.beforeCreate(col, fn)`, `.beforeUpdate(col, fn)`, `.beforeDelete(col, fn)`, `.afterCreate(col, fn)`, `.afterUpdate(col, fn)`, `.afterDelete(col, fn)`, `.action(nameOrKey, fn)`, plus `.pollOnce()`, `.start()`, and `.stop()`.
-- **Handler `ctx` fields:** `invocation_id` (immutable across retries), `attempt`, `kind`, `collection`, `record_id`, `path`, `actor`, `before` (prior record on update/delete), `next` (candidate record on `before_*`), `record` (committed record on `after_*`), `changed_fields`, `hs` (scoped `HomesteadClient` when `token_mode` is `"scoped"` or `"delegated_actor"`, or `null` when `token_mode: "none"`), and `heartbeat(secs?)`.
-- **`before_*` decision return values:**
+- **Handlers.** `.beforeCreate(col, fn)`, `.beforeUpdate(col, fn)`, `.beforeDelete(col, fn)`, `.afterCreate(col, fn)`, `.afterUpdate(col, fn)`, `.afterDelete(col, fn)`, `.action(nameOrKey, fn)`, plus `.pollOnce()`, `.start()`, and `.stop()`.
+- **Handler `ctx` fields.** `invocation_id` (immutable across retries), `attempt`, `kind`, `collection`, `record_id`, `path`, `actor`, `before` (prior record on update or delete), `next` (candidate record on `before_*`), `record` (committed record on `after_*`), `changed_fields`, `hs` (scoped `HomesteadClient` when `token_mode` is `"scoped"` or `"delegated_actor"`, or `null` when `token_mode` is `"none"`), and `heartbeat(secs?)`.
+- **`before_*` decision return values.**
   - `{ decision: "allow" }` (or `undefined`)
-  - `{ decision: "mutate", patch: { ... } }` (fields must be permitted by `mutates_fields` if set)
+  - `{ decision: "mutate", patch: { ... } }` (fields must be listed in `mutates_fields` when set)
   - `{ decision: "reject", status: 422, title?: "...", detail?: "...", field_errors?: { ... } }`
-  - `{ decision: "require_proposal", title?: "...", reason: "...", patch?: { ... } }` *(requires `can_require_proposal: true` on the hook)*
-
+  - `{ decision: "require_proposal", title?: "...", reason: "...", patch?: { ... } }` (requires `can_require_proposal: true` on the hook)

@@ -73,12 +73,12 @@ const ogImageUrl = new URL('/og-card.png', Astro.site ?? 'https://myhomestead.de
   <main>
     <section class="compare-hero">
       <div class="wrap">
-        <a class="compare-back" href="/">← Back to Homestead</a>
+        <a class="compare-back" href="/">Back to Homestead</a>
         <div class="compare-hero-body">
           <h1>{headline}</h1>
           <p class="section-lead">{lead}</p>
           <div class="compare-hero-actions">
-            <a class="btn btn-primary btn-lg" href="/docs/quickstart/">Run Homestead locally →</a>
+            <a class="btn btn-primary btn-lg" href="/docs/quickstart/">Run Homestead locally</a>
             <a class="btn btn-secondary btn-lg" href="https://github.com/myhomestead/homestead" target="_blank" rel="noreferrer">View on GitHub</a>
           </div>
         </div>
@@ -101,7 +101,7 @@ const ogImageUrl = new URL('/og-card.png', Astro.site ?? 'https://myhomestead.de
         <div class="section-head-left">
           <h2 class="section-title">Side-by-side comparison</h2>
           <p class="section-lead">
-            Where the architectures align, and where Homestead adds agent-native guardrails out of the box.
+            Where the architectures overlap, and where Homestead adds built-in agent guardrails.
           </p>
         </div>
 
@@ -165,13 +165,13 @@ const ogImageUrl = new URL('/og-card.png', Astro.site ?? 'https://myhomestead.de
         <div>
           <h2 class="section-title">What this looks like in practice</h2>
           <p class="section-lead">
-            Instead of stitching together separate staging tables, Slack webhooks, and polling loops, Homestead enforces agent identity and human review directly on your collections.
+            Homestead enforces agent identity and human review on your collections. You do not need separate staging tables, Slack webhooks, or polling loops.
           </p>
           <div class="compare-related">
-            <div class="compare-related-label">More comparisons &amp; guides</div>
+            <div class="compare-related-label">More comparisons and guides</div>
             <div class="compare-related-links">
               {relatedLinks.map((link) => (
-                <a href={link.href}>{link.label} →</a>
+                <a href={link.href}>{link.label}</a>
               ))}
             </div>
           </div>
@@ -185,7 +185,7 @@ const ogImageUrl = new URL('/og-card.png', Astro.site ?? 'https://myhomestead.de
           <pre><code>{codeSnippet}</code></pre>
           <div class="code-card-foot">
             <span>Try the runnable expense-approval agent demo in 60 seconds.</span>
-            <a href="/docs/tutorial/">60s walkthrough →</a>
+            <a href="/docs/tutorial/">Read the 60s walkthrough</a>
           </div>
         </div>
       </div>

@@ -1,13 +1,13 @@
 # Quickstart
 
-Go from zero to a running SQLite backend with an Admin Console, typed SDK, and a connected AI agent in **5 minutes**.
+In 5 minutes, you will install Homestead, create a `tasks` collection, connect a client or AI agent, and approve an agent delete request.
 
 ---
 
 <!-- steps:start -->
 1. ### Install Homestead
 
-   Choose your package manager or container runtime:
+   Run the install command for your platform.
 
    <!-- tabs:start syncKey="install" -->
    #### Homebrew
@@ -35,9 +35,9 @@ Go from zero to a running SQLite backend with an Admin Console, typed SDK, and a
      -e HOMESTEAD_SUPERUSER_PASSWORD='change-me-now' \
      ghcr.io/myhomestead/homestead:latest
    ```
-   #### Cargo / Nix
+   #### Cargo or Nix
    ```sh
-   # Prebuilt binary via cargo-binstall, or compile from crates.io
+   # Prebuilt binary through cargo-binstall, or compile from crates.io
    cargo binstall homestead-cli
    cargo install homestead-cli
 
@@ -46,47 +46,47 @@ Go from zero to a running SQLite backend with an Admin Console, typed SDK, and a
    ```
    <!-- tabs:end -->
 
-   Prebuilt binaries and SHA-256 checksums are also published on [GitHub Releases](https://github.com/myhomestead/homestead/releases).
+   Prebuilt archives and SHA-256 checksums are also on [GitHub Releases](https://github.com/myhomestead/homestead/releases).
 
-2. ### Start a Server
+2. ### Start a server
 
-   Pick either a project-local dev server or a persistent standalone server:
+   Choose a project-local dev server or a standalone server.
 
    <!-- tabs:start -->
    #### `homestead dev`
    ```sh
    homestead dev --open --typegen src/homestead.d.ts
    ```
-   Creates `./.homestead/data/homestead.db`, bootstraps a local dev superuser (`dev@localhost`), watches `./homestead.yaml` if present, and regenerates `src/homestead.d.ts` on every schema change.
+   Homestead creates `./.homestead/data/homestead.db`, creates a local dev superuser (`dev@localhost`), watches `./homestead.yaml`, and writes `src/homestead.d.ts` on every schema change.
 
    #### `homestead serve`
    ```sh
    homestead serve --open
    ```
-   Stores data in `~/homestead/data/homestead.db`, prints a one-time setup code, and opens the Admin Console at `http://localhost:8787/` to create your first superuser.
+   Homestead stores data in `~/homestead/data/homestead.db`, prints a one-time setup code, and opens the Admin Console at `http://localhost:8787/` so you can create your first superuser.
 
-   #### Headless / CI
+   #### Headless or CI
    ```sh
    HOMESTEAD_SUPERUSER_EMAIL=admin@example.com \
    HOMESTEAD_SUPERUSER_PASSWORD='change-me-now' \
    homestead serve
    ```
-   Idempotently creates or updates your initial superuser without interactive setup.
+   Homestead creates or updates your initial superuser on startup without interactive setup.
    <!-- tabs:end -->
 
-   Your running server exposes four endpoints on `http://localhost:8787`:
-   - **Admin Console:** `/` (moves to `/_/` when hosting a frontend at `/`)
-   - **AEP REST API:** `/v1/`
-   - **Live OpenAPI 3.1:** `/v1/openapi.json`
-   - **MCP Server:** `/mcp`
+   The terminal prints four local endpoints on `http://localhost:8787`:
+   - Admin Console at `/` (moves to `/_/` when hosting a frontend at `/`)
+   - AEP REST API at `/v1/`
+   - Live OpenAPI 3.1 spec at `/v1/openapi.json`
+   - MCP server at `/mcp`
 
-3. ### Create Your First Collection
+3. ### Create your first collection
 
-   Define a `tasks` collection via `homestead.yaml` or the CLI:
+   Define a `tasks` collection in `homestead.yaml` or through the CLI.
 
    <!-- tabs:start -->
    #### `homestead.yaml`
-   Create `homestead.yaml` in your project directory (if `homestead dev` is running, it applies automatically on save):
+   Save this file as `homestead.yaml` in your project directory. If `homestead dev` is running, Homestead applies it on save.
 
    ```yaml
    api_version: homestead/v1
@@ -120,18 +120,17 @@ Go from zero to a running SQLite backend with an Admin Console, typed SDK, and a
    ```
    <!-- tabs:end -->
 
-   Creating `tasks` immediately gives you REST routes (`/v1/tasks`), live OpenAPI 3.1, real-time SSE (`/v1/changes:stream`), full-text search (`/v1/search`), and permission-checked MCP tools on `/mcp`—with an agent-safe default that routes agent deletes to human approval.
+   You now have REST routes at `/v1/tasks`, live OpenAPI 3.1 definitions, SSE events at `/v1/changes:stream`, full-text search at `/v1/search`, and MCP tools at `/mcp`. By default, any agent delete routes to human approval.
 
-4. ### Connect Your App or an AI Agent
+4. ### Connect an app or AI agent
 
-   Your web/mobile apps and AI agents share the exact same database, schemas, and permission engine.
+   Web apps, mobile apps, and AI agents share the same SQLite database, schemas, and permission engine.
 
    <!-- tabs:start -->
    #### TypeScript SDK
-   Mint a scoped app token via CLI (or copy one from **API Tokens** at `#/tokens` in the Console) and install `@myhomestead/sdk`:
+   Mint a scoped app token with the CLI (or copy one from **API Tokens** at `#/tokens` in the Admin Console), then install `@myhomestead/sdk`.
 
    ```sh
-   # Mint a scoped app token and export it as HOMESTEAD_TOKEN
    homestead token create my-app --name "My App" --kind app --scopes "tasks:write"
    export HOMESTEAD_TOKEN="<printed-token>"
 
@@ -143,7 +142,7 @@ Go from zero to a running SQLite backend with an Admin Console, typed SDK, and a
    import type { CollectionRecordMap } from "./homestead.d.ts";
 
    // Zero-config inside a Homestead-hosted frontend (--public-dir or Blueprint).
-   // From external apps or Node.js, pass `url` and `token` (or OAuth 2.1):
+   // From external apps or Node.js, pass url and token (or OAuth 2.1).
    const hs = createClient<CollectionRecordMap>({
      url: "http://localhost:8787",
      token: process.env.HOMESTEAD_TOKEN,
@@ -159,38 +158,39 @@ Go from zero to a running SQLite backend with an Admin Console, typed SDK, and a
    });
    ```
 
-   #### Claude Code / MCP
+   #### Claude Code or MCP
    ```sh
-   # Add Homestead directly to Claude Code
+   # Add Homestead to Claude Code
    claude mcp add --transport http homestead http://localhost:8787/mcp
 
-   # Or print ready-to-paste configs for Cursor, Claude Desktop, and others
+   # Or print client configs for Cursor, Claude Desktop, and other MCP clients
    homestead mcp
    ```
 
-   Using **Claude Code**? Install the official plugin for both the MCP server and the Homestead handlers/AI skill:
+   If you use Claude Code, install the official plugin to add both the MCP server and the Homestead skill:
+
    ```text
    /plugin marketplace add myhomestead/homestead
    /plugin install homestead@homestead
    ```
 
-   #### CLI Device Flow
+   #### CLI device flow
    ```sh
-   # Mint a scoped, time-limited token via RFC 8628 device flow
+   # Mint a scoped, expiring token through RFC 8628 device flow
    homestead login --hub http://localhost:8787 \
      --device --scopes "tasks:propose"
    ```
    <!-- tabs:end -->
 
-5. ### Watch an Agent Hit a Human Approval
+5. ### Trigger and approve an agent proposal
 
-   With the policy above, an AI agent can read and create tasks immediately (`200 OK`), while trying to delete a task returns **`202 Accepted`** and stages a reviewable diff in the Console **Review Inbox** (`#/inbox`). Try it from your terminal with an agent token:
+   With the `tasks` policy above, an AI agent can read and create tasks (`200 OK`). Deleting a task returns `202 Accepted` and stages a Proposal in **Review Inbox** (`#/inbox`). Run these commands to see the approval flow:
 
    ```sh
-   # Mint a scoped agent token (`--kind agent` enforces `actor.is_agent == true`)
+   # Mint a scoped agent token (--kind agent sets actor.is_agent to true)
    homestead token create demo-agent --kind agent --scopes "tasks:write"
 
-   # Trigger a delete as the agent -> returns HTTP 202 Accepted + Operation
+   # Delete a task as the agent. Homestead returns HTTP 202 Accepted and an Operation.
    curl -i -X DELETE http://localhost:8787/v1/tasks/<task-id> \
      -H "Authorization: Bearer <agent-token>"
 
@@ -198,15 +198,17 @@ Go from zero to a running SQLite backend with an Admin Console, typed SDK, and a
    homestead proposal list --status pending
    homestead proposal approve <proposal-id> --note "Confirmed"
    ```
+
+   After approval, Homestead deletes the task and marks the Operation as `done: true`.
 <!-- steps:end -->
 
 ---
 
-## Next Steps
+## Next steps
 
 <!-- cards:start -->
-- [Tutorial: Expense Approval Agent](tutorial.md) — Run the 60-second flagship demo and walk through every layer in 10 minutes.
-- [Blueprints & Static Hosting](blueprints.md) — Serve your frontend directly from Homestead with `--public-dir` and `homestead.yaml`.
-- [Permissions & Multi-Tenancy](permissions.md) — Write CEL rules for row-level access, field redaction, and multi-tenant approvals.
-- [Going to Production](production.md) — Deploy behind Caddy, nginx, Cloudflare Tunnel, or Tailscale with encrypted backups.
+- [Tutorial: Expense approval agent](tutorial.md): Run the 60-second flagship demo and trace every layer.
+- [Blueprints and static hosting](blueprints.md): Serve your frontend from Homestead with `--public-dir` and `homestead.yaml`.
+- [Permissions and multi-tenancy](permissions.md): Write CEL rules for row access, field redaction, and multi-tenant approvals.
+- [Going to production](production.md): Deploy behind Caddy, nginx, Cloudflare Tunnel, or Tailscale with encrypted backups.
 <!-- cards:end -->

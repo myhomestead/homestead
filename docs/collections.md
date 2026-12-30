@@ -1,12 +1,12 @@
-# Collections, Relations & Files
+# Collections, relations, and files
 
-Homestead ships with two built-in data primitives—**`users`** (app accounts) and **`blobs`** (content-addressed files). Everything else is a dynamic **collection** you define via `homestead.yaml`, the Admin Console (**Data**, `#/data`), the CLI, or `POST /v1/types`.
+Homestead includes two built-in collections: `users` for application accounts and `blobs` for content-addressed files. Every other collection is dynamic. You define collections in `homestead.yaml`, the **Data** view (`#/data`), the CLI, or `POST /v1/types`.
 
-Every collection you create immediately gains AEP REST endpoints (`/v1/{collection}`), live OpenAPI 3.1, branded TypeScript types (`homestead typegen`), optimistic concurrency (`etag`), soft delete + revision history, FTS5 search, SSE streaming, and MCP tools.
+Creating a collection adds AEP REST endpoints (`/v1/{collection}`), live OpenAPI 3.1 entries, TypeScript types (`homestead typegen`), `etag` concurrency checks, soft delete with revision history, FTS5 search, SSE streaming, and MCP tools.
 
 ---
 
-## 1. Defining a Collection
+## Define a collection
 
 <!-- tabs:start -->
 #### `homestead.yaml`
@@ -57,58 +57,60 @@ await hs.schemas.create({
 ```
 <!-- tabs:end -->
 
-### System Envelope Fields (Automatic on Every Record)
+### Automatic record envelope fields
 
-Every record automatically carries these top-level metadata fields—you never need to declare them (and they are reserved names):
+Homestead adds these top-level metadata fields to every record. Their names are reserved and cannot be used as custom field names.
 
 | Field | Example | Meaning |
 | --- | --- | --- |
 | `path` | `"invoices/in8f3k2m9q"` | Canonical AEP-122 resource path (`{collection}/{id}`). |
-| `id` | `"in8f3k2m9q"` | Lowercase, letter-prefixed identifier (max 63 chars; auto-generated or caller-supplied via `?id=`). |
-| `parent` | `"projects/pr1"` | Present only on nested subcollection records. |
-| `owner` | `"users/alex"` or `"groups/finance"` | Record owner used by `is_owner(actor, record)` and approval routing. |
+| `id` | `"in8f3k2m9q"` | Lowercase, letter-prefixed identifier up to 63 characters. Auto-generated or supplied via `?id=`. |
+| `parent` | `"projects/pr1"` | Canonical parent path on nested subcollection records. |
+| `owner` | `"users/alex"` or `"groups/finance"` | Record owner checked by `is_owner(actor, record)` and approval routing. |
 | `created_by` | `"users/alex"` | Principal that created the record. |
 | `create_time`, `update_time` | `"2026-12-29T18:00:00Z"` | Canonical RFC 3339 UTC timestamps. |
-| `delete_time` | `"2026-12-29T19:00:00Z"` | Present on soft-deleted records until `:undelete`. |
-| `etag` | `"W/\"...\""` | Optimistic concurrency tag checked via `If-Match`. |
-| `ext` | `{ "my_app": { ... } }` | Optional app-namespaced extension map for non-schema metadata. |
+| `delete_time` | `"2026-12-29T19:00:00Z"` | Timestamp set on soft-deleted records until `:undelete`. |
+| `etag` | `"W/\"...\""` | Optimistic concurrency tag checked with `If-Match`. |
+| `ext` | `{ "my_app": { ... } }` | Optional app-namespaced map for non-schema metadata. |
 
 ---
 
-## 2. The 10 Field Kinds & Constraints
+## Field kinds and constraints
 
-| Kind | Value Shape | Supported Constraints |
+Homestead supports 10 field kinds:
+
+| Kind | Value shape | Supported constraints |
 | --- | --- | --- |
 | `string` | UTF-8 string | `min_length`, `max_length` (Unicode scalar counts), `pattern` (regex) |
 | `enum` | Fixed string value | `values: [...]` |
 | `number` | JSON floating-point number | `minimum`, `maximum`, `exclusive_minimum`, `exclusive_maximum`, `multiple_of` |
 | `integer` | Whole JSON integer | `minimum`, `maximum`, `exclusive_minimum`, `exclusive_maximum`, `multiple_of` |
-| `bool` | `true` / `false` | — |
+| `bool` | `true` or `false` | None |
 | `timestamp` | RFC 3339 UTC string | `default_now: true` stamps current UTC time on create |
 | `money` | `{ "amount": 42.5, "currency_code": "USD" }` | Validated structured money object |
-| `reference` | Canonical path (e.g. `"users/alex"`) | `collection: "<name>"` — validated format, expandable via `?expand=`, traversable in CEL up to depth 2 |
+| `reference` | Canonical path (for example `"users/alex"`) | `collection: "<name>"`. Validated format, expandable with `?expand=`, and traversable in CEL up to depth 2. |
 | `array` | JSON array | `of: { kind: ... }`, `min_items`, `max_items`, `unique_items` |
 | `object` | Nested structured object | `fields: [...]` (recursively typed up to depth 16) |
 
-### Field Modifiers
+### Field modifiers
 
-Every field also supports:
-- `required: true` — must be non-null on create and cannot be cleared to `null` on `PATCH`.
-- `default: <value>` — applied automatically on create when omitted or `null`.
-- `default_now: true` — on `string` or `timestamp`, stamps current RFC 3339 UTC time on create.
-- `immutable: true` — once set to a non-null value, cannot be changed or cleared on `PATCH` (ideal for IDs, ledger keys, or audit stamps).
-- `searchable: false` — opt a field out of FTS5 and semantic search indexing.
-- `description: "..."` — surfaced in OpenAPI 3.1, TypeScript JSDoc, Admin Console, and MCP `list_schemas`.
+Any field definition also accepts these modifiers:
+- `required: true` requires a non-null value on create and blocks setting the field to `null` on `PATCH`.
+- `default: <value>` applies a static default on create when the field is omitted or `null`.
+- `default_now: true` stamps the current RFC 3339 UTC timestamp on create for `string` and `timestamp` fields.
+- `immutable: true` prevents changing or clearing a field after it holds a non-null value.
+- `searchable: false` excludes the field from FTS5 and semantic search indexes.
+- `description: "..."` appears in OpenAPI 3.1, TypeScript JSDoc, the Admin Console, and MCP `list_schemas`.
 
 ---
 
-## 3. Relations: References, Nested Subcollections & Links
+## Model relations
 
-Homestead gives you three clean ways to model relationships—choose the one that fits your access pattern:
+Homestead offers three ways to link records.
 
-### 1. Typed `reference` Fields (1-to-1 / Many-to-1)
+### Typed `reference` fields (one-to-one and many-to-one)
 
-Store another record's canonical path (like `users/alex` or `blobs/bl_9f2a`) directly on the record:
+Store another record's canonical path (such as `users/alex` or `blobs/bl_9f2a`) in a `reference` field:
 
 ```yaml
 fields:
@@ -116,12 +118,11 @@ fields:
   - { name: project, kind: reference, collection: projects, required: true }
 ```
 
-- Hydrate related records without N+1 round trips using `?expand=assignee,project` (see [Querying, Search & Realtime](querying-and-realtime.md)).
-- Traverse references directly inside CEL permission rules up to depth 2 (e.g. `record.project.owner == actor.principal`).
+Use `?expand=assignee,project` to side-load referenced records in one request. See [Querying, search, and realtime](querying-and-realtime.md). You can also traverse references in CEL permission rules up to depth 2 (for example `record.project.owner == actor.principal`).
 
-### 2. Nested Subcollections (Parent-Child Ownership)
+### Nested subcollections (parent-child ownership)
 
-Attach a child collection under a parent collection (e.g. `projects/{id}/tasks`) by setting `parent`:
+Attach a child collection under a parent collection by setting `parent`:
 
 ```yaml
 collections:
@@ -135,26 +136,26 @@ collections:
 ```
 
 ```ts
-// Scope writes and queries under a specific parent
+// Scope writes and queries under one parent
 const projectTasks = hs.parent("projects/pr1").collection("tasks");
 await projectTasks.create({ title: "Launch v1" });
 
-// Query across ALL parents using the AEP `-` wildcard
+// Query across all parents with the AEP "-" wildcard
 const allTasks = await hs.parent("projects/-").collection("tasks").list();
 ```
 
-Deleting a parent record rejects if live children exist unless you pass `{ force: true }` to cascade soft-delete.
+Deleting a parent record fails if live children exist unless you pass `{ force: true }` to cascade soft-delete.
 
-### 3. Cross-Record Links (Many-to-Many Graph Edges)
+### Cross-record links (many-to-many edges)
 
-Connect any two records across any collections with named relations (`/v1/links`)—without adding join tables:
+Connect any two records across any collections with named links at `/v1/links`:
 
 ```ts
 await hs.links.create("notes/nt1", "from_document", "documents/doc1");
 const edges = await hs.links.list("notes/nt1", { relation: "from_document" });
 await hs.links.delete("notes/nt1", "from_document", "documents/doc1");
 
-// Side-load linked targets in a single query
+// Side-load linked targets in one request
 const { record, included, links } = await hs.get("notes/nt1", {
   expand: ["links:from_document"],
 });
@@ -162,46 +163,46 @@ const { record, included, links } = await hs.get("notes/nt1", {
 
 ---
 
-## 4. Files & Content-Addressed Blobs (`blobs/{id}`)
+## Store files as blobs (`blobs/{id}`)
 
-Uploaded files are stored content-addressed in `<db>.files/` and referenced by canonical path (`blobs/{id}`), never as bloated base64 inside SQLite records.
+Homestead stores uploaded files content-addressed in `<db>.files/` and references them by canonical path (`blobs/{id}`), rather than base64 inside SQLite rows.
 
 ```ts
-// Upload a file (browser File or Blob / Node.js Blob)
+// Upload a file (browser File, browser Blob, or Node.js Blob)
 const blob = await hs.blobs.upload(file, { owner: "groups/finance" });
-// => { path: "blobs/bl_9f2a1c", content_type: "image/jpeg", size: 184220, ... }
+// Returns { path: "blobs/bl_9f2a1c", content_type: "image/jpeg", size: 184220, ... }
 
-// Attach the blob path to a record via a reference field
+// Attach the blob path to a record through a reference field
 await hs.collection("expenses").create({
   merchant: "Blue Bottle Coffee",
   amount: 18,
   receipt: blob.path,
 });
 
-// Render an optimized media variant (`thumb`, `view`, `poster`, `original`)
+// Build a URL for a derived media variant (thumb, view, poster, or original)
 const thumbUrl = hs.blobs.url(blob.path, { variant: "thumb", format: "webp" });
 
-// Extract PDF / OCR / plain-text metadata using Homestead's built-in preprocessor
+// Extract PDF, OCR, or plain-text metadata with the built-in preprocessor
 const preview = await hs.blobs.inspect(blob.path);
 ```
 
 > [!NOTE]
-> Blobs follow the exact same Permissions v2 rules as records. Callers need `blobs:read` / `blobs:write` scopes plus ownership or a matching grant on `blobs/{id}`. When passed to [Brokered AI](ai.md) (`vision` tier), Homestead verifies `blobs:read` + `ai:vision` and streams bytes directly to the model.
+> Blobs follow the same Permissions v2 rules as records. Callers need `blobs:read` or `blobs:write` scopes plus ownership or a matching grant on `blobs/{id}`. When you pass a blob to [Brokered AI](ai.md) (`vision` tier), Homestead checks `blobs:read` and `ai:vision` and streams bytes to the model.
 
 ---
 
-## 5. Revisions, Soft Delete & Optimistic Concurrency
+## Revisions, soft delete, and optimistic concurrency
 
-- **Optimistic concurrency (`ETag` / `If-Match`):** Every `PATCH` supports `If-Match` to prevent silent lost updates. In the SDK, `hs.collection("tasks").mutate(path, (current) => ({ ... }))` automatically retries on `412 Precondition Failed`.
-- **Append-only revisions (AEP-162):** Every write records a snapshot readable at `GET /v1/{path}/revisions` (`hs.revisions(path)` or MCP `list_revisions`).
-- **Soft delete & restore (AEP-164):** `DELETE /v1/{path}` stamps `delete_time` instead of destroying history, and `POST /v1/{path}:undelete` (`hs.undelete(path)`) restores the record cleanly.
+- **Optimistic concurrency (`ETag` and `If-Match`).** Every `PATCH` supports `If-Match` to prevent lost updates. In the SDK, `hs.collection("tasks").mutate(path, (current) => ({ ... }))` retries automatically on `412 Precondition Failed`.
+- **Append-only revisions (AEP-162).** Every write saves a revision readable at `GET /v1/{path}/revisions` (`hs.revisions(path)` or MCP `list_revisions`).
+- **Soft delete and restore (AEP-164).** `DELETE /v1/{path}` sets `delete_time` instead of erasing history. Call `POST /v1/{path}:undelete` (`hs.undelete(path)`) to restore the record.
 
 ---
 
-## Next Steps
+## Next steps
 
 <!-- cards:start -->
-- [Querying, Search & Realtime](querying-and-realtime.md) — Filter with CEL, hydrate with `?expand=`, run hybrid search, and subscribe with `watch()`.
-- [Permissions & Multi-Tenancy](permissions.md) — Lock down collections and individual fields with Permissions v2.
-- [CLI & `homestead.yaml` Reference](reference/cli-and-yaml.md) — Full field schema and manifest reference.
+- [Querying, search, and realtime](querying-and-realtime.md): Filter with CEL, hydrate with `?expand=`, run hybrid search, and subscribe with `watch()`.
+- [Permissions and multi-tenancy](permissions.md): Restrict collections and individual fields with Permissions v2.
+- [CLI and homestead.yaml reference](reference/cli-and-yaml.md): Read the full field schema and manifest reference.
 <!-- cards:end -->

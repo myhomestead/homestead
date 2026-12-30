@@ -1,12 +1,12 @@
-# Going to Production
+# Going to production
 
-Because Homestead ships as a single Rust binary backed by one SQLite database, production deployment is refreshingly simple: run `homestead serve` on a Linux VPS, container, or home server behind an HTTPS reverse proxy or tunnel, and pass `--origin https://your-domain`.
+Homestead ships as a single Rust binary backed by one SQLite database. To deploy it, run `homestead serve` on a Linux VPS, container, or home server behind an HTTPS reverse proxy or tunnel, and pass `--origin https://your-domain`.
 
 ---
 
-## 1. The One Flag That Matters Most: `--origin`
+## Set `--origin` for production
 
-By default, `homestead serve` binds to `127.0.0.1:8787` and advertises `http://localhost:8787`. In production, keep Homestead bound to localhost behind your HTTPS terminator and pass your public HTTPS URL to `--origin`:
+By default, `homestead serve` binds to `127.0.0.1:8787` and advertises `http://localhost:8787`. In production, keep Homestead bound to localhost behind your HTTPS proxy and pass your public HTTPS URL to `--origin`:
 
 ```sh
 homestead serve \
@@ -16,20 +16,21 @@ homestead serve \
   --public-dir /var/www/app/dist
 ```
 
-Setting `--origin https://api.example.com` ensures:
-- **Secure cookies (`__Host-hs_admin`, `__Host-hs_session`)** use `Secure` + `SameSite` flags properly.
-- **WebAuthn passkeys** bind to `api.example.com`.
-- **OAuth 2.1 & MCP discovery** (`/.well-known/oauth-protected-resource`, `/.well-known/oauth-authorization-server`) advertise your HTTPS URL so cloud assistants (`claude.ai`, `chatgpt.com`) and external SPAs can connect.
+Setting `--origin https://api.example.com` ensures three things:
+
+- **Secure cookies.** `__Host-hs_admin` and `__Host-hs_session` set the `Secure` and `SameSite` flags correctly.
+- **Passkey binding.** WebAuthn passkeys bind to `api.example.com`.
+- **OAuth 2.1 and MCP discovery.** `/.well-known/oauth-protected-resource` and `/.well-known/oauth-authorization-server` advertise your HTTPS URL so cloud assistants (`claude.ai`, `chatgpt.com`) and external SPAs can connect.
 
 ---
 
-## 2. HTTPS Reverse Proxies & Tunnels
+## HTTPS reverse proxies and tunnels
 
-Choose whichever edge layer fits your infrastructure. Make sure **response buffering is disabled for Server-Sent Events (SSE)** so `/v1/changes:stream`, `/mcp`, and `hs.ai.stream()` flush events immediately.
+Choose the edge layer that fits your setup. Disable response buffering for Server-Sent Events (SSE) so `/v1/changes:stream`, `/mcp`, and `hs.ai.stream()` flush events immediately.
 
 <!-- tabs:start -->
-#### Caddy (Recommended — Automatic HTTPS)
-Caddy automatically provisions and renews TLS certificates and handles SSE streaming cleanly out of the box:
+#### Caddy (recommended, automatic HTTPS)
+Caddy provisions and renews TLS certificates automatically and streams SSE without extra configuration:
 
 ```txt title="Caddyfile"
 api.example.com {
@@ -40,7 +41,7 @@ api.example.com {
 ```
 
 #### nginx
-Disable proxy buffering so SSE streams (`/v1/changes:stream`, `/mcp`) and long-polling Pull Workers (`:poll`) don't stall:
+Disable proxy buffering so SSE streams (`/v1/changes:stream`, `/mcp`) and long-polling Pull Workers (`:poll`) do not stall:
 
 ```nginx
 server {
@@ -60,7 +61,7 @@ server {
         proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
         proxy_set_header X-Forwarded-Proto $scheme;
 
-        # Required for SSE (/v1/changes:stream, /mcp) & Pull Worker long-polling
+        # Required for SSE (/v1/changes:stream, /mcp) and Pull Worker long-polling
         proxy_buffering off;
         proxy_cache off;
         proxy_read_timeout 3600s;
@@ -68,7 +69,7 @@ server {
 }
 ```
 
-#### Cloudflare Tunnel (Zero Open Ports)
+#### Cloudflare Tunnel (zero open ports)
 Expose a home server or private VPC instance over HTTPS without opening inbound firewall ports:
 
 ```sh
@@ -81,8 +82,8 @@ homestead serve \
 cloudflared tunnel run my-homestead
 ```
 
-#### Tailscale Serve / Funnel
-For a private tailnet (Serve) or public HTTPS endpoint for cloud MCP assistants (Funnel):
+#### Tailscale Serve and Funnel
+Use Tailscale Serve for a private tailnet, or Tailscale Funnel for a public HTTPS endpoint that cloud MCP assistants can reach:
 
 ```sh
 # Replace with your MagicDNS hostname
@@ -93,17 +94,17 @@ homestead serve \
 # Private to your Tailscale network:
 tailscale serve --bg 8787
 
-# Or publicly reachable (e.g. for claude.ai / chatgpt.com MCP):
+# Or publicly reachable (for example, claude.ai and chatgpt.com MCP):
 tailscale funnel --bg 8787
 ```
 <!-- tabs:end -->
 
 ---
 
-## 3. Running as a Service (Docker Compose or `systemd`)
+## Run as a service
 
 <!-- tabs:start -->
-#### Docker Compose + Caddy
+#### Docker Compose and Caddy
 ```yaml
 services:
   homestead:
@@ -138,7 +139,7 @@ volumes:
 ```
 
 > [!TIP]
-> Pin to an explicit version tag (e.g. `ghcr.io/myhomestead/homestead:0.3.0`) in production rather than `:latest` so upgrades are deliberate.
+> Pin an explicit version tag such as `ghcr.io/myhomestead/homestead:0.3.0` instead of `:latest` so upgrades are deliberate.
 
 #### `systemd` (Linux VPS)
 Create `/etc/systemd/system/homestead.service`:
@@ -177,34 +178,34 @@ sudo journalctl -u homestead -f
 
 ---
 
-## 4. SQLite Sizing, Storage & Performance Notes
+## SQLite sizing, storage, and performance
 
-- **Use local SSD storage:** Keep `homestead.db` on a local NVMe/SSD volume—never on NFS, SMB, or FUSE network mounts, where SQLite WAL locking is unsafe or slow.
-- **File descriptors:** Set `LimitNOFILE=65536` (as in the `systemd` unit above) if you expect thousands of concurrent SSE `/v1/changes:stream` or `/mcp` clients.
-- **Single-process writer:** Always run **one** `homestead serve` process per SQLite database file. Scale vertically (CPU/RAM/fast NVMe); Homestead caches group membership graphs in memory (~50 ns lookup) and pushes standard `owner_and_grants` filters down to indexed SQLite queries.
-- **Apply schema updates safely:** Run `homestead apply -f homestead.yaml --dry-run` in CI before deploying manifest changes to production.
-
----
-
-## 5. Production Security Checklist
-
-Before opening your server to real users and AI agents:
-
-- [ ] **HTTPS + `--origin` configured** and Homestead bound to `127.0.0.1:8787` (or container-internal network) behind your reverse proxy.
-- [ ] **Emergency recovery key saved** in your password manager (**Settings → Backups**), and automated daily encrypted backups pointing to off-machine/synced storage—verified with `homestead backup verify --recovery-key ...`.
-- [ ] **`signup_mode` reviewed** (`invite_only` or `closed` if your app isn't open public registration).
-- [ ] **Collection policies audited** with `homestead explain`: confirm anonymous `allow` rules exist only on intentionally public collections, and `delete.require_proposal = "actor.is_agent"` is intact.
-- [ ] **Per-agent velocity limits configured** (`homestead guardrails limits <app-id> --max-writes-per-hour ...`) so runaway agents trip into `propose_only` or `429` automatically.
-- [ ] **Local-only AI locks set** (`local_only: true`) for any app or agent handling sensitive records if cloud providers are also configured.
-- [ ] **HTTP webhook secrets set** and `HOMESTEAD_ALLOW_LOCAL_HOOK_URLS` left **unset** in production.
-- [ ] **External SPAs:** External browser apps authenticate via OAuth 2.1 PKCE using Homestead's built-in [Bearer-Only CORS](authentication.md#bearer-only-cors-for-external-apps) (no cross-origin cookies).
+- **Local SSD storage.** Keep `homestead.db` on a local NVMe or SSD volume. Do not place it on NFS, SMB, or FUSE network mounts, where SQLite WAL locking is unsafe or slow.
+- **File descriptors.** Set `LimitNOFILE=65536` (as shown in the `systemd` unit above) if you expect thousands of concurrent SSE `/v1/changes:stream` or `/mcp` clients.
+- **Single-process writer.** Run one `homestead serve` process per SQLite database file and scale vertically with CPU, RAM, and NVMe storage. Homestead caches group membership graphs in memory (~50 ns lookup) and pushes standard `owner_and_grants` filters down to indexed SQLite queries.
+- **Safe schema updates.** Run `homestead apply -f homestead.yaml --dry-run` in CI before deploying manifest changes to production.
 
 ---
 
-## Next Steps
+## Production security checklist
+
+Check each item before opening your server to users and AI agents:
+
+- [ ] **HTTPS and `--origin` configured.** Homestead is bound to `127.0.0.1:8787` (or a container-internal network) behind your reverse proxy.
+- [ ] **Recovery key and verified backups.** Your emergency recovery key is saved in a password manager (**Settings**, then **Backups**), automated daily encrypted backups write to off-machine or synced storage, and `homestead backup verify --recovery-key ...` passes.
+- [ ] **`signup_mode` reviewed.** Set to `invite_only` or `closed` if your app does not allow open public registration.
+- [ ] **Collection policies audited.** Run `homestead explain` to confirm anonymous `allow` rules exist only on public collections and `delete.require_proposal = "actor.is_agent"` is intact.
+- [ ] **Per-agent velocity limits set.** Run `homestead guardrails limits <app-id> --max-writes-per-hour ...` so runaway agents trip into `propose_only` or `429` automatically.
+- [ ] **Local-only AI locks set.** Set `local_only: true` on any app or agent handling sensitive records if cloud AI providers are configured.
+- [ ] **Webhook security enforced.** HTTP webhook secrets are set, and `HOMESTEAD_ALLOW_LOCAL_HOOK_URLS` is unset in production.
+- [ ] **External SPAs configured.** External browser apps authenticate with OAuth 2.1 PKCE using Homestead's built-in [Bearer-only CORS](authentication.md#bearer-only-cors-for-external-apps) without cross-origin cookies.
+
+---
+
+## Next steps
 
 <!-- cards:start -->
-- [Backups & Recovery](backups.md) — Configure encrypted deduplicated snapshots and test restoring to a fresh machine.
-- [Guardrails, Kill Switch & Undo](guardrails.md) — Set up agent rate limits and live incident controls.
-- [Troubleshooting & FAQ](troubleshooting.md) — Fix common HTTPS, passkey, and reverse-proxy snags.
+- [Backups and recovery](backups.md): Configure encrypted deduplicated snapshots and test restoring to a fresh machine.
+- [Guardrails, kill switch, and undo](guardrails.md): Set up agent rate limits and live incident controls.
+- [Troubleshooting and FAQ](troubleshooting.md): Fix common HTTPS, passkey, and reverse-proxy problems.
 <!-- cards:end -->

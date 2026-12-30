@@ -1,24 +1,24 @@
-# Querying, Search & Realtime
+# Querying, search, and realtime
 
-Homestead gives you four complementary ways to read data—all enforcing the exact same Permissions v2 visibility and field redaction rules:
+Homestead provides four ways to read data. All four enforce the same Permissions v2 visibility and field redaction rules:
 
-1. **Structured CEL Queries & Cursor Pagination** (`GET /v1/{collection}`)
-2. **Side-Loaded Hydration & Batch Fetching** (`?expand=` and `:batchGet`)
-3. **Hybrid Full-Text + Semantic Search** (`GET /v1/search`)
-4. **Real-Time SSE Streams & Offline IndexedDB Sync** (`/v1/changes:stream`, `watch()`, `offline: true`)
+1. Structured CEL queries and cursor pagination (`GET /v1/{collection}`)
+2. Side-loaded hydration and batch fetching (`?expand=` and `:batchGet`)
+3. Hybrid FTS5 and semantic search (`GET /v1/search`)
+4. Real-time SSE streams and offline IndexedDB sync (`/v1/changes:stream`, `watch()`, `offline: true`)
 
 ---
 
-## 1. Filtering, Sorting & Pagination
+## Filter, sort, and paginate
 
 Homestead implements AEP-160 CEL filtering and AEP-158 cursor pagination on every collection.
 
 <!-- tabs:start -->
-#### TypeScript SDK (Typed Builder)
+#### TypeScript SDK
 ```ts
 const tasks = hs.collection("tasks");
 
-// Type-safe CEL builder + async-iterable cursor pagination
+// Type-safe CEL builder with async-iterable cursor pagination
 for await (const task of tasks.iterate({
   where: (t) => t.done.eq(false).and(t.priority.gte(2)),
   orderBy: ["-priority", "-create_time"],
@@ -27,7 +27,7 @@ for await (const task of tasks.iterate({
   console.log(task.path, task.title);
 }
 
-// Single page with raw filter string
+// Single page with a raw CEL filter string
 const page = await tasks.list({
   filter: 'status == "open" && title.contains("launch")',
   orderBy: ["-create_time"],
@@ -53,39 +53,38 @@ curl -G "http://localhost:8787/v1/tasks" \
 ```
 <!-- tabs:end -->
 
-### Supported CEL Filter Operators
+### Supported CEL filter operators
 
-| Category | Syntax / SDK Helper | Example |
+| Category | Syntax and SDK helper | Example |
 | --- | --- | --- |
 | Comparisons | `==`, `!=`, `<`, `<=`, `>`, `>=` (`eq`, `ne`, `lt`, `lte`, `gt`, `gte`) | `amount > 100 && status != "void"` |
 | Strings | `.contains()`, `.startsWith()`, `.endsWith()` | `merchant.startsWith("Blue")` |
-| Membership | `in` (`field.in([...])` or `cel.in(val, field)`) | `status in ["submitted", "approved"]` · `"urgent" in tags` |
+| Membership | `in` (`field.in([...])` or `cel.in(val, field)`) | `status in ["submitted", "approved"]`, `"urgent" in tags` |
 | Presence | `has(field)` (`cel.has(field)`) | `has(receipt)` |
 | Boolean logic | `&&`, `\|\|`, `!` (`and`, `or`, `not`) | `!(archived == true)` |
-| Nested paths | Dotted access | `total.amount >= 500` |
+| Nested paths | Dotted field access | `total.amount >= 500` |
 | Timestamps | `timestamp("...")` (`cel.timestamp(date)`) | `create_time >= timestamp("2026-12-01T00:00:00Z")` |
 
 > [!TIP]
-> For collections using `default_posture: "owner_and_grants"`, Homestead pushes ownership and grant filtering directly into indexed SQLite `WHERE` clauses. Verify pushdown on any rule with `homestead explain` (check `sql_pushdown: true`).
+> For collections that use `default_posture: "owner_and_grants"`, Homestead pushes ownership and grant checks into indexed SQLite `WHERE` clauses. Run `homestead explain` and check `sql_pushdown: true` to confirm pushdown on any rule.
 
 ---
 
-## 2. Side-Loaded `?expand=` & `:batchGet`
+## Side-load relations with `?expand=` and `:batchGet`
 
-Avoid N+1 queries without mutating canonical AEP-122 resource shapes or breaking `ETag` / merge-patch semantics.
+Use `?expand=` and `:batchGet` to avoid N+1 round trips without changing canonical AEP-122 paths or `ETag` behavior.
 
-### Side-Loaded `expand`
+### Side-loaded `expand`
 
-Pass `expand` (depth up to 2, max 16 clauses, max 200 targets) on `list`, `get`, or `batchGet`. Referenced records stay canonical paths on the primary object, while the hydrated records are side-loaded into `included` (and cross-record edges into `links`):
+Pass `expand` (up to depth 2, 16 clauses, and 200 targets) to `list`, `get`, or `batchGet`. Primary records keep canonical paths such as `"users/alex"`, while Homestead places hydrated targets in `included` and cross-record edges in `links`:
 
 ```ts
-// List notes + side-load author, nested receipt.document, and linked records
+// Side-load author, nested receipt.document, and linked records
 const page = await hs.collection("notes").list({
   expand: ["author", "receipt.document", "links:from_document"],
 });
 
 for (const note of page.results) {
-  // `note.author` stays canonical "users/alex"
   const author = page.included?.[note.author];
   console.log(note.title, "by", author?.display_name);
 }
@@ -96,11 +95,11 @@ const { record, included, links } = await hs.get("notes/nt1", {
 });
 ```
 
-Every expanded target runs through the caller's permission rules—unauthorized or missing records are silently omitted without leaking existence.
+Every expanded target passes through the caller's permission rules. Unauthorized or missing targets are omitted without leaking existence.
 
-### Batch Get (`:batchGet`)
+### Batch get (`:batchGet`)
 
-Fetch up to **100 records** in a single round trip (`POST /v1/{collection}:batchGet`):
+Fetch up to 100 records in one request with `POST /v1/{collection}:batchGet`:
 
 ```ts
 const records = await hs.collection("expenses").batchGet([
@@ -112,9 +111,9 @@ const records = await hs.collection("expenses").batchGet([
 
 ---
 
-## 3. Hybrid Search (FTS5 + Semantic)
+## Run hybrid FTS5 and semantic search
 
-Every non-excluded field is automatically indexed in SQLite FTS5—and optionally embedded for semantic/hybrid ranking. Query across one or all collections while respecting permissions and field redaction:
+Homestead indexes every searchable field in SQLite FTS5 and can embed records for semantic ranking. Query one or more collections while preserving permissions and field redaction:
 
 <!-- tabs:start -->
 #### TypeScript SDK
@@ -127,7 +126,7 @@ const hits = await hs.search("quarterly cloud invoice", {
   limit: 10,
 });
 
-// Or inspect which mode was used:
+// Inspect which search mode Homestead used
 const { results, mode_used } = await hs.searchDetailed("quarterly cloud invoice");
 ```
 
@@ -139,7 +138,7 @@ homestead search "quarterly cloud invoice" \
   --recency-boost \
   --limit 10
 
-# Rebuild FTS5 & semantic index (superuser only)
+# Rebuild FTS5 and semantic indexes (superuser only)
 homestead search reindex --collection expenses
 ```
 
@@ -156,20 +155,20 @@ homestead search reindex --collection expenses
 <!-- tabs:end -->
 
 > [!NOTE]
-> **Zero redaction leaks:** `/v1/search` re-verifies every candidate hit against the caller's redacted view of the record, so hidden fields (like `internal_audit_note` when `!actor.is_agent`) can never be discovered via search queries.
+> `/v1/search` checks every candidate hit against the caller's redacted view of the record. Redacted fields (such as `internal_audit_note` when `!actor.is_agent`) never leak through search queries.
 
 ---
 
-## 4. Real-Time SSE Streams (`watch()`)
+## Subscribe to real-time SSE streams (`watch()`)
 
-Homestead streams live committed changes over Server-Sent Events at `GET /v1/changes:stream` with:
+`GET /v1/changes:stream` streams committed changes over Server-Sent Events (SSE) with four guarantees:
 - Per-caller permission filtering and field redaction
 - Optional collection and CEL filtering
-- Automatic resumption via `Last-Event-ID`
-- Instant disconnect on token or session revocation
+- Resumption with `Last-Event-ID`
+- Immediate disconnect when a token or session is revoked
 
 ```ts
-// Watch a single collection (returns an unsubscribe function)
+// Watch one collection (returns an unsubscribe function)
 const stop = hs.collection("tasks").watch(
   (event) => {
     console.log(event.op, event.path, event.record);
@@ -179,7 +178,7 @@ const stop = hs.collection("tasks").watch(
   },
 );
 
-// Or watch multiple collections (or "*")
+// Watch multiple collections (or "*")
 const stopAll = hs.records.watch(["expenses", "payouts"], (ev) => {
   console.log(ev.collection, ev.op, ev.record);
 });
@@ -189,13 +188,13 @@ stop();
 stopAll();
 ```
 
-If an environment blocks long-lived SSE connections, `@myhomestead/sdk` falls back automatically to long-polling `/v1/changes`.
+If a network blocks long-lived SSE connections, `@myhomestead/sdk` falls back to long-polling `/v1/changes`.
 
 ---
 
-## 5. Offline-First Sync (IndexedDB + Local CEL)
+## Enable offline-first IndexedDB sync
 
-Enable `offline: true` in `createClient()` to cache records (including `?expand=` side-loaded targets) in IndexedDB and evaluate CEL queries locally with `evaluateCel`—matching the server's exact filter semantics:
+Pass `offline: true` to `createClient()` to cache records (including `?expand=` targets) in IndexedDB and evaluate CEL queries locally with `evaluateCel`. Local evaluation matches the server's CEL filter rules:
 
 ```ts
 const hs = createClient<CollectionRecordMap>({
@@ -208,18 +207,20 @@ const hs = createClient<CollectionRecordMap>({
   offline: true,
 });
 
-// Works online or offline against cached records using the same CEL filter
+// Runs online or offline against cached records with the same CEL filter
 const openTasks = await hs.collection("tasks").list({
   where: (t) => t.done.eq(false),
 });
 ```
 
+Use `hs.offline` to inspect sync status, pending mutations, and conflicts. See [JavaScript and TypeScript SDK reference](reference/sdk.md#error-handling-homesteaderror-and-offline-sync-hsoffline).
+
 ---
 
-## Next Steps
+## Next steps
 
 <!-- cards:start -->
-- [Authentication & Tokens](authentication.md) — Sign in humans, apps, and headless agents cleanly.
-- [Permissions & Multi-Tenancy](permissions.md) — Control row visibility, field redaction, and public access.
-- [JS / TS SDK Reference](reference/sdk.md) — Full `CollectionClient`, `cel`, and `offline` API reference.
+- [Authentication and tokens](authentication.md): Sign in humans, apps, and headless agents.
+- [Permissions and multi-tenancy](permissions.md): Control row visibility, field redaction, and public access.
+- [JavaScript and TypeScript SDK reference](reference/sdk.md): Read the full `CollectionClient`, `cel`, and `hs.offline` reference.
 <!-- cards:end -->

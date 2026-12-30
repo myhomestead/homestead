@@ -1,32 +1,32 @@
-# Blueprints & Static Hosting
+# Blueprints and static hosting
 
-A **Blueprint** (`homestead.yaml`) lets you declare your entire Homestead backend—collections, field constraints, CEL access & approval rules, groups, Pull Workers, agent scopes & guardrails, hooks, actions, schedules, MCP prompts, seed data, and even a static frontend—in one version-controlled file.
+A **Blueprint** (`homestead.yaml`) declares your Homestead backend in one version-controlled file. It can define collections, field constraints, CEL access and approval rules, groups, Pull Workers, agent scopes and guardrails, hooks, Custom Actions, schedules, MCP prompts, seed data, and a static frontend.
 
-Pair Blueprints with Homestead's built-in **static frontend hosting (`--public-dir`)** to ship an entire web app + API + AI backend in a single binary.
+Pair a Blueprint with built-in static frontend hosting (`--public-dir`) to ship a web app, API, and AI backend in one binary.
 
 ---
 
-## 1. Local Dev & One-Command Blueprints
+## Local development and one-command Blueprints
 
 <!-- tabs:start -->
-#### Project Dev Loop (`homestead dev`)
+#### Project dev loop (`homestead dev`)
 ```sh
 homestead dev --open --typegen src/homestead.d.ts
 ```
-- Stores SQLite data under `./.homestead/data/homestead.db` (keep `.homestead/` in `.gitignore`).
-- Auto-bootstraps a local dev superuser (`dev@localhost`).
-- Applies `./homestead.yaml`, watches it for saves, hot-reapplies schema/policy diffs, and regenerates `src/homestead.d.ts`.
+- Stores SQLite data under `./.homestead/data/homestead.db` (add `.homestead/` to `.gitignore`).
+- Creates a local development superuser (`dev@localhost`).
+- Applies `./homestead.yaml`, watches it for saves, reapplies schema and policy diffs, and regenerates `src/homestead.d.ts`.
 
-#### Launch Any Blueprint (`homestead up`)
+#### Launch any Blueprint (`homestead up`)
 ```sh
 # Local directory containing homestead.yaml
 homestead up examples/starter-tasks-blueprint --open
 
-# Remote GitHub Blueprint (prints full plan & security summary before applying)
+# Remote GitHub Blueprint (prints full plan and security summary before applying)
 homestead up github:owner/repo@v0.3.0
 ```
 
-#### Apply & Export on a Running Server
+#### Apply and export on a running server
 ```sh
 # Preview exact diff and security impacts without writing
 homestead apply -f homestead.yaml --dry-run
@@ -46,11 +46,11 @@ homestead blueprint remove my-app --prune
 <!-- tabs:end -->
 
 > [!TIP]
-> Connected MCP agents can inspect installed blueprints (`list_blueprints`), dry-run diffs (`plan_blueprint`), and submit manifest updates (`propose_blueprint`) for human review in the Review Inbox—never applying unreviewed schema or policy changes silently.
+> Connected MCP agents can inspect installed Blueprints (`list_blueprints`), dry-run diffs (`plan_blueprint`), and submit manifest updates (`propose_blueprint`) for human review in the Review Inbox. Agents never apply unreviewed schema or policy changes directly.
 
 ---
 
-## 2. Anatomy of `homestead.yaml`
+## Anatomy of `homestead.yaml`
 
 Every top-level block except `api_version` and `blueprint` is optional:
 
@@ -157,52 +157,52 @@ seed:
       owner: groups/finance
 ```
 
-See the full schema reference in [CLI & `homestead.yaml` Reference](reference/cli-and-yaml.md#homesteadyaml-schema).
+See the full schema in [CLI and `homestead.yaml` reference](reference/cli-and-yaml.md#homesteadyaml-schema).
 
 ---
 
-## 3. Static Frontend Hosting (`--public-dir`)
+## Static frontend hosting (`--public-dir`)
 
-Serve any built frontend (Vite, React, Next.js static export, SvelteKit, Astro, or plain HTML) directly from the Homestead binary—no separate nginx or CDN needed:
+Serve any built frontend (Vite, React, Next.js static export, SvelteKit, Astro, or plain HTML) directly from the Homestead binary without a separate nginx server or CDN:
 
 ```sh
 homestead serve --public-dir ./dist --open
 ```
 
-When `--public-dir` (or a Blueprint with `site.mount: root`) serves `/`:
+When `--public-dir` or a Blueprint with `site.mount: root` serves `/`:
 
-- **Your App UI** owns `/` with SPA fallback to `index.html` (disable with `--no-spa-fallback`).
-- **Admin Console** automatically moves to **`/_/`** (`/_` redirects to `/_/`).
-- **Isolated Admin vs. App Cookies:** Operator sessions use `hs_admin` / `__Host-hs_admin` (paired with `X-Homestead-Console: 1`), completely separate from end-user `hs_session` / `__Host-hs_session` cookies. Stay signed into `/_/` while testing `/` as a signed-out visitor or regular user.
-- **Zero-Config Browser SDK:** Call `createClient()` with no arguments inside any hosted frontend; `@myhomestead/sdk` automatically connects same-origin. Runtime metadata is also served at `/__homestead.json` (`{ url, api_url, mcp_url, console_url, blueprint }`).
-- **Hardened Static Serving:** Blocks `..` traversal, symlink escapes outside the root, and dotfiles (`.env`, `.git`); supports `ETag` / `304 Not Modified`, precompressed `.br`/`.gz` sidecars, and immutable cache headers for `/assets/*`.
+- **App UI at `/`.** Your frontend owns `/` with SPA fallback to `index.html`. Pass `--no-spa-fallback` to disable the fallback.
+- **Admin Console at `/_/`.** The Admin Console moves to `/_/`, and `/_` redirects to `/_/`.
+- **Isolated admin and app cookies.** Operator sessions use `hs_admin` or `__Host-hs_admin` paired with `X-Homestead-Console: 1`. End-user sessions use `hs_session` or `__Host-hs_session`. You can stay signed into `/_/` while testing `/` as a signed-out visitor or regular user.
+- **Same-origin browser SDK.** Call `createClient()` with no arguments inside any hosted frontend, and `@myhomestead/sdk` connects same-origin. Homestead also serves runtime metadata at `/__homestead.json` (`{ url, api_url, mcp_url, console_url, blueprint }`).
+- **Hardened static serving.** Homestead blocks `..` traversal, symlink escapes outside the root, and dotfiles such as `.env` and `.git`. It supports `ETag` with `304 Not Modified`, precompressed `.br` and `.gz` sidecars, and immutable cache headers for `/assets/*`.
 
-### Blueprint Origin Isolation (`site.mount`)
+### Blueprint origin isolation (`site.mount`)
 
-- **`site.mount: app` (default):** Serves third-party Blueprint UIs on an isolated browser origin (`http://{blueprint}.apps.localhost:8787/` or `{blueprint}--yourdomain.com`) so operator cookies are never exposed to untrusted UI code. Path fallback `/apps/{blueprint}/` uses an opaque-origin sandbox CSP.
-- **`site.mount: root`:** Mounts your own trusted frontend at `/` while keeping the Admin Console at `/_/`.
+- **`site.mount: app` (default).** Serves third-party Blueprint UIs on an isolated browser origin (`http://{blueprint}.apps.localhost:8787/` or `{blueprint}--yourdomain.com`) so untrusted UI code cannot read operator cookies. The path fallback `/apps/{blueprint}/` adds an opaque-origin sandbox CSP.
+- **`site.mount: root`.** Mounts your own trusted frontend at `/` while keeping the Admin Console at `/_/`.
 
 ---
 
-## 4. Safety & Conflict Guards (`homestead apply`)
+## Safety and conflict guards (`homestead apply`)
 
-Every `POST /v1/blueprints:apply` validates the entire plan **before writing a single row**. Blocking conflicts return `409 Conflict` with zero partial writes:
+Every `POST /v1/blueprints:apply` request validates the entire plan before writing a row. Blocking conflicts return `409 Conflict` with zero partial writes:
 
-| Guard | Behavior | Override Flag |
+| Guard | Behavior | Override flag |
 | --- | --- | --- |
-| **Ownership isolation** | Refuses to overwrite resources owned by another Blueprint or unmanaged resources already in SQLite. | `--adopt` (claims unmanaged resources only; never steals from another Blueprint) |
-| **Console drift detection** | Tracks `last_applied_hash` per managed resource and refuses to clobber manual Console edits. | Run `homestead export`, or pass `--force-conflicts` |
-| **Breaking schema guard** | Blocks field removals, type changes, enum narrowing, or new `required: true` on non-empty collections. | `--allow-breaking` |
-| **Security downgrade guard** | Flags scope widening, disabling `local_only`, or removing `require_proposal` / `deny` / `!actor.is_agent`. | `--allow-security-changes` |
-| **Safe removal** | Collections removed from YAML are marked `orphaned` instead of deleted. | `--prune` (empty only) or `--prune --force-delete-data` |
-| **Idempotent seeding** | Seed records are created only if their `id` doesn't exist yet; user edits are preserved. | `--reset-seed` |
+| **Ownership isolation** | Refuses to overwrite resources owned by another Blueprint or unmanaged resources already in SQLite. | `--adopt` (claims unmanaged resources only, never steals from another Blueprint) |
+| **Console drift detection** | Tracks `last_applied_hash` per managed resource and refuses to overwrite manual Admin Console edits. | Run `homestead export`, or pass `--force-conflicts` |
+| **Breaking schema guard** | Blocks field removals, type changes, enum narrowing, or new `required: true` constraints on non-empty collections. | `--allow-breaking` |
+| **Security downgrade guard** | Flags scope widening, disabling `local_only`, or removing `require_proposal`, `deny`, or `!actor.is_agent`. | `--allow-security-changes` |
+| **Safe removal** | Marks collections removed from YAML as `orphaned` instead of deleting them. | `--prune` (empty only) or `--prune --force-delete-data` |
+| **Idempotent seeding** | Creates seed records only if their `id` does not exist yet, preserving user edits. | `--reset-seed` |
 
 ---
 
-## Next Steps
+## Next steps
 
 <!-- cards:start -->
-- [Going to Production](production.md) — Deploy your Homestead binary and hosted frontend behind HTTPS.
-- [CLI & `homestead.yaml` Reference](reference/cli-and-yaml.md) — Every YAML key and CLI apply flag.
-- [Recipes & Cookbook](recipes.md) — Full-stack blueprints ready to copy and run.
+- [Going to production](production.md): Deploy your Homestead binary and hosted frontend behind HTTPS.
+- [CLI and `homestead.yaml` reference](reference/cli-and-yaml.md): Every YAML key and CLI apply flag.
+- [Recipes and cookbook](recipes.md): Full-stack Blueprints ready to copy and run.
 <!-- cards:end -->

@@ -5,7 +5,7 @@ const tabs = [
     label: 'homestead.yaml',
     filename: 'homestead.yaml',
     code: `api_version: homestead/v1
-blueprint: { id: expense-hub, name: Expense Hub }
+blueprint: { id: expense-tracker, name: Expense Tracker }
 
 site:
   dir: ./dist           # Serve your static SPA at /
@@ -49,7 +49,7 @@ const res = await hs.collection("expenses").update("expenses/exp-laptop", {
   status: "approved",
 });
 
-// Handle 200 OK (committed) vs 202 Accepted (human approval) cleanly
+// Handle 200 OK (committed) or 202 Accepted (human approval)
 if (hs.isOperation(res)) {
   const done = await hs.operations.wait(res);
   console.log("Approved:", done.response);
@@ -73,7 +73,7 @@ homestead proposal undo pr_8a1b`,
   },
   {
     id: 'policy',
-    label: 'Approval Rule',
+    label: 'Approval rule',
     filename: 'expenses.policy.json',
     code: `{
   "default_posture": "owner_and_grants",
@@ -103,7 +103,7 @@ homestead proposal undo pr_8a1b`,
     <div class="showcase-copy">
       <h2 class="section-title">Simple for your app. Safe for your agents.</h2>
       <p class="section-lead">
-        Define your collections, policies, and automations once in <code>homestead.yaml</code> or the Console. Your frontend SDK and connected AI agents share the exact same database and guardrails.
+        Define collections, policies, and automations once in <code>homestead.yaml</code> or the Admin Console. Your frontend SDK and AI agents share the same SQLite database and guardrails.
       </p>
 
       <ul class="showcase-points">
@@ -131,14 +131,14 @@ homestead proposal undo pr_8a1b`,
           </svg>
           <div>
             <strong>Risky changes pause for human review</strong>
-            <span>Approve in Console, CLI, Slack, or macOS — request revisions, undo in one click, or trip the kill switch anytime.</span>
+            <span>Approve in the Admin Console, CLI, Slack, or macOS. Request revisions, undo in one click, or flip the kill switch at any time.</span>
           </div>
         </li>
       </ul>
 
       <div class="showcase-links">
-        <a class="text-link" href="/docs/blueprints/">Explore homestead.yaml →</a>
-        <a class="text-link" href="/docs/approvals/">Approvals &amp; guardrails →</a>
+        <a class="text-link" href="/docs/blueprints/">Read the Blueprints guide</a>
+        <a class="text-link" href="/docs/approvals/">Read the approvals guide</a>
       </div>
     </div>
 

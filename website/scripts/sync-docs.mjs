@@ -15,10 +15,10 @@ await rm(publicDocsOutput, { recursive: true, force: true });
 await mkdir(starlightOutput, { recursive: true });
 await mkdir(publicDocsOutput, { recursive: true });
 
-// Canonical grouping and concise descriptions for Starlight metadata, llms.txt & llms-full.txt.
+// Canonical grouping and concise descriptions for Starlight metadata, llms.txt, and llms-full.txt.
 const DOC_GROUPS = [
   {
-    heading: 'Start Here',
+    heading: 'Start here',
     items: [
       {
         slug: 'index',
@@ -34,12 +34,12 @@ const DOC_GROUPS = [
       },
       {
         slug: 'how-it-works',
-        summary: 'Visual mental model of the single-binary SQLite pipeline, request lifecycle, and practical guidance on when and how to use Homestead.',
+        summary: 'Mental model of the single-binary SQLite pipeline, request lifecycle, and guidance on when and how to use Homestead.',
       },
     ],
   },
   {
-    heading: 'Data, Auth & Permissions',
+    heading: 'Data, auth, and permissions',
     items: [
       {
         slug: 'collections',
@@ -47,20 +47,20 @@ const DOC_GROUPS = [
       },
       {
         slug: 'querying-and-realtime',
-        summary: 'AEP-160 CEL filtering, cursor pagination, side-loaded ?expand=, :batchGet, hybrid FTS5 + semantic search, real-time SSE watch(), and offline IndexedDB sync.',
+        summary: 'AEP-160 CEL filtering, cursor pagination, side-loaded ?expand=, :batchGet, hybrid FTS5 and semantic search, real-time SSE watch(), and offline IndexedDB sync.',
       },
       {
         slug: 'authentication',
-        summary: 'Isolated superusers vs. app users, hs_admin vs. hs_session cookies, Argon2id passwords, WebAuthn passkeys, OAuth2/OIDC, PKCE, device flow, and token attenuation.',
+        summary: 'Isolated superusers and app users, hs_admin and hs_session cookies, Argon2id passwords, WebAuthn passkeys, OAuth2, OIDC, PKCE, device flow, and token attenuation.',
       },
       {
         slug: 'permissions',
-        summary: 'Permissions v2: nested groups & managers, expiring resource grants, default postures, collection & field CEL rules, read redaction, opt-in public access, and homestead explain.',
+        summary: 'Permissions v2: nested groups and managers, expiring resource grants, default postures, collection and field CEL rules, read redaction, opt-in public access, and homestead explain.',
       },
     ],
   },
   {
-    heading: 'AI Agents & Approvals',
+    heading: 'AI agents and approvals',
     items: [
       {
         slug: 'agents',
@@ -68,20 +68,20 @@ const DOC_GROUPS = [
       },
       {
         slug: 'approvals',
-        summary: 'Tri-state authorization (200 Allow / 202 RequireProposal / 403 Deny), AEP-151 Operations, HITL revision loops (needs_revision), multi-tenant policy.approve, and review surfaces.',
+        summary: 'Tri-state authorization (200 Allow, 202 RequireProposal, 403 Deny), AEP-151 Operations, revision loops (needs_revision), multi-tenant policy.approve, and review queues.',
       },
       {
         slug: 'guardrails',
-        summary: 'Runtime agent circuit breakers: global kill switch (active / propose_only / read_only / paused), per-agent velocity limits, Agent Activity feed, and 1-click undo.',
+        summary: 'Runtime agent circuit breakers: global kill switch (active, propose_only, read_only, paused), per-agent velocity limits, Agent Activity feed, and one-click undo.',
       },
     ],
   },
   {
-    heading: 'Automation & AI',
+    heading: 'Automation and AI',
     items: [
       {
         slug: 'automation',
-        summary: 'Synchronous before_* hooks, durable transactional outbox after_* and proposal hooks, typed Custom Actions, proactive cron schedules, and zero-worker AI handlers.',
+        summary: 'Synchronous before_* hooks, durable transactional outbox after_* and proposal hooks, typed Custom Actions, cron schedules, and zero-worker AI handlers.',
       },
       {
         slug: 'workers',
@@ -89,16 +89,16 @@ const DOC_GROUPS = [
       },
       {
         slug: 'ai',
-        summary: 'Brokered local-first AI service (Ollama, LM Studio, or cloud) with fast/smart/vision tiers, OpenAI-compatible proxy (/v1/ai/openai/v1/*), local_only privacy locks, and quotas.',
+        summary: 'Brokered local-first AI service (Ollama, LM Studio, or cloud) with fast, smart, and vision tiers, OpenAI-compatible proxy (/v1/ai/openai/v1/), local_only privacy locks, and quotas.',
       },
     ],
   },
   {
-    heading: 'Deploy & Extend',
+    heading: 'Deploy and extend',
     items: [
       {
         slug: 'blueprints',
-        summary: 'Declarative homestead.yaml Blueprints (homestead up, dev, apply, export), drift & security guards, static frontend hosting (--public-dir), and origin isolation.',
+        summary: 'Declarative homestead.yaml Blueprints (homestead up, dev, apply, export), drift and security guards, static frontend hosting (--public-dir), and origin isolation.',
       },
       {
         slug: 'production',
@@ -106,7 +106,7 @@ const DOC_GROUPS = [
       },
       {
         slug: 'backups',
-        summary: 'Encrypted deduplicated snapshots (Argon2id + XChaCha20-Poly1305), emergency recovery keys, integrity verification, restore, and audit logs.',
+        summary: 'Encrypted deduplicated snapshots (Argon2id and XChaCha20-Poly1305), emergency recovery keys, integrity verification, restore, and audit logs.',
       },
       {
         slug: 'rust-library',
@@ -115,11 +115,11 @@ const DOC_GROUPS = [
     ],
   },
   {
-    heading: 'Recipes & Reference',
+    heading: 'Recipes and reference',
     items: [
       {
         slug: 'recipes',
-        summary: 'Copy-pasteable patterns: multi-tenant SaaS workspace, agent approval queue in React, receipt OCR pipeline, public blog + private drafts, and nightly AI digest.',
+        summary: 'Ready-to-run patterns: multi-tenant SaaS workspace, agent approval queue in React, receipt OCR pipeline, public blog with private drafts, and nightly AI digest.',
       },
       {
         slug: 'reference/sdk',
@@ -127,7 +127,7 @@ const DOC_GROUPS = [
       },
       {
         slug: 'reference/cli-and-yaml',
-        summary: 'Complete CLI command reference (homestead serve/dev/up/apply/query/explain/guardrails/backup) and full homestead.yaml v1 schema.',
+        summary: 'Complete CLI command reference (serve, dev, up, apply, query, explain, guardrails, backup) and full homestead.yaml v1 schema.',
       },
       {
         slug: 'reference/api-cel-mcp',
@@ -135,7 +135,7 @@ const DOC_GROUPS = [
       },
       {
         slug: 'troubleshooting',
-        summary: 'Solutions for common setup, port, static hosting (/_/), HTTPS/passkey, agent 202/403/503, Pull Worker, and local AI issues.',
+        summary: 'Fixes for common setup, port, static hosting (/_/), HTTPS and passkey, agent 202, 403, and 503, Pull Worker, and local AI problems.',
       },
     ],
   },
@@ -304,7 +304,7 @@ function transformComponentsForStarlight(content) {
       for (const rawLine of inner.trim().split('\n')) {
         const line = rawLine.trim();
         if (!line) continue;
-        const m = line.match(/^-\s+\[([^\]]+)\]\(([^)]+)\)(?:\s+[—–-]\s+(.+))?$/);
+        const m = line.match(/^-\s+\[([^\]]+)\]\(([^)]+)\)(?:(?::\s+|\s+[—–-]\s+)(.+))?$/);
         if (!m) continue;
         const [, title, href, desc = ''] = m;
         const cleanTitle = title.replace(/`/g, '').trim();
@@ -396,15 +396,15 @@ for (const { rel, abs } of mdFiles) {
 // Write root agent homepage at /index.md
 const rootIndexMd = `# Homestead
 
-> Open-source, self-hosted Backend-as-a-Service (BaaS) in a single Rust binary backed by one SQLite database—built for both web/mobile apps and AI agents.
+> Open-source, self-hosted Backend-as-a-Service (BaaS) in a single Rust binary backed by one SQLite database, built for web apps, mobile apps, and AI agents.
 
-## Start Here
-- **LLM Documentation Index:** ${SITE_URL}/llms.txt
-- **Complete Single-File Docs:** ${SITE_URL}/llms-full.txt
-- **Welcome & Quickstart:** ${SITE_URL}/docs/index.md · ${SITE_URL}/docs/quickstart.md
-- **Expense Approval Agent Tutorial:** ${SITE_URL}/docs/tutorial.md
-- **SDK, CLI & API References:** ${SITE_URL}/docs/reference/sdk.md · ${SITE_URL}/docs/reference/cli-and-yaml.md · ${SITE_URL}/docs/reference/api-cel-mcp.md
-- **GitHub Repository:** https://github.com/myhomestead/homestead
+## Start here
+- [LLM documentation index](${SITE_URL}/llms.txt)
+- [Complete single-file documentation](${SITE_URL}/llms-full.txt)
+- [Welcome](${SITE_URL}/docs/index.md) and [Quickstart](${SITE_URL}/docs/quickstart.md)
+- [Expense approval agent tutorial](${SITE_URL}/docs/tutorial.md)
+- [JavaScript and TypeScript SDK](${SITE_URL}/docs/reference/sdk.md), [CLI and homestead.yaml](${SITE_URL}/docs/reference/cli-and-yaml.md), and [CEL, MCP, and REST API](${SITE_URL}/docs/reference/api-cel-mcp.md)
+- [GitHub repository](https://github.com/myhomestead/homestead)
 `;
 await writeFile(join(publicRoot, 'index.md'), rootIndexMd);
 
@@ -427,7 +427,7 @@ for (const group of DOC_GROUPS) {
 
 const uncategorized = [...docsBySlug.values()].filter((d) => !orderedSlugs.includes(d.slug));
 if (uncategorized.length > 0) {
-  const lines = ['## Additional Reference'];
+  const lines = ['## Additional reference'];
   for (const doc of uncategorized) {
     orderedSlugs.push(doc.slug);
     lines.push(`- [${doc.title}](${SITE_URL}/docs/${doc.slug}.md)`);
@@ -437,32 +437,32 @@ if (uncategorized.length > 0) {
 
 const llmsTxt = `# Homestead
 
-> Open-source, self-hosted Backend-as-a-Service (BaaS) in a single Rust binary backed by one SQLite database—built for both web/mobile apps and AI agents. Define collections, policies, hooks, schedules, and static frontends in \`homestead.yaml\` or via API to get an AEP REST API, live OpenAPI 3.1, zero-config JS/TS SDK, real-time SSE, Auth v2, tri-state CEL permissions with field redaction, human-in-the-loop proposals (with revision loops, 1-click undo, multi-tenant approvals, and runtime guardrails), Pull Workers & zero-worker AI hooks/schedules, an OpenAI-compatible AI proxy, and a native OAuth 2.1 Streamable HTTP MCP server.
+> Open-source, self-hosted Backend-as-a-Service (BaaS) in a single Rust binary backed by one SQLite database, built for web apps, mobile apps, and AI agents. Define collections, policies, hooks, schedules, and static frontends in \`homestead.yaml\` or over HTTP to get an AEP REST API, live OpenAPI 3.1, a JavaScript and TypeScript SDK, real-time SSE, Auth v2, tri-state CEL permissions with field redaction, human-in-the-loop proposals (with revision loops, one-click undo, multi-tenant approvals, and runtime guardrails), Pull Workers, zero-worker AI hooks and schedules, an OpenAI-compatible AI proxy, and a native OAuth 2.1 Streamable HTTP MCP server.
 
-## Quick Facts for Agents
-- Default local endpoints: Console \`http://localhost:8787/\` (or \`/_/\` when hosting a frontend at \`/\`), AEP REST \`http://localhost:8787/v1/\`, Live OpenAPI 3.1 \`http://localhost:8787/v1/openapi.json\`, OpenAI proxy \`http://localhost:8787/v1/ai/openai/v1/\`, Streamable HTTP MCP \`http://localhost:8787/mcp\`.
+## Quick facts for agents
+- Default local endpoints: Admin Console \`http://localhost:8787/\` (or \`/_/\` when hosting a frontend at \`/\`), AEP REST \`http://localhost:8787/v1/\`, OpenAPI 3.1 \`http://localhost:8787/v1/openapi.json\`, OpenAI proxy \`http://localhost:8787/v1/ai/openai/v1/\`, and Streamable HTTP MCP \`http://localhost:8787/mcp\`.
 - Declarative setup: run \`homestead dev --open --typegen src/homestead.d.ts\` or \`homestead up <dir|github:owner/repo>\` with \`homestead.yaml\`.
-- Connect Claude Code via MCP: \`claude mcp add --transport http homestead http://localhost:8787/mcp\`
-- Install Claude Code plugin (MCP + skill): \`/plugin marketplace add myhomestead/homestead\` then \`/plugin install homestead@homestead\`.
-- Live project context & types: \`homestead context\`, \`homestead typegen --out src/homestead.d.ts\`, and \`homestead explain --verb update --resource <path>\`.
-- Tri-state writes: mutating calls return \`200 OK\` (committed), \`202 Accepted\` (AEP-151 Operation + pending Proposal; check \`hs.isOperation(res)\` or pass \`{ wait: true }\`), or \`403 Forbidden\`. Reviewers can also \`requestChanges\` (moving proposals to \`needs_revision\` for \`revise_proposal\`), \`undo\`, or flip \`homestead guardrails set --mode active|propose_only|read_only|paused\`.
-- Policy JSON shape: \`{ default_posture, read, create, update, delete, approve, fields }\` where \`fields.<name>\` and \`approve.{allow,deny}\` are top-level.
+- Connect Claude Code over MCP: \`claude mcp add --transport http homestead http://localhost:8787/mcp\`
+- Install the Claude Code plugin (MCP and skill): \`/plugin marketplace add myhomestead/homestead\` then \`/plugin install homestead@homestead\`.
+- Live project context and types: \`homestead context\`, \`homestead typegen --out src/homestead.d.ts\`, and \`homestead explain --verb update --resource <path>\`.
+- Tri-state writes: mutating calls return \`200 OK\` (committed), \`202 Accepted\` (AEP-151 Operation and pending Proposal, checked with \`hs.isOperation(res)\` or \`{ wait: true }\`), or \`403 Forbidden\`. Reviewers can also call \`requestChanges\` (moving proposals to \`needs_revision\` for \`revise_proposal\`), call \`undo\`, or run \`homestead guardrails set --mode active|propose_only|read_only|paused\`.
+- Policy JSON shape: \`{ default_posture, read, create, update, delete, approve, fields }\` where \`fields.<name>\` and \`approve.{allow,deny}\` are top-level keys.
 - Complete single-file documentation bundle: [llms-full.txt](${SITE_URL}/llms-full.txt)
 
 ${llmsSections.join('\n\n')}
 
-## Comparisons & Repository
-- [Homestead vs. PocketBase](${SITE_URL}/compare/pocketbase/): Single-binary SQLite BaaS comparison with native MCP, tri-state CEL, and Pull Workers.
-- [Homestead vs. Supabase](${SITE_URL}/compare/supabase/): Self-hosted single-binary SQLite vs. managed Postgres stack.
-- [Human-in-the-Loop MCP Server](${SITE_URL}/compare/human-in-the-loop-mcp/): Database-enforced agent approvals vs. DIY MCP wrappers.
-- [GitHub Repository](https://github.com/myhomestead/homestead): Source code, runnable examples, CLI, SDK, and Claude Code plugin.
+## Comparisons and repository
+- [Homestead vs. PocketBase](${SITE_URL}/compare/pocketbase/): Single-binary SQLite BaaS comparison covering native MCP, tri-state CEL, and Pull Workers.
+- [Homestead vs. Supabase](${SITE_URL}/compare/supabase/): Self-hosted single-binary SQLite compared with a managed Postgres stack.
+- [Human-in-the-loop MCP server](${SITE_URL}/compare/human-in-the-loop-mcp/): Database-enforced agent approvals compared with DIY MCP wrappers.
+- [GitHub repository](https://github.com/myhomestead/homestead): Source code, runnable examples, CLI, SDK, and Claude Code plugin.
 `;
 
 await writeFile(join(publicRoot, 'llms.txt'), llmsTxt);
 
 // Build llms-full.txt (complete concatenated Markdown documentation).
 const fullChunks = [
-  `# Homestead — Complete Documentation\n\n> Canonical index: ${SITE_URL}/llms.txt\n> Source repository: https://github.com/myhomestead/homestead\n`,
+  `# Homestead complete documentation\n\n> Canonical index: ${SITE_URL}/llms.txt\n> Source repository: https://github.com/myhomestead/homestead\n`,
 ];
 
 for (const slug of orderedSlugs) {
