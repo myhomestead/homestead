@@ -76,10 +76,11 @@ pub use hooks::{
 };
 pub use manifest::{
     expand_env_vars, parse_manifest, render_mcp_prompt, serialize_manifest_yaml,
-    ApplyBlueprintResult, BlueprintMeta, BlueprintPlan, BlueprintRecord, ConflictKind,
-    DeleteBlueprintResult, ManagedResourceEntry, ManifestV1, McpPrompt, McpPromptArg,
-    McpPromptManifest, MintedCredential, PlanAction, PlanConflict, PlanItem, PlanOptions,
-    ScheduleManifest, SecurityWarning, SiteMount, SiteSpec,
+    ApplyBlueprintResult, AuthManifest, BlueprintMeta, BlueprintPlan, BlueprintRecord,
+    ConflictKind, DeleteBlueprintResult, GroupManifest, GroupMemberManifest, GroupMemberSpec,
+    ManagedResourceEntry, ManifestV1, McpPrompt, McpPromptArg, McpPromptManifest,
+    MintedCredential, PlanAction, PlanConflict, PlanItem, PlanOptions, ScheduleManifest,
+    SecurityWarning, SiteMount, SiteSpec,
 };
 pub use operations::Operation;
 pub use paths::{

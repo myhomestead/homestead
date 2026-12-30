@@ -69,10 +69,18 @@ site:
   mount: root          # "app" (isolated origin, default) | "root" (serves at /, Console moves to /_/)
   spa_fallback: true
 
+auth:
+  signup_mode: invite_only   # open | invite_only | closed
+  password_min_length: 8
+  allow_passkeys: true
+
 groups:
   finance:
     display_name: Finance Team
     description: Reviewers who can approve high-value expenses
+    members:
+      - groups/finance-leads
+      - { member: groups/admins, role: manager }
 
 collections:
   expenses:
