@@ -53,7 +53,7 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 
 use auth::Auth;
-pub use auth::{Config, Hub};
+pub use auth::{parse_cors_origin, parse_cors_origins, Config, Hub};
 pub use library::{
     Homestead, HomesteadBuilder, HomesteadConfig, HomesteadHandle, LocalActionContext,
     LocalActionHandler, LocalActionSpec, LocalAfterChangeHook, LocalBeforeHook, LocalHookContext,
@@ -504,17 +504,21 @@ async fn capabilities(State(hub): State<AppState>) -> ApiResult {
     }))
 }
 
-const CORS_ALLOW_METHODS: &str = "GET, POST, PATCH, DELETE, OPTIONS";
+const CORS_ALLOW_METHODS: &str = "GET, HEAD, POST, PATCH, DELETE, OPTIONS";
 const CORS_ALLOW_HEADERS: &str =
-    "Authorization, Content-Type, If-Match, X-Homestead-Schema-Version";
-const CORS_EXPOSE_HEADERS: &str = "ETag, Location";
+    "Authorization, Content-Type, If-Match, If-None-Match, Range, Last-Event-ID, X-Homestead-Schema-Version";
+const CORS_EXPOSE_HEADERS: &str = "ETag, Location, Content-Range, Content-Length, Accept-Ranges";
 
 fn cors_allowed_origin(hub: &Hub, path: &str, origin: &str) -> Option<HeaderValue> {
     let norm = homestead_core::oauth::normalize_origin(origin)?;
+    let canonical = parse_cors_origin(origin).ok()?;
+    let is_explicit = hub.is_cors_origin_allowed(&canonical);
     let is_oauth_public = path.starts_with("/.well-known/")
         || matches!(path, "/oauth/register" | "/oauth/token" | "/oauth/revoke");
     let allowed = if is_oauth_public {
-        homestead_core::oauth::is_loopback_origin(&norm) || norm.starts_with("https://")
+        homestead_core::oauth::is_loopback_origin(&norm)
+            || norm.starts_with("https://")
+            || is_explicit
     } else if path.starts_with("/v1/") {
         let is_blueprint_origin = url::Url::parse(&norm)
             .ok()
@@ -525,6 +529,7 @@ fn cors_allowed_origin(hub: &Hub, path: &str, origin: &str) -> Option<HeaderValu
             });
         homestead_core::oauth::is_loopback_origin(&norm)
             || is_blueprint_origin
+            || is_explicit
             || hub
                 .store
                 .has_approved_oauth_origin(&norm)
@@ -538,9 +543,9 @@ fn cors_allowed_origin(hub: &Hub, path: &str, origin: &str) -> Option<HeaderValu
     HeaderValue::from_str(origin.trim()).ok()
 }
 
-/// Bearer-only CORS for external Client SDKs (loopback dev origins and
-/// approved OAuth client origins). Never sets `Access-Control-Allow-Credentials`,
-/// so browser cookies are never accepted cross-origin.
+/// Bearer-only CORS for external Client SDKs (loopback dev origins, Blueprint app
+/// origins, approved OAuth client origins, and explicit `--cors-origins`). Never sets
+/// `Access-Control-Allow-Credentials`, so browser cookies are never accepted cross-origin.
 async fn cors_middleware(
     State(hub): State<AppState>,
     req: axum::extract::Request,
@@ -1913,5 +1918,143 @@ async fn delete_link(
     match ops::link_delete_or_propose(&hub, &who, None, from_path, relation, to_path)? {
         proposals::MutationOutcome::Immediate(deleted) => ok_json(deleted),
         proposals::MutationOutcome::Pending(op) => Ok(proposals::accepted_operation(&op)),
+    }
+}
+
+#[cfg(test)]
+mod cors_tests {
+    use super::*;
+    use axum::body::Body;
+    use axum::http::Request;
+    use tower::ServiceExt;
+
+    #[test]
+    fn parse_cors_origins_normalizes_and_rejects_unsafe_values() {
+        let parsed = parse_cors_origins(
+            "https://APP.Example.com:443/, https://staging.example.com:8443, https://app.example.com, http://192.168.1.10:5173/",
+        )
+        .unwrap();
+        assert_eq!(
+            parsed,
+            vec![
+                "https://app.example.com",
+                "https://staging.example.com:8443",
+                "http://192.168.1.10:5173",
+            ]
+        );
+
+        for bad in [
+            "*",
+            "https://*.example.com",
+            "https://app.example.com/subpath",
+            "https://app.example.com?a=1",
+            "https://app.example.com#frag",
+            "https://user:pass@app.example.com",
+            "ftp://app.example.com",
+            "not-a-url",
+        ] {
+            assert!(
+                parse_cors_origins(bad).is_err(),
+                "expected \"{bad}\" to be rejected"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn explicit_cors_origins_allow_separate_origin_spa_without_credentials() {
+        let store = homestead_core::Store::open_in_memory().unwrap();
+        let hub = Arc::new(
+            Hub::new(
+                store,
+                Config {
+                    origin: "https://api.example.com".into(),
+                    setup_code: None,
+                    sandbox: None,
+                    local_key: None,
+                },
+            )
+            .unwrap(),
+        );
+        hub.set_cors_origins(vec!["https://app.example.com:443/".into()])
+            .unwrap();
+        let app = router_shared(hub);
+
+        // 1. Preflight OPTIONS from allowlisted origin succeeds without Allow-Credentials.
+        let preflight = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("OPTIONS")
+                    .uri("/v1/auth:signInWithPassword")
+                    .header(header::ORIGIN, "https://app.example.com")
+                    .header(header::ACCESS_CONTROL_REQUEST_METHOD, "POST")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(preflight.status(), StatusCode::NO_CONTENT);
+        assert_eq!(
+            preflight
+                .headers()
+                .get(header::ACCESS_CONTROL_ALLOW_ORIGIN)
+                .and_then(|v| v.to_str().ok()),
+            Some("https://app.example.com")
+        );
+        assert!(preflight
+            .headers()
+            .get(header::ACCESS_CONTROL_ALLOW_CREDENTIALS)
+            .is_none());
+        assert_eq!(
+            preflight
+                .headers()
+                .get(header::VARY)
+                .and_then(|v| v.to_str().ok()),
+            Some("Origin")
+        );
+
+        // 2. Actual GET from allowlisted origin gets ACAO + Vary: Origin (never credentials).
+        let allowed_get = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri("/v1/auth/config")
+                    .header(header::ORIGIN, "https://app.example.com")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(allowed_get.status(), StatusCode::OK);
+        assert_eq!(
+            allowed_get
+                .headers()
+                .get(header::ACCESS_CONTROL_ALLOW_ORIGIN)
+                .and_then(|v| v.to_str().ok()),
+            Some("https://app.example.com")
+        );
+        assert!(allowed_get
+            .headers()
+            .get(header::ACCESS_CONTROL_ALLOW_CREDENTIALS)
+            .is_none());
+
+        // 3. Unlisted origin receives no Access-Control-Allow-Origin header.
+        let denied_get = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri("/v1/auth/config")
+                    .header(header::ORIGIN, "https://evil.example.com")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert!(denied_get
+            .headers()
+            .get(header::ACCESS_CONTROL_ALLOW_ORIGIN)
+            .is_none());
     }
 }

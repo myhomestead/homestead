@@ -51,13 +51,21 @@ pub async fn start(
     start_with_apps_dir(db, listener, origin, None).await
 }
 
+/// Configuration options for [`start_homestead_with_options`].
+#[derive(Default)]
+pub struct ServeOptions {
+    pub public_site: Option<crate::StaticSiteConfig>,
+    pub blob_backend: Option<std::sync::Arc<dyn homestead_core::BlobBackend>>,
+    pub cors_origins: Vec<String>,
+}
+
 /// Starts a standalone `homestead` AEP backend server.
 pub async fn start_homestead(
     db: &str,
     listener: tokio::net::TcpListener,
     origin: &str,
 ) -> Result<Running, String> {
-    start_with_options(db, listener, origin, None, None, None, None).await
+    start_with_options(db, listener, origin, None, ServeOptions::default(), None).await
 }
 
 /// Starts a standalone `homestead` server with an optional root static site (`--public-dir`).
@@ -67,7 +75,18 @@ pub async fn start_homestead_with_site(
     origin: &str,
     public_site: Option<crate::StaticSiteConfig>,
 ) -> Result<Running, String> {
-    start_with_options(db, listener, origin, None, public_site, None, None).await
+    start_with_options(
+        db,
+        listener,
+        origin,
+        None,
+        ServeOptions {
+            public_site,
+            ..Default::default()
+        },
+        None,
+    )
+    .await
 }
 
 /// Starts a standalone `homestead` server with an optional root static site and custom [`homestead_core::BlobBackend`].
@@ -78,7 +97,29 @@ pub async fn start_homestead_with_site_and_blobs(
     public_site: Option<crate::StaticSiteConfig>,
     blob_backend: Option<std::sync::Arc<dyn homestead_core::BlobBackend>>,
 ) -> Result<Running, String> {
-    start_with_options(db, listener, origin, None, public_site, blob_backend, None).await
+    start_with_options(
+        db,
+        listener,
+        origin,
+        None,
+        ServeOptions {
+            public_site,
+            blob_backend,
+            ..Default::default()
+        },
+        None,
+    )
+    .await
+}
+
+/// Starts a standalone `homestead` server with full [`ServeOptions`] (static site, blob backend, CORS origins).
+pub async fn start_homestead_with_options(
+    db: &str,
+    listener: tokio::net::TcpListener,
+    origin: &str,
+    options: ServeOptions,
+) -> Result<Running, String> {
+    start_with_options(db, listener, origin, None, options, None).await
 }
 
 /// Like [`start`], with an optional default workspace folder.
@@ -88,7 +129,15 @@ pub async fn start_with_apps_dir(
     origin: &str,
     default_apps_dir: Option<std::path::PathBuf>,
 ) -> Result<Running, String> {
-    start_with_options(db, listener, origin, default_apps_dir, None, None, None).await
+    start_with_options(
+        db,
+        listener,
+        origin,
+        default_apps_dir,
+        ServeOptions::default(),
+        None,
+    )
+    .await
 }
 
 /// Starts a server with a custom hook invoked on the constructed `Arc<Hub>`
@@ -105,8 +154,7 @@ pub async fn start_with_init(
         listener,
         origin,
         default_apps_dir,
-        None,
-        None,
+        ServeOptions::default(),
         Some(Box::new(on_hub_init)),
     )
     .await
@@ -119,11 +167,10 @@ async fn start_with_options(
     listener: tokio::net::TcpListener,
     origin: &str,
     _default_apps_dir: Option<std::path::PathBuf>,
-    public_site: Option<crate::StaticSiteConfig>,
-    blob_backend: Option<std::sync::Arc<dyn homestead_core::BlobBackend>>,
+    options: ServeOptions,
     on_hub_init: Option<HubInitHook>,
 ) -> Result<Running, String> {
-    let store = match blob_backend {
+    let store = match options.blob_backend {
         Some(backend) => Store::open_with_blob_backend(db, backend),
         None => Store::open(db),
     }
@@ -143,8 +190,11 @@ async fn start_with_options(
         },
     )
     .map_err(|e| e.to_string())?;
-    let has_public_site = public_site.is_some();
-    if let Some(site) = public_site {
+    if !options.cors_origins.is_empty() {
+        hub.set_cors_origins(options.cors_origins)?;
+    }
+    let has_public_site = options.public_site.is_some();
+    if let Some(site) = options.public_site {
         hub.set_public_site(Some(site));
     }
     let addr = listener.local_addr().map_err(|e| e.to_string())?;

@@ -140,6 +140,66 @@ pub struct Hub {
     pub extensions: std::sync::Arc<crate::library::ExtensionRegistry>,
     public_site: std::sync::RwLock<Option<crate::static_site::StaticSiteConfig>>,
     blueprint_sites: std::sync::RwLock<HashMap<String, crate::static_site::StaticSiteConfig>>,
+    cors_origins: std::sync::RwLock<Vec<String>>,
+}
+
+/// Validates and normalizes a single CORS origin (`scheme://host[:port]`, no wildcard, path,
+/// query, fragment, or userinfo). Default ports (`:80` / `:443`) are stripped for canonical matching.
+pub fn parse_cors_origin(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("CORS origin must not be empty".into());
+    }
+    if trimmed == "*" || trimmed.contains('*') {
+        return Err(
+            "wildcard '*' is not permitted in CORS origins; specify explicit origins like https://app.example.com"
+                .into(),
+        );
+    }
+    let parsed = Url::parse(trimmed)
+        .map_err(|e| format!("invalid CORS origin \"{trimmed}\": {e}"))?;
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return Err(format!(
+            "invalid CORS origin \"{trimmed}\": scheme must be http or https"
+        ));
+    }
+    if parsed.host_str().is_none() {
+        return Err(format!("invalid CORS origin \"{trimmed}\": missing host"));
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err(format!(
+            "invalid CORS origin \"{trimmed}\": credentials are not allowed in an origin"
+        ));
+    }
+    if !(parsed.path().is_empty() || parsed.path() == "/")
+        || parsed.query().is_some()
+        || parsed.fragment().is_some()
+    {
+        return Err(format!(
+            "invalid CORS origin \"{trimmed}\": must not include a path, query, or fragment"
+        ));
+    }
+    let canonical = parsed.origin().ascii_serialization();
+    if canonical == "null" {
+        return Err(format!("invalid CORS origin \"{trimmed}\""));
+    }
+    Ok(canonical)
+}
+
+/// Parses a comma-separated list of explicit CORS origins, deduplicating in order.
+pub fn parse_cors_origins(raw: &str) -> Result<Vec<String>, String> {
+    let mut out = Vec::new();
+    for part in raw.split(',') {
+        let trimmed = part.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let norm = parse_cors_origin(trimmed)?;
+        if !out.contains(&norm) {
+            out.push(norm);
+        }
+    }
+    Ok(out)
 }
 
 impl Hub {
@@ -206,6 +266,7 @@ impl Hub {
             extensions: std::sync::Arc::new(crate::library::ExtensionRegistry::default()),
             public_site: std::sync::RwLock::new(None),
             blueprint_sites: std::sync::RwLock::new(HashMap::new()),
+            cors_origins: std::sync::RwLock::new(Vec::new()),
         };
         crate::blueprints_api::restore_blueprint_sites(&hub);
         Ok(hub)
@@ -254,6 +315,36 @@ impl Hub {
             .keys()
             .cloned()
             .collect()
+    }
+
+    /// Configures explicit Bearer-only CORS origins (e.g. from `--cors-origins` / `HOMESTEAD_CORS_ORIGINS`).
+    pub fn set_cors_origins(&self, origins: Vec<String>) -> Result<(), String> {
+        let mut normalized = Vec::with_capacity(origins.len());
+        for raw in origins {
+            let norm = parse_cors_origin(&raw)?;
+            if !normalized.contains(&norm) {
+                normalized.push(norm);
+            }
+        }
+        *self.cors_origins.write().expect("cors_origins lock") = normalized;
+        Ok(())
+    }
+
+    /// Returns the configured explicit CORS origins allowlist.
+    pub fn cors_origins(&self) -> Vec<String> {
+        self.cors_origins
+            .read()
+            .expect("cors_origins lock")
+            .clone()
+    }
+
+    /// Returns `true` if `canonical_origin` matches an explicitly configured CORS origin.
+    pub fn is_cors_origin_allowed(&self, canonical_origin: &str) -> bool {
+        self.cors_origins
+            .read()
+            .expect("cors_origins lock")
+            .iter()
+            .any(|o| o == canonical_origin)
     }
 
     /// Subscribes to real-time `changes.seq` notifications emitted on every committed write.
