@@ -6,60 +6,60 @@ import CompareLayout from '../../components/CompareLayout.astro';
   title="Human-in-the-Loop MCP Server for Safe Agent Writes | Homestead"
   description="Give Claude Code, Cursor, and custom AI agents a self-hosted MCP backend with tri-state CEL policies, 202 Accepted approval proposals, field redaction, and SSE wakeup."
   headline="A human-in-the-loop MCP server built into your backend."
-  lead="Most MCP servers either lock agents into read-only mode or hand them full write access with a prayer. Homestead enforces tri-state approval policies on every MCP tool call, stages diffs for review, and wakes your agent over SSE the instant a human decides."
-  alternativeName="DIY MCP Wrapper"
+  lead="Most MCP servers either lock agents into read-only mode or grant unrestricted write access. Homestead enforces tri-state approval policies on every MCP tool call, stages diffs for review, and wakes your agent over SSE when a human decides."
+  alternativeName="DIY MCP wrapper"
   summaryPoints={[
-    'Bypass-proof actor.is_agent enforcement across /mcp, REST, and SSE streams',
-    'Automatic AEP-151 Operations (202 Accepted) with zero-polling MCP resource wakeup',
-    'recheck_on_approval hooks re-validate policy ceilings right before an approved write commits',
+    'Server-verified actor.is_agent enforcement across /mcp, REST, and SSE streams',
+    'Automatic AEP-151 Operations (202 Accepted) with MCP SSE resource wakeups',
+    'recheck_on_approval hooks re-validate policy ceilings before an approved write commits',
   ]}
   rows={[
     {
-      capability: 'Tool Exposure',
-      homestead: '36 built-in permission-filtered tools (CRUD, hybrid search, blobs, links, blueprints, revisions) plus every Custom Action (action_*) over /mcp.',
-      alternative: 'Hand-written MCP tool schemas that drift every time your database schema changes.',
+      capability: 'Tool exposure',
+      homestead: '36 built-in permission-filtered tools (CRUD, hybrid search, blobs, links, blueprints, revisions) plus every Custom Action (action_*) on /mcp.',
+      alternative: 'Hand-written MCP tool schemas that drift whenever your database schema changes.',
     },
     {
-      capability: 'Approval & Revision Workflow',
-      homestead: 'Declarative require_proposal & policy.approve CEL rules stage diffs in Console, CLI, Slack, and macOS—with request-changes revisions and 1-click undo.',
+      capability: 'Approval and revision workflow',
+      homestead: 'Declarative require_proposal and policy.approve CEL rules stage diffs in the Admin Console, CLI, Slack, and macOS. Reviewers can request revisions or undo in one click.',
       alternative: 'Custom staging tables, Slack approval bots, and ad-hoc state machines per tool.',
     },
     {
-      capability: 'Waiting for Decisions',
+      capability: 'Waiting for decisions',
       homestead: 'Pending operations auto-subscribe the MCP session to homestead://operations/{id} and push notifications/resources/updated over SSE.',
-      alternative: 'Agents loop on sleep/poll tool calls, wasting context window and tokens.',
+      alternative: 'Agents loop on sleep and poll tool calls, spending context window and tokens.',
     },
     {
-      capability: 'Auth, Guardrails & Kill Switch',
-      homestead: 'OAuth 2.1 (PKCE + RFC 9728/8414/7591), RFC 8628 device flow, CEL token attenuation, per-agent rate limits, and a live emergency kill switch.',
-      alternative: 'Static bearer tokens with overly broad database credentials and no live circuit breakers.',
+      capability: 'Auth, guardrails, and kill switch',
+      homestead: 'OAuth 2.1 (PKCE and RFC 9728, 8414, 7591), RFC 8628 device flow, CEL token attenuation, per-agent rate limits, and a live emergency kill switch.',
+      alternative: 'Static bearer tokens with broad database credentials and no live circuit breakers.',
     },
     {
-      capability: 'Sensitive Field Protection',
-      homestead: 'Per-field CEL read rules redact internal notes, tokens, and PII automatically before responses reach the model.',
-      alternative: 'Manual DTO filtering in every endpoint; easy to leak fields via filter queries or streams.',
+      capability: 'Sensitive field protection',
+      homestead: 'Per-field CEL read rules redact internal notes, tokens, and PII before responses reach the model.',
+      alternative: 'Manual DTO filtering in every endpoint, which risks leaking fields through filter queries or streams.',
     },
     {
-      capability: 'Post-Approval Side Effects',
-      homestead: 'Transactional outbox triggers outbound Pull Workers or zero-worker AI hooks with invocation_id deduplication and automatic retries.',
-      alternative: 'Fragile fire-and-forget webhooks that double-charge or silently drop on transient 503 errors.',
+      capability: 'Post-approval side effects',
+      homestead: 'Transactional outbox triggers outbound Pull Workers or zero-worker AI hooks with invocation_id deduplication and retries.',
+      alternative: 'Fire-and-forget webhooks that double-charge or drop work on transient 503 errors.',
     },
   ]}
   chooseHomestead={[
-    'You want Claude Code, Cursor, ChatGPT, or Gemini operating on real structured business data safely.',
-    'You need verifiable proof of who proposed a change, who approved it, revision history, and 1-click rollback.',
-    'You want approvals and kill switches built into the database layer so an agent cannot bypass rules via REST.',
+    'You want Claude Code, Cursor, ChatGPT, or Gemini operating safely on structured business data.',
+    'You need verifiable records of who proposed a change, who approved it, revision history, and one-click rollback.',
+    'You want approvals and kill switches enforced at the database layer so agents cannot bypass rules through REST.',
   ]}
   chooseAlternative={[
-    'Your MCP server only wraps a single stateless third-party read API with no persistent state or mutations.',
-    'You already maintain a dedicated approval orchestration platform and only need a thin protocol adapter.',
+    'Your MCP server wraps a single stateless third-party read API with no persistent state or mutations.',
+    'You already run a dedicated approval orchestration platform and only need a thin protocol adapter.',
   ]}
   codeTitle="examples/expense-approval-agent"
   codeBadge="Runnable 60s demo"
   codeSnippet={`# 1. Install Homestead (or use curl -fsSL https://myhomestead.dev/install.sh | sh)
 brew install myhomestead/tap/homestead
 
-# 2. Boot the Blueprint interactively — or run the 60s automated walkthrough
+# 2. Boot the Blueprint interactively, or run the 60s automated walkthrough
 homestead up examples/expense-approval-agent --open
 node examples/expense-approval-agent/demo.mjs
 
@@ -68,10 +68,10 @@ node examples/expense-approval-agent/demo.mjs
 # - $18 coffee categorized immediately (200 OK)
 # - $1,850 laptop held as Proposal (202 Accepted)
 # - Agent self-approval denied (403 Forbidden)
-# - Human approval -> recheck_on_approval -> deduplicated payout`}
+# - Human approval, recheck_on_approval, and deduplicated payout`}
   relatedLinks={[
     { href: '/compare/pocketbase/', label: 'Homestead vs. PocketBase for AI agents' },
     { href: '/compare/supabase/', label: 'Homestead vs. Supabase for AI agents' },
-    { href: '/docs/agents/', label: 'Read the AI Agents & MCP guide' },
+    { href: '/docs/agents/', label: 'Read the AI agents and MCP guide' },
   ]}
 />

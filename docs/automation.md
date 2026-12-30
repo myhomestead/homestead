@@ -1,42 +1,42 @@
-# Hooks, Actions & Schedules
+# Hooks, actions, and schedules
 
-Homestead lets you attach validation, enrichment, side effects, typed domain endpoints, and recurring cron jobs directly to your collections—**without an embedded JavaScript VM** and with durable transactional guarantees.
+Homestead runs validation, enrichment, side effects, typed domain endpoints, and cron jobs without an embedded JavaScript VM.
 
-Everything shares one unified automation runtime configurable in `homestead.yaml`, the Console **Hooks & Actions** (`#/automation`) view, CLI, or REST API:
+All three automation types share one runtime that you configure in `homestead.yaml`, **Hooks & Actions** (`#/automation`), the CLI, or REST:
 
-| Primitive | Path | What It Does |
+| Type | Path | Purpose |
 | --- | --- | --- |
-| **Lifecycle Hooks** | `hooks/{id}` | Runs synchronously before writes (`before_*`) or asynchronously after commits (`after_*`) and proposal events (`after_proposal_*`). |
-| **Custom Actions** | `actions/{id}` | Exposes typed domain verbs (`POST /v1/invoices/{id}:void`) across REST, OpenAPI 3.1, SDK, CLI, and MCP (`action_*`). |
-| **Proactive Schedules** | `schedules/{id}` | Runs cron-scheduled automations against an Action, Pull Worker, HTTP webhook, or built-in AI prompt. |
+| Lifecycle hooks | `hooks/{id}` | Run synchronously before writes (`before_*`) or asynchronously after commits (`after_*`) and proposal events (`after_proposal_*`). |
+| Custom Actions | `actions/{id}` | Expose typed domain endpoints (`POST /v1/invoices/{id}:void`) across REST, OpenAPI 3.1, SDK, CLI, and MCP (`action_*`). |
+| Proactive schedules | `schedules/{id}` | Run cron-scheduled jobs against a Custom Action, Pull Worker, HTTP webhook, or built-in AI prompt. |
 
 ---
 
-## 1. Choose an Execution Transport
+## Choose an execution transport
 
-Every hook, action, or schedule runs on one of three transports (plus in-process Rust traits if [embedding Homestead in Rust](rust-library.md)):
+Every hook, action, or schedule uses one of three transports. If you embed Homestead in Rust, you can also register in-process traits through [Embedding Homestead in Rust](rust-library.md).
 
-| Transport | Best For | Infrastructure Required |
+| Transport | Best fit | Infrastructure required |
 | --- | --- | --- |
-| **Built-in AI (`ai`)** | Categorizing records, extracting fields, summarizing reports, or drafting human-reviewed proposals with zero worker code. | **None** — uses Homestead's [Brokered AI](ai.md) (Ollama, LM Studio, or cloud). |
-| **Pull Worker (`pull`)** | Custom code in TypeScript, Python, Go, or Rust on your laptop, VPS, or private network. | Outbound long-poll (`hbw_` token) — **no public port or tunnel**. See [Pull Workers & Webhooks](workers.md). |
-| **Direct HTTP (`http`)** | Serverless/edge webhooks (Cloudflare Workers, Lambda, internal APIs) with HMAC-SHA256 signing. | HTTPS endpoint reachable from Homestead. See [Pull Workers & Webhooks](workers.md). |
+| Built-in AI (`ai`) | Categorizing records, extracting fields, summarizing data, or drafting human-reviewed proposals without worker code. | None. Uses Homestead's [Brokered AI](ai.md) (Ollama, LM Studio, or cloud). |
+| Pull Worker (`pull`) | Custom code in TypeScript, Python, Go, or Rust on a laptop, VPS, or private network. | Outbound long-poll with an `hbw_` token and no open ports. See [Pull Workers and webhooks](workers.md). |
+| Direct HTTP (`http`) | Serverless webhooks (Cloudflare Workers, AWS Lambda, internal APIs) with HMAC-SHA256 signing. | HTTPS endpoint reachable from Homestead. See [Pull Workers and webhooks](workers.md). |
 
 ---
 
-## 2. Lifecycle Hooks (`before_*`, `after_*`, Proposal Hooks)
+## Lifecycle hooks (`before_*`, `after_*`, and proposal hooks)
 
-### Supported Events
+### Supported events
 
-| Event | Execution | What It Can Do |
+| Event | Timing | What it can do |
 | --- | --- | --- |
-| `before_create`, `before_update`, `before_delete` | Synchronous (ordered by `priority ASC, id ASC`, outside the SQLite write lock) | Return `allow`, `mutate` (merge patch into `next` + re-validate schema), `reject` (RFC 9457 error), or `require_proposal` (escalate to Review Inbox). |
-| `after_create`, `after_update`, `after_delete` | Asynchronous (atomic transactional outbox) | Trigger payouts, send emails/Slack alerts, sync external APIs, or run AI enrichment. Supports `collection: "*"` for global audit hooks. |
-| `after_proposal_create`, `after_proposal_decide` | Asynchronous (atomic transactional outbox) | React whenever an agent opens a proposal or a human approves, rejects, or requests changes. |
+| `before_create`, `before_update`, `before_delete` | Synchronous (ordered by `priority ASC, id ASC`, outside the SQLite write lock) | Return `allow`, `mutate` (merge patch into `next` and re-validate schema), `reject` (RFC 9457 error), or `require_proposal` (requires `can_require_proposal: true`). |
+| `after_create`, `after_update`, `after_delete` | Asynchronous (atomic transactional outbox) | Trigger payouts, send email or Slack messages, sync external APIs, or run AI enrichment. Use `collection: "*"` for global audit hooks. |
+| `after_proposal_create`, `after_proposal_decide` | Asynchronous (atomic transactional outbox) | Notify external systems when an agent opens a Proposal or when a human decides on it. |
 
-### Zero-Worker AI Hook Example
+### Zero-worker AI hook example
 
-Auto-categorize incoming expenses on creation using a structured JSON Schema—zero external worker code needed:
+Auto-categorize incoming expenses on creation using structured JSON output with no worker process:
 
 <!-- tabs:start -->
 #### `homestead.yaml`
@@ -70,28 +70,28 @@ homestead hook create \
 ```
 <!-- tabs:end -->
 
-### Built-In AI Handler Modes (`ai.mode`)
+### Built-in AI handler modes (`ai.mode`)
 
-- **`output`** — Return or log the generated text/JSON (default for actions and `after_*` hooks).
-- **`mutate`** — Apply the model's structured JSON output as a merge patch to `next` (for `before_*` hooks).
-- **`propose`** — Automatically stage a human-reviewed **Proposal** in `target_collection` (ideal for proactive AI hooks and cron schedules that draft work for humans).
-- **`record_create`** — Insert a new record into `target_collection` directly.
+- `output` returns or logs generated text or JSON (default for actions and `after_*` hooks).
+- `mutate` merges structured JSON output into `next` on `before_*` hooks.
+- `propose` stages a human-reviewed Proposal in `target_collection`.
+- `record_create` inserts a new record directly into `target_collection`.
 
-Prompt templates support `{{path.to.field}}` interpolation against the invocation payload (`{{next.merchant}}`, `{{record.title}}`, `{{input.topic}}`), and `blob_fields` lets `vision` models inspect attached `blobs/{id}` PDFs and images by reference.
+Prompt templates interpolate payload paths with `{{path.to.field}}` (for example `{{next.merchant}}`, `{{record.title}}`, or `{{input.topic}}`). Set `blob_fields` so `vision` models inspect attached `blobs/{id}` PDFs and images by reference.
 
-### Proposals & `recheck_on_approval`
+### Proposals and `recheck_on_approval`
 
-1. `before_*` hooks run **before** creating a Proposal so reviewers see the enriched/normalized fields in the Review Inbox.
-2. When approved, Homestead checks `If-Match: base_etag`, commits the write, and atomically enqueues matching `after_*` hooks inside the **same SQLite transaction**.
-3. By default, `before_*` hooks do not re-run on approval. Set `recheck_on_approval: true` on a validator hook (such as a live spending-cap check) to force Homestead to re-run it right before committing an approved proposal.
+1. `before_*` hooks run before Homestead stages a Proposal, so reviewers see enriched fields in **Review Inbox**.
+2. On approval, Homestead checks `If-Match: base_etag`, commits the write, and enqueues matching `after_*` jobs in the same SQLite transaction.
+3. By default, `before_*` hooks do not run again on approval. Set `recheck_on_approval: true` on a validator hook (such as a spending-cap check) to re-run it right before commit.
 
 ---
 
-## 3. Typed Custom Actions (`actions/{id}`)
+## Typed Custom Actions (`actions/{id}`)
 
-Custom Actions let you define domain verbs with JSON Schema validation and CEL rules—automatically exposed across REST, OpenAPI 3.1, `@myhomestead/sdk`, CLI, and MCP:
+Custom Actions expose domain verbs with JSON Schema validation and CEL rules across REST, OpenAPI 3.1, `@myhomestead/sdk`, CLI, and MCP:
 
-| Scope | HTTP Endpoint | MCP Tool Name |
+| Scope | HTTP endpoint | MCP tool name |
 | --- | --- | --- |
 | `collection` | `POST /v1/{collection}:{name}` | `action_<collection>_<name>` |
 | `record` | `POST /v1/{collection}/{id}:{name}` | `action_<collection>_<name>` |
@@ -134,14 +134,14 @@ const result = await hs.actions.invoke("expenses:summarize_month", {});
 ```
 <!-- tabs:end -->
 
-- **Tri-state approvals on actions:** Set `require_proposal_cel: "actor.is_agent"` on high-impact actions like `invoices/{id}:refund`. When an agent calls it, Homestead returns `202 Accepted` + an Operation and only runs the handler after a human approves.
-- **Sync vs. Async:** `execution_mode: "sync"` returns `200 OK` with `{ output }`; `execution_mode: "async"` returns `202 Accepted` + an AEP-151 Operation that completes when the handler finishes.
+- **Tri-state approvals on actions.** Set `require_proposal_cel: "actor.is_agent"` on high-impact actions such as `invoices/{id}:refund`. When an agent calls it, Homestead returns `202 Accepted` with an Operation and runs the handler only after human approval.
+- **Sync and async modes.** `execution_mode: "sync"` returns `200 OK` with `{ output }`. `execution_mode: "async"` returns `202 Accepted` with an AEP-151 Operation that completes when the handler finishes.
 
 ---
 
-## 4. Proactive Cron Schedules (`schedules/{id}`)
+## Proactive cron schedules (`schedules/{id}`)
 
-Run recurring jobs or proactive AI agents directly from Homestead—no external cron daemon or Celery beat required:
+Run recurring jobs and proactive AI agents inside Homestead with no external cron daemon:
 
 <!-- tabs:start -->
 #### `homestead.yaml`
@@ -169,29 +169,29 @@ homestead schedule create \
   --ai-target-collection digests \
   --ai-prompt "Draft a concise weekly summary of team expenses for Monday standup."
 
-# Inspect, test-fire, or pause schedules anytime
+# Inspect, trigger now, or pause schedules
 homestead schedule list
 homestead schedule trigger weekly-digest
 homestead schedule disable weekly-digest
 ```
 <!-- tabs:end -->
 
-Schedules can invoke a **Custom Action** (`action:`), a **Pull Worker** (`worker:`), an **HTTP endpoint** (`http_url:`), or a **built-in AI prompt** (`ai:`).
+Schedules can invoke a Custom Action (`action:`), a Pull Worker (`worker:`), an HTTP webhook (`http_url:`), or a built-in AI prompt (`ai:`).
 
 ---
 
-## 5. Least Privilege & Recursion Protection
+## Least privilege and loop protection
 
-- **Superuser-only configuration:** Agents (`actor.is_agent == true`) are unconditionally blocked (`403`) from creating or editing hooks, actions, schedules, or workers.
-- **Scoped invocation tokens (`hbi_`):** Choose `token_mode: "none"` (default for pure validators), `"scoped"` (strictly limited to `token_scopes`, never superuser), or `"delegated_actor"` (attenuated intersection of the triggering caller and `token_scopes`).
-- **Loop prevention:** Every `hbi_` token tracks `origin_hook` and `trigger_depth`. Hooks skip self-triggering by default (`allow_self_trigger: false`), and chains deeper than `max_trigger_depth` (default `5`) abort cleanly.
+- **Superuser-only configuration.** Agents (`actor.is_agent == true`) receive `403 Forbidden` if they try to manage hooks, actions, schedules, or workers.
+- **Scoped invocation tokens (`hbi_`).** Set `token_mode` to `"none"` (default for pure validators), `"scoped"` (limited to `token_scopes`, never superuser), or `"delegated_actor"` (intersection of the triggering actor and `token_scopes`).
+- **Recursion guard.** Every `hbi_` token tracks `origin_hook` and `trigger_depth`. Hooks skip self-triggering by default (`allow_self_trigger: false`), and chains deeper than `max_trigger_depth` (default `5`) abort.
 
 ---
 
-## Next Steps
+## Next steps
 
 <!-- cards:start -->
-- [Pull Workers & Webhooks](workers.md) — Run custom TypeScript, Python, Go, or Rust handlers with retries and HMAC verification.
-- [Brokered AI & OpenAI Proxy](ai.md) — Configure Ollama, LM Studio, or cloud models for zero-worker AI hooks.
-- [Embedding in Rust](rust-library.md) — Attach zero-network in-process hooks and actions via `Homestead::builder`.
+- [Pull Workers and webhooks](workers.md): Run custom TypeScript, Python, Go, or Rust handlers with retries and HMAC verification.
+- [Brokered AI and OpenAI proxy](ai.md): Configure Ollama, LM Studio, or cloud models for zero-worker AI hooks.
+- [Embedding Homestead in Rust](rust-library.md): Attach in-process Rust hooks and actions with `Homestead::builder`.
 <!-- cards:end -->

@@ -1,26 +1,26 @@
-# Pull Workers & Webhooks
+# Pull Workers and webhooks
 
-When a hook, Custom Action, or cron schedule needs custom code—calling Stripe, sending email, querying an internal database, or running Python ML—connect a **Pull Worker** (outbound long-poll, zero open ports) or a **Direct HTTP Webhook** (HMAC-SHA256 signed).
+When a hook, Custom Action, or cron schedule needs custom code (such as calling Stripe, sending email, or running Python ML), connect a Pull Worker or a Direct HTTP webhook.
 
-Both transports receive the exact same JSON envelope and share Homestead's transactional outbox, automatic retries, and dead-letter replay.
+Both transports receive the same JSON envelope and share Homestead's transactional outbox, exponential backoff retries, and dead-letter replay.
 
 ---
 
-## 1. Pull Workers (Zero Public Ports)
+## Run an outbound Pull Worker (no open ports)
 
-A **Pull Worker** connects *outbound* to Homestead over standard HTTP long-poll using a dedicated `hbw_` token. It works behind home NAT, corporate firewalls, Docker networks, or on a developer laptop—with zero ngrok tunnels or inbound firewall rules.
+A Pull Worker connects outbound to Homestead over HTTP long-poll using an `hbw_` token. It runs behind NAT, firewalls, Docker networks, or on a laptop with no inbound ports or tunnels.
 
 <!-- steps:start -->
-1. ### Create a Worker Identity
+1. ### Create a worker identity
 
    ```sh
-   # Prints a one-time hbw_ worker token — save it in your environment
+   # Prints a one-time hbw_ worker token. Save it in your environment.
    homestead worker create payout-worker --name "Payout Worker"
    ```
 
-   *(Or declare `workers: { payout-worker: { display_name: Payout Worker } }` in `homestead.yaml` and rotate/mint its token via `homestead worker rotate-token payout-worker`.)*
+   If you declare `workers: { payout-worker: { display_name: Payout Worker } }` in `homestead.yaml`, mint or rotate its token with `homestead worker rotate-token payout-worker`.
 
-2. ### Attach a Hook or Action to the Worker
+2. ### Attach a hook or action to the worker
 
    ```sh
    homestead hook create \
@@ -33,7 +33,7 @@ A **Pull Worker** connects *outbound* to Homestead over standard HTTP long-poll 
      --scopes "expenses:write,payouts:write"
    ```
 
-3. ### Run the Worker Process (`@myhomestead/sdk`)
+3. ### Start the worker process (`@myhomestead/sdk`)
 
    ```ts
    import { createClient, HomesteadError } from "@myhomestead/sdk";
@@ -44,8 +44,8 @@ A **Pull Worker** connects *outbound* to Homestead over standard HTTP long-poll 
      concurrency: 4,
    });
 
-   // Synchronous before_update validator (can allow, mutate, reject, or require_proposal)
-   // Note: set `can_require_proposal: true` on the hook if it may return `require_proposal`.
+   // Synchronous before_update validator (allow, mutate, reject, or require_proposal).
+   // Set can_require_proposal: true on the hook if it may return require_proposal.
    worker.beforeUpdate("expenses", async (ctx) => {
      if (ctx.next.amount > 10_000) {
        return {
@@ -58,9 +58,9 @@ A **Pull Worker** connects *outbound* to Homestead over standard HTTP long-poll 
      return { decision: "allow" };
    });
 
-   // Durable after_update side effect (automatically retried on error)
+   // Durable after_update handler (automatically retried on error)
    worker.afterUpdate("expenses", async (ctx) => {
-     // Pass immutable `ctx.invocation_id` as the record ID so retries never double-create
+     // Pass immutable ctx.invocation_id as the record ID so retries never double-create.
      try {
        await ctx.hs!.collection("payouts").create(
          {
@@ -89,25 +89,25 @@ A **Pull Worker** connects *outbound* to Homestead over standard HTTP long-poll 
    ```
 <!-- steps:end -->
 
-### Pull Worker Protocol for Any Language (Python, Go, Rust)
+### Pull Worker HTTP protocol for any language
 
-Because Pull Workers speak plain JSON over HTTP, you can write a worker in any language using four routes (authenticated with `Authorization: Bearer hbw_...`):
+Write a Pull Worker in Python, Go, Rust, or any other language using four JSON routes authenticated with `Authorization: Bearer hbw_...`:
 
 | Route | Purpose |
 | --- | --- |
 | `POST /v1/workers/{id}:poll` | Long-poll for leased invocations (`{ max_items, wait_ms, lease_seconds }`). |
-| `POST /v1/invocations/{id}:heartbeat` | Extend the lease (`{ lease_token, lease_seconds }`) during long jobs. |
-| `POST /v1/invocations/{id}:complete` | Report success (`{ lease_token, result }`). |
+| `POST /v1/invocations/{id}:heartbeat` | Extend the active lease (`{ lease_token, lease_seconds }`) during long jobs. |
+| `POST /v1/invocations/{id}:complete` | Report completion (`{ lease_token, result }`). |
 | `POST /v1/invocations/{id}:fail` | Report failure (`{ lease_token, error, retryable }`). |
 
 > [!TIP]
-> **Fast-fail for synchronous hooks:** If no Pull Worker is online for a `fail_closed` synchronous `before_*` hook, Homestead fails fast with `503 Service Unavailable` instead of blocking the client until `timeout_ms`. Check online status anytime with `homestead worker list`.
+> If no Pull Worker is online for a `fail_closed` synchronous `before_*` hook, Homestead returns `503 Service Unavailable` immediately instead of waiting for `timeout_ms`. Check online status with `homestead worker list`.
 
 ---
 
-## 2. Direct HTTP Webhooks (HMAC-SHA256 Signed)
+## Send signed HTTP webhooks
 
-For serverless endpoints (Cloudflare Workers, AWS Lambda, Vercel Functions, or internal microservices), attach a hook, action, or schedule with `--url` and `--secret`:
+For serverless endpoints (Cloudflare Workers, AWS Lambda, Vercel Functions, or internal services), attach a hook, action, or schedule with `--url` and `--secret`:
 
 ```sh
 homestead hook create \
@@ -118,14 +118,14 @@ homestead hook create \
   --secret "$WEBHOOK_SECRET"
 ```
 
-### Verifying Webhook Signatures
+### Verify webhook signatures
 
-Every HTTP delivery includes:
-- `X-Homestead-Invocation-Id`: immutable deduplication key (identical across retries)
-- `X-Homestead-Timestamp`: Unix epoch seconds
-- `X-Homestead-Signature`: `t=<ts>,v1=<hex hmac-sha256(secret, "{ts}.{raw_body}")>`
+Every HTTP delivery includes three headers:
+- `X-Homestead-Invocation-Id` carries the immutable deduplication key (unchanged across retries).
+- `X-Homestead-Timestamp` carries Unix epoch seconds.
+- `X-Homestead-Signature` carries `t=<ts>,v1=<hex hmac-sha256(secret, "{ts}.{raw_body}")>`.
 
-Verify the signature against the **raw request body** and reject stale timestamps (e.g. > 5 minutes old):
+Verify the signature against the raw request body and reject timestamps older than 5 minutes:
 
 ```ts
 import { createHmac, timingSafeEqual } from "node:crypto";
@@ -149,16 +149,15 @@ export function verifyHomesteadSignature(
 }
 ```
 
-### SSRF & Local Dev Rules
+### SSRF protection and local development
 
-- Direct HTTP URLs must use **`https://`** by default, and link-local cloud metadata IPs (`169.254.169.254`, etc.) are blocked.
-- For local webhook testing against `http://localhost:...`, start Homestead with `HOMESTEAD_ALLOW_LOCAL_HOOK_URLS=1`.
+Direct HTTP URLs must use `https://` by default, and link-local cloud metadata IPs (`169.254.169.254`) are blocked. To test webhooks against `http://localhost` during local development, start Homestead with `HOMESTEAD_ALLOW_LOCAL_HOOK_URLS=1`.
 
 ---
 
-## 3. Invocation Envelope, Retries & Dead-Letter Replay
+## Invocation envelope, retries, and dead-letter replay
 
-Both Pull Workers and HTTP webhooks receive the same JSON envelope:
+Both Pull Workers and HTTP webhooks receive the same JSON payload:
 
 ```json
 {
@@ -179,18 +178,18 @@ Both Pull Workers and HTTP webhooks receive the same JSON envelope:
 }
 ```
 
-### Idempotency & At-Least-Once Delivery
+### Idempotency and at-least-once delivery
 
-- Async hooks (`after_*`, `after_proposal_*`) are enqueued in the **same SQLite transaction** as the committed write—never lost on crash.
-- Failed attempts retry automatically with exponential backoff up to `max_attempts` (default `5` for hooks, `3` for actions/schedules) while preserving the **exact same `invocation_id`**.
-- Always pass `invocation_id` as your external idempotency key (Stripe `Idempotency-Key`, ledger unique key, etc.) so retries never duplicate side effects.
+- Homestead enqueues async hooks (`after_*` and `after_proposal_*`) in the same SQLite transaction as the committed write.
+- Failed attempts retry with exponential backoff up to `max_attempts` (default `5` for hooks, `3` for actions and schedules) with the same `invocation_id`.
+- Pass `invocation_id` as your external idempotency key (such as a Stripe `Idempotency-Key` or deterministic record ID) so retries never duplicate side effects.
 
-### Inspecting & Replaying Dead-Letter Invocations
+### Inspect and replay dead-letter invocations
 
-When a job exhausts `max_attempts`, it moves to `dead_letter` for inspection and manual replay:
+When an invocation exhausts `max_attempts`, Homestead marks it `dead_letter` for inspection and manual replay:
 
 ```sh
-# List failed / dead-letter invocations
+# List dead-letter invocations
 homestead invocation list --status dead_letter
 
 # Inspect full error details and payload
@@ -202,10 +201,10 @@ homestead invocation replay inv_8f3k2m
 
 ---
 
-## Next Steps
+## Next steps
 
 <!-- cards:start -->
-- [Hooks, Actions & Schedules](automation.md) — Configure `before_*`, `after_*`, Custom Actions, and cron schedules.
-- [Brokered AI & OpenAI Proxy](ai.md) — Call `ctx.hs.ai.*` inside Pull Workers without distributing raw LLM keys.
-- [Tutorial: Expense Approval Agent](tutorial.md) — See a complete retry-safe Pull Worker run live in 60 seconds.
+- [Hooks, actions, and schedules](automation.md): Configure `before_*`, `after_*`, Custom Actions, and cron schedules.
+- [Brokered AI and OpenAI proxy](ai.md): Call `ctx.hs.ai.*` inside Pull Workers without distributing LLM keys.
+- [Tutorial: Expense approval agent](tutorial.md): Watch a retry-safe Pull Worker run live in 60 seconds.
 <!-- cards:end -->

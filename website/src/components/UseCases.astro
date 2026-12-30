@@ -4,24 +4,24 @@ const examples = [
     domain: 'Finance',
     title: 'Expense approval',
     badge: '60s runnable demo',
-    desc: 'Categorize small receipts automatically, keep internal audit notes hidden from agents, route large purchases to Finance managers, and trigger a retry-safe payout worker on approval.',
+    desc: 'Categorize small receipts automatically, hide internal audit notes from agents, route large purchases to Finance managers, and trigger a retry-safe payout worker on approval.',
     href: '/docs/tutorial/',
-    linkLabel: 'Run the 60s walkthrough →',
+    linkLabel: 'Run the 60s walkthrough',
   },
   {
-    domain: 'Full-Stack App',
+    domain: 'Full-stack app',
     title: 'Single-command Blueprint',
     badge: 'homestead up',
-    desc: 'Ship a schema, CEL rules, seed data, and a static SPA frontend in one homestead.yaml file—with isolated admin/app cookies and a zero-config browser SDK.',
+    desc: 'Ship a schema, CEL rules, seed data, and a static frontend in one homestead.yaml file. Admin and app cookies stay isolated, and the browser SDK needs no configuration.',
     href: '/docs/blueprints/',
-    linkLabel: 'Read the Blueprints guide →',
+    linkLabel: 'Read the Blueprints guide',
   },
   {
-    domain: 'Proactive Ops',
-    title: 'Scheduled AI triage & digests',
-    desc: 'Run cron-scheduled AI summaries and triage hooks directly inside Homestead—drafting human-reviewed proposals with zero external worker infrastructure.',
+    domain: 'Proactive ops',
+    title: 'Scheduled AI triage and digests',
+    desc: 'Run cron-scheduled AI summaries and triage hooks inside Homestead. Draft human-reviewed proposals with no external worker servers.',
     href: '/docs/automation/',
-    linkLabel: 'See AI hooks & schedules →',
+    linkLabel: 'Read the hooks and schedules guide',
   },
 ];
 
@@ -33,7 +33,7 @@ const installTabs = [
   },
   {
     id: 'shell',
-    label: 'macOS / Linux',
+    label: 'macOS and Linux',
     cmd: 'curl -fsSL https://myhomestead.dev/install.sh | sh && homestead serve --open',
   },
   {
@@ -54,7 +54,7 @@ const installTabs = [
     <div class="section-head-left">
       <h2 class="section-title">Built for real workflows.</h2>
       <p class="section-lead">
-        Store your app's data in SQLite and let agents handle routine work while humans review high-stakes actions in Console, CLI, Slack, or macOS.
+        Store app data in SQLite. Let agents handle routine work while humans review high-stakes actions in the Admin Console, CLI, Slack, or macOS.
       </p>
     </div>
 

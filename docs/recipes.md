@@ -1,12 +1,12 @@
-# Recipes & Cookbook
+# Recipes and cookbook
 
-Five complete, copy-pasteable patterns combining `homestead.yaml`, Permissions v2 CEL, Brokered AI, and `@myhomestead/sdk`. Drop any YAML snippet into `homestead.yaml` and run `homestead dev --open`.
+Five complete patterns combining `homestead.yaml`, Permissions v2 CEL, brokered AI, and `@myhomestead/sdk`. Save any YAML example to `homestead.yaml` and run `homestead dev --open`.
 
 ---
 
-## 1. Multi-Tenant SaaS Workspace
+## Multi-tenant SaaS workspace
 
-Isolate customer workspaces with `groups/{tenant}`. Workspace members can approve AI proposals on their own tenant's records, while users never see records owned by another tenant.
+Isolate customer workspaces with `groups/{tenant}`. Workspace members can approve AI proposals on their own tenant's records, and users never see records owned by another tenant.
 
 ```yaml
 api_version: homestead/v1
@@ -27,7 +27,7 @@ collections:
       - { name: status, kind: enum, values: [active, archived], default: active }
       - { name: internal_billing_code, kind: string }
     policy:
-      # Only members of the owning group (e.g. owner: "groups/acme") can read/write
+      # Only members of the owning group (for example, owner: "groups/acme") can read or write
       default_posture: owner_and_grants
       delete:
         require_proposal: "actor.is_agent"
@@ -52,9 +52,9 @@ await hs.collection("projects").create({
 
 ---
 
-## 2. In-App React Agent Approval Queue (`canDecide: true`)
+## In-app React agent approval queue (`canDecide: true`)
 
-Embed a live "Pending My Approval" inbox directly in your own frontend. Team managers can review, request changes on, or approve agent proposals without Admin Console access.
+Embed a live approval inbox in your own frontend. Team managers can review, request changes on, or approve agent proposals without Admin Console access.
 
 ```tsx
 import { useEffect, useState } from "react";
@@ -110,9 +110,9 @@ export function ApprovalQueue() {
 
 ---
 
-## 3. Receipt Upload & Zero-Worker Vision OCR Pipeline
+## Receipt upload and zero-worker vision OCR pipeline
 
-Upload a receipt image or PDF as a `blobs/{id}` and attach it to an `expenses` record. A zero-worker AI `before_create` hook extracts the merchant, total, and category via the `vision` tier—no separate OCR service required.
+Upload a receipt image or PDF as a `blobs/{id}` and attach it to an `expenses` record. A zero-worker AI `before_create` hook extracts the merchant, total, and category using the `vision` tier with no external OCR service.
 
 ```yaml
 api_version: homestead/v1
@@ -152,20 +152,20 @@ hooks:
 ```ts
 const blob = await hs.blobs.upload(receiptFile);
 const expense = await hs.collection("expenses").create({ receipt: blob.path });
-// `expense.merchant`, `expense.amount`, and `expense.category` are already populated!
+// `expense.merchant`, `expense.amount`, and `expense.category` are already populated
 ```
 
 ---
 
-## 4. Public Blog with Private Drafts & Moderated Waitlist
+## Public blog with private drafts and moderated waitlist
 
-Host your frontend directly from Homestead (`--public-dir ./dist`). Anonymous visitors can read published posts and submit waitlist signups, while unpublished drafts and internal editor notes stay authenticated.
+Host your frontend from Homestead with `--public-dir ./dist`. Anonymous visitors can read published posts and submit waitlist signups, while unpublished drafts and internal editor notes require authentication.
 
 ```yaml
 api_version: homestead/v1
 blueprint:
   id: public-blog
-  name: Public Blog & Waitlist
+  name: Public Blog and Waitlist
 
 site:
   dir: ./dist
@@ -201,7 +201,7 @@ collections:
 
 ---
 
-## 5. Nightly Proactive AI Digest (Propose-Only Cron Schedule)
+## Nightly AI digest (propose-only cron schedule)
 
 Schedule a built-in AI job every weekday morning to summarize open work. Setting `mode: propose` stages each digest in the Review Inbox so nothing publishes before a human clicks **Approve**.
 
@@ -209,7 +209,7 @@ Schedule a built-in AI job every weekday morning to summarize open work. Setting
 api_version: homestead/v1
 blueprint:
   id: daily-digest
-  name: Proactive AI Digest
+  name: AI Digest
 
 collections:
   digests:
@@ -239,7 +239,7 @@ schedules:
           highlights: { type: array, items: { type: string } }
 ```
 
-Test-fire the schedule immediately without waiting for 08:00 UTC:
+Trigger the schedule right away without waiting for 08:00 UTC:
 
 ```sh
 homestead schedule trigger morning-briefing

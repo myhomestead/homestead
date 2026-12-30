@@ -1,15 +1,15 @@
-# CLI & `homestead.yaml` Reference
+# CLI and `homestead.yaml` reference
 
-Complete command reference for the `homestead` binary and the declarative `homestead.yaml` (`api_version: homestead/v1`) Blueprint schema.
+Command reference for the `homestead` binary and the declarative `homestead.yaml` (`api_version: homestead/v1`) Blueprint schema.
 
 ---
 
-## 1. CLI Commands
+## CLI commands
 
-### Server, Dev & Blueprints
+### Server, dev, and Blueprints
 
 ```sh
-# Production / standalone server
+# Production or standalone server
 homestead serve [--dir <path>] [--db <path>] [--listen <addr>] [--origin <url>] \
   [--port <n>] [--public-dir <dir>] [--no-spa-fallback] [--open]
 
@@ -32,7 +32,7 @@ homestead blueprint detach <id> <resource>
 homestead blueprint remove <id> [--prune] [--force-delete-data]
 ```
 
-### Superusers, Login & MCP
+### Superusers, login, and MCP
 
 ```sh
 homestead superuser create --email <email> --password <pw> [--name <name>] [--dir <path>] [--db <path>]
@@ -46,7 +46,7 @@ homestead status [--json]
 homestead mcp
 ```
 
-### Collections, Queries, Search & Codegen
+### Collections, queries, search, and codegen
 
 ```sh
 homestead collections [--json]
@@ -64,7 +64,7 @@ homestead openapi [--out <file>]
 homestead context [--out <file>]
 ```
 
-### Permissions, Tokens, Proposals & Guardrails
+### Permissions, tokens, proposals, and guardrails
 
 ```sh
 homestead explain --verb <read|create|update|extend|delete> --resource <path> [--actor <actor>] [--input <json>] [--json]
@@ -86,7 +86,7 @@ homestead guardrails limits <app-id> [--max-writes-per-hour <n>] [--max-deletes-
   [--on-limit <deny|require_proposal>] [--json]
 ```
 
-### Workers, Hooks, Actions, Schedules, Invocations & Backups
+### Workers, hooks, actions, schedules, invocations, and backups
 
 ```sh
 homestead worker create [<id>] [--name <display_name>] [--description <text>]
@@ -126,61 +126,61 @@ homestead --version
 
 ---
 
-## 2. Environment Variables
+## Environment variables
 
-| Variable | Used By | Description |
+| Variable | Used by | Description |
 | --- | --- | --- |
-| `HOMESTEAD_DIR` | `serve`, `superuser` | Overrides default data root (`~/homestead`). |
-| `HOMESTEAD_CONFIG_DIR` | CLI | Overrides CLI login config directory. |
-| `HOMESTEAD_SUPERUSER_EMAIL` | `serve` | Headless bootstrap: idempotently creates/updates superuser on start (requires password). |
+| `HOMESTEAD_DIR` | `serve`, `superuser` | Overrides the default data root (`~/homestead`). |
+| `HOMESTEAD_CONFIG_DIR` | CLI | Overrides the CLI login config directory. |
+| `HOMESTEAD_SUPERUSER_EMAIL` | `serve` | Headless bootstrap: creates or updates the superuser on start when paired with a password. |
 | `HOMESTEAD_SUPERUSER_PASSWORD` | `serve` | Password paired with `HOMESTEAD_SUPERUSER_EMAIL` (never logged). |
-| `HOMESTEAD_ALLOW_LOCAL_HOOK_URLS` | `serve` | Set to `1` in local dev to allow `http://localhost` direct webhook URLs. |
-| `HOMESTEAD_DISABLE_LOCAL_OCR` | `serve` | Disable local OCR preprocessing on uploaded blobs. |
+| `HOMESTEAD_ALLOW_LOCAL_HOOK_URLS` | `serve` | Set to `1` in local development to allow `http://localhost` direct webhook URLs. |
+| `HOMESTEAD_DISABLE_LOCAL_OCR` | `serve` | Disables local OCR preprocessing on uploaded blobs. |
 
 ---
 
-## 3. `homestead.yaml` Schema
+## `homestead.yaml` schema
 
-Manifests use `api_version: homestead/v1` and reject unknown fields (`deny_unknown_fields`). Only `blueprint.id` is required; all resource maps are optional.
+Manifests use `api_version: homestead/v1` and reject unknown fields (`deny_unknown_fields`). Only `blueprint.id` is required, and all resource maps are optional.
 
-### Top-Level Structure
+### Top-level structure
 
 | Key | Type | Description |
 | --- | --- | --- |
 | `api_version` | `string` | `"homestead/v1"` (default). |
-| `blueprint` | `object` | Required: `id`; optional: `name`, `version`, `description`, `license`. |
+| `blueprint` | `object` | Required `id`, plus optional `name`, `version`, `description`, and `license`. |
 | `site` | `object` | `{ dir, mount?: "app" \| "root", spa_fallback?: true }`. |
 | `groups` | `map<id, Group>` | `{ display_name?, description? }`. |
 | `collections` | `map<name, Collection>` | `{ parent?, type_name?, prefix?, description?, fields: Field[], policy?: CollectionPolicy }`. |
-| `agents` | `map<id, Agent>` | `{ display_name?, kind?: "agent" \| "app" (default "agent"), scopes: string[], groups?: string[] (bare IDs like "acme" or "groups/acme"), cel_constraint?, ai_policy?: { local_only?, daily_call_limit?, daily_token_limit? }, write_limits?: { max_writes_per_hour?, max_deletes_per_day?, on_limit?: "require_proposal" \| "deny" } }`. Retrieve/rotate tokens in Console **API Tokens** (`#/tokens`). |
-| `workers` | `map<id, Worker>` | `{ display_name?, description? }`. Rotate/mint `hbw_` tokens with `homestead worker rotate-token <id>`. |
+| `agents` | `map<id, Agent>` | `{ display_name?, kind?: "agent" \| "app" (default "agent"), scopes: string[], groups?: string[] (bare IDs like "acme" or "groups/acme"), cel_constraint?, ai_policy?: { local_only?, daily_call_limit?, daily_token_limit? }, write_limits?: { max_writes_per_hour?, max_deletes_per_day?, on_limit?: "require_proposal" \| "deny" } }`. Retrieve or rotate tokens in Admin Console **API Tokens** (`#/tokens`). |
+| `workers` | `map<id, Worker>` | `{ display_name?, description? }`. Mint or rotate `hbw_` tokens with `homestead worker rotate-token <id>`. |
 | `hooks` | `map<id, Hook>` | `{ collection, event, display_name?, description?, priority?: 100, enabled?: true, filter_cel?, worker? \| http_url? \| ai?, http_secret?, http_headers?, timeout_ms?, failure_policy?: "fail_closed" \| "fail_open" (default "fail_closed"), max_attempts?: 5, recheck_on_approval?: false, token_mode?: "none" \| "scoped" \| "delegated_actor", token_scopes?, allow_self_trigger?: false, mutates_fields?: string[] (allowlist of fields a before_* hook may mutate), can_require_proposal?: false (set true to let a before_* hook return require_proposal) }`. |
 | `actions` | `map<id, Action>` | `{ name, scope: "collection" \| "record" \| "global", collection?, display_name?, description?, enabled?: true, execution_mode?: "sync" \| "async", input_schema?, output_schema?, worker? \| http_url? \| ai?, http_secret?, http_headers?, timeout_ms?, max_attempts?: 3, allow_cel?, require_proposal_cel?, expose_mcp?: true, token_mode?, token_scopes? }`. |
 | `schedules` | `map<id, Schedule>` | `{ cron (or cron_expr), timezone?: "UTC", display_name?, description?, enabled?: true, action? \| worker? \| http_url? \| ai?, http_secret?, http_headers?, input?, timeout_ms?, max_attempts?: 3, token_mode?: "scoped", token_scopes? }`. |
 | `mcp_prompts` | `map<name, Prompt>` | `{ description?, arguments?: [{ name, description?, required? }], template }`. |
-| `seed` | `map<collection, Record[]>` | Idempotent seed records (created only if explicit `id` is absent). |
+| `seed` | `map<collection, Record[]>` | Idempotent seed records created only when their explicit `id` does not exist. |
 
-### `Field` Schema
+### `Field` schema
 
 ```yaml
 - name: amount
   kind: number          # string | enum | number | integer | bool | timestamp | money | reference | array | object
   required: true        # default: false
   description: "..."
-  searchable: true      # optional (set false to exclude from FTS5/semantic index)
+  searchable: true      # optional (set false to exclude from FTS5 and semantic index)
   default: 0            # static default on create
-  default_now: false    # string/timestamp only: stamps UTC RFC 3339 on create
+  default_now: false    # string or timestamp only: stamps UTC RFC 3339 on create
   immutable: false      # once non-null, cannot be changed on PATCH
   # Kind-specific constraints:
   # string:    min_length, max_length, pattern
   # enum:      values: [...]
-  # number/integer: minimum, maximum, exclusive_minimum, exclusive_maximum, multiple_of
+  # number or integer: minimum, maximum, exclusive_minimum, exclusive_maximum, multiple_of
   # reference: collection: "<name>"
   # array:     of: { kind: ... }, min_items, max_items, unique_items
   # object:    fields: [ ... ]
 ```
 
-### `ai:` Handler Block (Hooks, Actions & Schedules)
+### `ai:` handler block (hooks, actions, and schedules)
 
 ```yaml
 ai:
