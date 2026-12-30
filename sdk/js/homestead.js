@@ -3377,6 +3377,11 @@ function buildClientCore({
     requestPasswordReset: (input = {}) => request("POST", "auth:requestPasswordReset", input || {}),
     confirmPasswordReset: (input = {}) => request("POST", "auth:confirmPasswordReset", input || {}),
     createInvite: (input = {}) => request("POST", "auth:createInvite", input || {}),
+    listInvites: async () => {
+      const res = await request("GET", "auth/invites");
+      return res && Array.isArray(res.results) ? res.results : [];
+    },
+    revokeInvite: (id) => request("DELETE", `auth/invites/${encodeURIComponent(id)}`),
     getSettings: () => request("GET", "auth/settings"),
     updateSettings: (patch = {}) => request("PATCH", "auth/settings", patch || {}),
     listSuperusers: async () => {

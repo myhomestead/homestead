@@ -272,26 +272,94 @@ pub async fn confirm_password_reset(
     ok_json(json!({ "reset": true }))
 }
 
-/// `POST /v1/auth:createInvite` — Superuser mints a `user_invite` token for `invite_only` sign-up.
+/// `POST /v1/auth:createInvite` — Superuser, `groups/admins`, or delegated group manager
+/// mints a `user_invite` token for `invite_only` sign-up (optionally bound to email & initial groups).
 pub async fn create_invite(
     State(hub): State<AppState>,
     Auth(who): Auth,
     Json(body): Json<Value>,
 ) -> ApiResult {
-    require_human_superuser(&hub, &who)?;
+    require_human_not_agent(&hub, &who)?;
+    let actor = hub.store.actor_context(&who)?;
     let email = body.get("email").and_then(Value::as_str);
     let ttl = body
         .get("ttl_seconds")
         .and_then(Value::as_i64)
         .unwrap_or(USER_INVITE_TTL_SECONDS);
-    let res = hub.store.create_verification_token(
-        "user_invite",
-        None,
-        email,
-        ttl,
-        &who.path(),
-    )?;
+    let groups: Vec<String> = match body.get("groups") {
+        None | Some(Value::Null) => Vec::new(),
+        Some(Value::Array(arr)) => arr
+            .iter()
+            .map(|v| {
+                v.as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+                    .ok_or_else(|| ApiError(Error::invalid("groups must be an array of group paths")))
+            })
+            .collect::<Result<Vec<_>, _>>()?,
+        Some(_) => return Err(ApiError(Error::invalid("groups must be an array of group paths"))),
+    };
+
+    let is_global_admin = who.is_superuser() || actor.in_group("groups/admins");
+    if !is_global_admin {
+        if groups.is_empty() {
+            return Err(ApiError(Error::PermissionDenied(
+                "only superusers, admins, or delegated group managers (specifying groups) can create invites".into(),
+            )));
+        }
+        for g in &groups {
+            let canon = homestead_core::groups::canonical_group_path(g);
+            if canon == "groups/admins" {
+                return Err(ApiError(Error::PermissionDenied(
+                    "only superusers or global admins can invite into groups/admins".into(),
+                )));
+            }
+            if !hub.store.is_group_manager(&actor.principal, &canon)? {
+                return Err(ApiError(Error::PermissionDenied(format!(
+                    "caller is not a manager of {canon}"
+                ))));
+            }
+        }
+    }
+
+    let res = hub
+        .store
+        .create_user_invite(email, &groups, ttl, &actor.principal)?;
     ok_json(res)
+}
+
+/// `GET /v1/auth/invites` — Lists user invites (metadata only; never returns raw tokens).
+pub async fn list_invites(State(hub): State<AppState>, Auth(who): Auth) -> ApiResult {
+    require_human_not_agent(&hub, &who)?;
+    let actor = hub.store.actor_context(&who)?;
+    let is_global_admin = who.is_superuser() || actor.in_group("groups/admins");
+    let created_by = if is_global_admin {
+        None
+    } else {
+        Some(actor.principal.as_str())
+    };
+    let results = hub.store.list_user_invites(created_by)?;
+    ok_json(json!({ "results": results }))
+}
+
+/// `DELETE /v1/auth/invites/{id}` — Revokes an unconsumed user invite.
+pub async fn revoke_invite(
+    State(hub): State<AppState>,
+    Auth(who): Auth,
+    Path(id): Path<String>,
+) -> ApiResult {
+    require_human_not_agent(&hub, &who)?;
+    let actor = hub.store.actor_context(&who)?;
+    let is_global_admin = who.is_superuser() || actor.in_group("groups/admins");
+    let only_creator = if is_global_admin {
+        None
+    } else {
+        Some(actor.principal.as_str())
+    };
+    hub.store
+        .revoke_user_invite(&id, &actor.principal, only_creator)?;
+    ok_json(json!({ "revoked": true, "id": id }))
 }
 
 /// `POST /v1/superusers:bootstrap` — Creates the initial superuser when none exist.

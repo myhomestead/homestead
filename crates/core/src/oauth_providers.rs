@@ -758,7 +758,7 @@ impl Store {
 
         // 4. New user registration — enforce `signup_mode`!
         let settings = ensure_auth_settings_conn(&tx)?;
-        let invite_id: Option<String> = match settings.signup_mode {
+        let (invite_id, invite_groups): (Option<String>, Vec<String>) = match settings.signup_mode {
             SignupMode::Closed => {
                 return Err(Error::PermissionDenied(
                     "self-service sign-up is disabled".into(),
@@ -771,16 +771,37 @@ impl Store {
                     .ok_or_else(|| {
                         Error::PermissionDenied("an invite token is required to sign up".into())
                     })?;
-                let row: Option<(String, Option<String>, String, Option<String>)> = tx
+                struct InviteRow {
+                    id: String,
+                    bound_email: Option<String>,
+                    groups_json: String,
+                    expire_time: String,
+                    consumed: Option<String>,
+                }
+                let row: Option<InviteRow> = tx
                     .query_row(
-                        "SELECT id, email, expire_time, consumed_time
+                        "SELECT id, email, groups_json, expire_time, consumed_time
                          FROM auth_verification_tokens
                          WHERE token_hash = ?1 AND kind = 'user_invite'",
                         params![hash_secret(raw)],
-                        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+                        |r| {
+                            Ok(InviteRow {
+                                id: r.get(0)?,
+                                bound_email: r.get(1)?,
+                                groups_json: r.get(2)?,
+                                expire_time: r.get(3)?,
+                                consumed: r.get(4)?,
+                            })
+                        },
                     )
                     .optional()?;
-                let (id, bound_email, expire_time, consumed) = row.ok_or_else(|| {
+                let InviteRow {
+                    id,
+                    bound_email,
+                    groups_json,
+                    expire_time,
+                    consumed,
+                } = row.ok_or_else(|| {
                     Error::PermissionDenied("invite token is invalid or expired".into())
                 })?;
                 if consumed.is_some() || expire_time <= now {
@@ -798,9 +819,10 @@ impl Store {
                         ));
                     }
                 }
-                Some(id)
+                let groups: Vec<String> = serde_json::from_str(&groups_json).unwrap_or_default();
+                (Some(id), groups)
             }
-            SignupMode::Open => None,
+            SignupMode::Open => (None, Vec::new()),
         };
 
         let user_id = ids::generate("us");
@@ -854,6 +876,24 @@ impl Store {
                 params![inv_id, now, user_path],
             )?;
         }
+        let mut added_groups = false;
+        for g in &invite_groups {
+            let gid = crate::groups::bare_group_id(g);
+            if gid.is_empty() {
+                continue;
+            }
+            let exists: Option<i64> = tx
+                .query_row("SELECT 1 FROM groups WHERE id = ?1", params![gid], |r| r.get(0))
+                .optional()?;
+            if exists.is_some() {
+                tx.execute(
+                    "INSERT OR IGNORE INTO group_members (group_id, member, role, expire_time, create_time)
+                     VALUES (?1, ?2, 'member', NULL, ?3)",
+                    params![gid, user_path, now],
+                )?;
+                added_groups = true;
+            }
+        }
         let token = issue_kind(&tx, "user_session", &user_path, Some(SESSION_SECONDS))?;
         log_event_conn(
             &tx,
@@ -863,6 +903,9 @@ impl Store {
         )?;
         tx.commit()?;
         drop(conn);
+        if added_groups {
+            self.invalidate_group_cache();
+        }
         self.notify_latest_change();
         Ok(CompletedOAuthLogin {
             user,
