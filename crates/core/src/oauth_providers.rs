@@ -758,7 +758,12 @@ impl Store {
 
         // 4. New user registration — enforce `signup_mode`!
         let settings = ensure_auth_settings_conn(&tx)?;
-        let (invite_id, invite_groups): (Option<String>, Vec<String>) = match settings.signup_mode {
+        struct RedeemedInvite {
+            id: Option<String>,
+            groups: Vec<String>,
+            metadata: Option<Value>,
+        }
+        let redeemed_invite = match settings.signup_mode {
             SignupMode::Closed => {
                 return Err(Error::PermissionDenied(
                     "self-service sign-up is disabled".into(),
@@ -775,12 +780,13 @@ impl Store {
                     id: String,
                     bound_email: Option<String>,
                     groups_json: String,
+                    metadata_json: String,
                     expire_time: String,
                     consumed: Option<String>,
                 }
                 let row: Option<InviteRow> = tx
                     .query_row(
-                        "SELECT id, email, groups_json, expire_time, consumed_time
+                        "SELECT id, email, groups_json, metadata_json, expire_time, consumed_time
                          FROM auth_verification_tokens
                          WHERE token_hash = ?1 AND kind = 'user_invite'",
                         params![hash_secret(raw)],
@@ -789,8 +795,9 @@ impl Store {
                                 id: r.get(0)?,
                                 bound_email: r.get(1)?,
                                 groups_json: r.get(2)?,
-                                expire_time: r.get(3)?,
-                                consumed: r.get(4)?,
+                                metadata_json: r.get(3)?,
+                                expire_time: r.get(4)?,
+                                consumed: r.get(5)?,
                             })
                         },
                     )
@@ -799,6 +806,7 @@ impl Store {
                     id,
                     bound_email,
                     groups_json,
+                    metadata_json,
                     expire_time,
                     consumed,
                 } = row.ok_or_else(|| {
@@ -820,10 +828,24 @@ impl Store {
                     }
                 }
                 let groups: Vec<String> = serde_json::from_str(&groups_json).unwrap_or_default();
-                (Some(id), groups)
+                let metadata = crate::auth_v2::parse_invite_metadata(&metadata_json);
+                RedeemedInvite {
+                    id: Some(id),
+                    groups,
+                    metadata,
+                }
             }
-            SignupMode::Open => (None, Vec::new()),
+            SignupMode::Open => RedeemedInvite {
+                id: None,
+                groups: Vec::new(),
+                metadata: None,
+            },
         };
+        let RedeemedInvite {
+            id: invite_id,
+            groups: invite_groups,
+            metadata: invite_metadata,
+        } = redeemed_invite;
 
         let user_id = ids::generate("us");
         let user_path = format!("users/{user_id}");
@@ -870,7 +892,7 @@ impl Store {
                 now
             ],
         )?;
-        if let Some(inv_id) = invite_id {
+        if let Some(ref inv_id) = invite_id {
             tx.execute(
                 "UPDATE auth_verification_tokens SET consumed_time = ?2, principal = ?3 WHERE id = ?1",
                 params![inv_id, now, user_path],
@@ -894,6 +916,54 @@ impl Store {
                 added_groups = true;
             }
         }
+        let resolved_groups = if added_groups {
+            crate::groups::resolve_groups_conn(&tx, &user_path).unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+        let actor_ctx = crate::policy::ActorContext::from_principal(
+            &crate::auth::Principal::User {
+                id: user_id.clone(),
+                email: norm_email.clone(),
+            },
+            false,
+        )
+        .with_resolved_groups(resolved_groups, Vec::new());
+        let extra_payload = invite_id.as_ref().map(|inv_id| {
+            let mut inv_obj = json!({
+                "id": inv_id,
+                "groups": invite_groups,
+            });
+            if let Some(ref meta) = invite_metadata {
+                inv_obj["metadata"] = meta.clone();
+            }
+            json!({ "invite": inv_obj })
+        });
+        let mut changed_fields = vec![
+            "display_name".into(),
+            "email_verified".into(),
+            "disabled".into(),
+            "owner".into(),
+        ];
+        if norm_email.is_some() {
+            changed_fields.push("email".into());
+        }
+        if profile.avatar.as_deref().is_some_and(|s| !s.is_empty()) {
+            changed_fields.push("avatar".into());
+        }
+        let mut outbox_ctx =
+            crate::hooks::OutboxEventContext::from_actor(actor_ctx, changed_fields);
+        if let Some(extra) = extra_payload {
+            outbox_ctx = outbox_ctx.with_extra_payload(extra);
+        }
+        let enqueued = crate::hooks::enqueue_after_hooks_on_tx(
+            &tx,
+            "users",
+            crate::hooks::HookEvent::AfterCreate,
+            &user,
+            None,
+            &outbox_ctx,
+        )?;
         let token = issue_kind(&tx, "user_session", &user_path, Some(SESSION_SECONDS))?;
         log_event_conn(
             &tx,
@@ -907,6 +977,7 @@ impl Store {
             self.invalidate_group_cache();
         }
         self.notify_latest_change();
+        self.notify_outbox_invocations(&enqueued);
         Ok(CompletedOAuthLogin {
             user,
             token,

@@ -205,6 +205,9 @@ pub enum HookEvent {
     AfterDelete,
     AfterProposalCreate,
     AfterProposalDecide,
+    AuthInviteCreated,
+    AuthPasswordResetRequested,
+    AuthEmailVerificationRequested,
 }
 
 impl HookEvent {
@@ -218,6 +221,9 @@ impl HookEvent {
             Self::AfterDelete => "after_delete",
             Self::AfterProposalCreate => "after_proposal_create",
             Self::AfterProposalDecide => "after_proposal_decide",
+            Self::AuthInviteCreated => "auth_invite_created",
+            Self::AuthPasswordResetRequested => "auth_password_reset_requested",
+            Self::AuthEmailVerificationRequested => "auth_email_verification_requested",
         }
     }
 
@@ -231,8 +237,11 @@ impl HookEvent {
             "after_delete" => Ok(Self::AfterDelete),
             "after_proposal_create" => Ok(Self::AfterProposalCreate),
             "after_proposal_decide" => Ok(Self::AfterProposalDecide),
+            "auth_invite_created" => Ok(Self::AuthInviteCreated),
+            "auth_password_reset_requested" => Ok(Self::AuthPasswordResetRequested),
+            "auth_email_verification_requested" => Ok(Self::AuthEmailVerificationRequested),
             other => Err(Error::invalid(format!(
-                "invalid hook event \"{other}\": expected before_create, before_update, before_delete, after_create, after_update, after_delete, after_proposal_create, or after_proposal_decide"
+                "invalid hook event \"{other}\": expected before_create, before_update, before_delete, after_create, after_update, after_delete, after_proposal_create, after_proposal_decide, auth_invite_created, auth_password_reset_requested, or auth_email_verification_requested"
             ))),
         }
     }
@@ -252,11 +261,23 @@ impl HookEvent {
         matches!(self, Self::AfterProposalCreate | Self::AfterProposalDecide)
     }
 
+    pub fn is_auth_event(self) -> bool {
+        matches!(
+            self,
+            Self::AuthInviteCreated
+                | Self::AuthPasswordResetRequested
+                | Self::AuthEmailVerificationRequested
+        )
+    }
+
     pub fn record_verb(self) -> RecordVerb {
         match self {
-            Self::BeforeCreate | Self::AfterCreate | Self::AfterProposalCreate => {
-                RecordVerb::Create
-            }
+            Self::BeforeCreate
+            | Self::AfterCreate
+            | Self::AfterProposalCreate
+            | Self::AuthInviteCreated
+            | Self::AuthPasswordResetRequested
+            | Self::AuthEmailVerificationRequested => RecordVerb::Create,
             Self::BeforeUpdate | Self::AfterUpdate | Self::AfterProposalDecide => {
                 RecordVerb::Update
             }
@@ -1292,6 +1313,49 @@ pub struct Invocation {
     pub complete_time: Option<String>,
 }
 
+/// Placeholder substituted for sensitive one-time auth tokens on read and terminal persistence.
+pub const REDACTED_SECRET_PLACEHOLDER: &str = "[redacted]";
+
+/// Returns true for auth lifecycle invocation kinds whose payloads carry one-time tokens.
+pub fn is_sensitive_auth_kind(kind: &str) -> bool {
+    matches!(
+        kind,
+        "auth_invite_created"
+            | "auth_password_reset_requested"
+            | "auth_email_verification_requested"
+    )
+}
+
+/// Replaces one-time secret fields in an auth lifecycle invocation payload with `"[redacted]"`.
+/// Returns `true` if any field was modified.
+pub fn scrub_sensitive_invocation_payload(kind: &str, payload: &mut Value) -> bool {
+    if !is_sensitive_auth_kind(kind) {
+        return false;
+    }
+    let Some(obj) = payload.as_object_mut() else {
+        return false;
+    };
+    let mut changed = false;
+    for key in ["verification_token", "token"] {
+        if let Some(val) = obj.get(key) {
+            if !val.is_null() && val.as_str() != Some(REDACTED_SECRET_PLACEHOLDER) {
+                obj.insert(key.into(), Value::String(REDACTED_SECRET_PLACEHOLDER.into()));
+                changed = true;
+            }
+        }
+    }
+    changed
+}
+
+impl Invocation {
+    /// Returns a copy safe to expose through admin read endpoints (`GET /v1/invocations*`),
+    /// masking one-time auth tokens while preserving non-secret delivery metadata.
+    pub fn redacted_for_read(mut self) -> Self {
+        scrub_sensitive_invocation_payload(&self.kind, &mut self.payload);
+        self
+    }
+}
+
 /// Context passed into transactional record writes to atomically enqueue matching `after_*` hooks.
 #[derive(Debug, Clone)]
 pub struct OutboxEventContext {
@@ -1299,6 +1363,8 @@ pub struct OutboxEventContext {
     pub actor_path: String,
     pub changed_fields: Vec<String>,
     pub max_trigger_depth: u8,
+    /// Optional top-level fields merged into the invocation payload (e.g. `invite` on `users` signup).
+    pub extra_payload: Option<Value>,
 }
 
 impl OutboxEventContext {
@@ -1309,7 +1375,13 @@ impl OutboxEventContext {
             actor_path,
             changed_fields,
             max_trigger_depth: DEFAULT_MAX_TRIGGER_DEPTH,
+            extra_payload: None,
         }
+    }
+
+    pub fn with_extra_payload(mut self, extra: Value) -> Self {
+        self.extra_payload = Some(extra);
+        self
     }
 }
 
@@ -1876,6 +1948,208 @@ pub(crate) fn enqueue_proposal_hooks_on_tx(
     Ok(created)
 }
 
+/// Inputs for atomically enqueueing `auth_*` lifecycle hooks (`collection: "auth"`).
+pub(crate) struct AuthHookEventInput<'a> {
+    pub token_id: &'a str,
+    pub token_kind: &'a str,
+    pub verification_token: &'a str,
+    pub email: Option<&'a str>,
+    pub principal: Option<&'a str>,
+    pub groups: &'a [String],
+    pub metadata: Option<&'a Value>,
+    pub expire_time: &'a str,
+    pub created_by: &'a str,
+    pub actor: &'a ActorContext,
+}
+
+/// Returns `true` if at least one enabled hook listens for the given `auth_*` lifecycle event.
+pub(crate) fn has_enabled_auth_hook_conn(conn: &Connection, event: HookEvent) -> Result<bool> {
+    if !event.is_auth_event() {
+        return Ok(false);
+    }
+    let found: Option<i64> = conn
+        .query_row(
+            "SELECT 1 FROM hooks
+             WHERE enabled = 1
+               AND collection = 'auth'
+               AND event = ?1
+               AND transport != 'ai'
+             LIMIT 1",
+            params![event.as_str()],
+            |r| r.get(0),
+        )
+        .optional()?;
+    Ok(found.is_some())
+}
+
+/// Atomically enqueues matching `auth_*` lifecycle hooks (`collection: "auth"`) inside the
+/// caller's SQLite write transaction.
+pub(crate) fn enqueue_auth_hooks_on_tx(
+    tx: &Connection,
+    event: HookEvent,
+    input: &AuthHookEventInput<'_>,
+) -> Result<Vec<Invocation>> {
+    if !event.is_auth_event() {
+        return Ok(Vec::new());
+    }
+    let sql = format!(
+        "{HOOK_SELECT}
+         WHERE h.enabled = 1
+           AND h.event = ?1
+           AND h.collection = 'auth'
+           AND h.transport != 'ai'
+         ORDER BY h.priority ASC, h.id ASC"
+    );
+    let hooks: Vec<Hook> = {
+        let mut stmt = tx.prepare(&sql)?;
+        let rows = stmt.query_map(params![event.as_str()], hook_from_row)?;
+        rows.collect::<std::result::Result<_, _>>()?
+    };
+    if hooks.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let metadata_val = input.metadata.cloned().unwrap_or_else(|| json!({}));
+    // Never expose the raw `verification_token` to `filter_cel`.
+    let filter_record = json!({
+        "id": input.token_id,
+        "kind": input.token_kind,
+        "email": input.email,
+        "principal": input.principal,
+        "groups": input.groups,
+        "metadata": metadata_val,
+        "expire_time": input.expire_time,
+        "created_by": input.created_by,
+    });
+    let actor_json = input.actor.to_cel_value();
+    let now = timefmt::now();
+    let mut created = Vec::new();
+
+    for hook in hooks {
+        let hook_path = format!("hooks/{}", hook.id);
+        if !hook.allow_self_trigger
+            && input
+                .actor
+                .origin_hook
+                .as_deref()
+                .is_some_and(|o| o == hook_path)
+        {
+            continue;
+        }
+        if let Some(ref cel) = hook.filter_cel {
+            let eval_ctx = PolicyEvalContext {
+                actor: input.actor,
+                record: Some(&filter_record),
+                next: Some(&filter_record),
+                input: Some(&filter_record),
+                changed_fields: &[],
+                ref_resolver: None,
+                grant_checker: None,
+            };
+            if !eval_policy_condition(cel, &eval_ctx).unwrap_or(false) {
+                continue;
+            }
+        }
+
+        let inv_id = ids::generate("inv");
+        let mut payload = json!({
+            "invocation_id": inv_id,
+            "kind": event.as_str(),
+            "hook": hook_path,
+            "collection": "auth",
+            "path": format!("auth/{}", input.token_id),
+            "record_id": input.token_id,
+            "token_id": input.token_id,
+            "token_kind": input.token_kind,
+            "verification_token": input.verification_token,
+            "email": input.email,
+            "principal": input.principal,
+            "groups": input.groups,
+            "metadata": metadata_val,
+            "expire_time": input.expire_time,
+            "created_by": input.created_by,
+            "actor": actor_json,
+            "trigger_depth": input.actor.trigger_depth,
+            "origin_hook": input.actor.origin_hook,
+        });
+
+        let (status, err_json, complete_time) =
+            if input.actor.trigger_depth >= DEFAULT_MAX_TRIGGER_DEPTH {
+                scrub_sensitive_invocation_payload(event.as_str(), &mut payload);
+                let err = json!({
+                    "type": "about:blank",
+                    "title": "Trigger recursion limit exceeded",
+                    "status": 422,
+                    "detail": format!(
+                        "hook trigger depth limit ({DEFAULT_MAX_TRIGGER_DEPTH}) exceeded for {hook_path}"
+                    ),
+                });
+                (
+                    InvocationStatus::Failed.as_str(),
+                    Some(serde_json::to_string(&err).unwrap_or_default()),
+                    Some(now.clone()),
+                )
+            } else {
+                (InvocationStatus::Pending.as_str(), None, None)
+            };
+
+        let payload_s = serde_json::to_string(&payload)
+            .map_err(|e| Error::Internal(format!("can't serialize auth hook payload: {e}")))?;
+
+        tx.execute(
+            "INSERT INTO invocations (
+                id, kind, mode, target_kind, target_id, transport, worker_id, operation_id,
+                status, attempt, max_attempts, next_attempt_time, lease_token, lease_expire_time,
+                collection, record_id, actor_path, trigger_depth, origin_hook, payload_json,
+                result_json, error_json, duration_ms, create_time, update_time, complete_time
+             ) VALUES (
+                ?1, ?2, 'async', 'hook', ?3, ?4, ?5, NULL,
+                ?6, 0, ?7, ?8, NULL, NULL,
+                'auth', ?9, ?10, ?11, ?12, ?13,
+                NULL, ?14, NULL, ?8, ?8, ?15
+             )",
+            params![
+                inv_id,
+                event.as_str(),
+                hook.id,
+                hook.transport.as_str(),
+                hook.worker_id,
+                status,
+                hook.max_attempts,
+                now,
+                input.token_id,
+                input.actor.path,
+                input.actor.trigger_depth as i64,
+                input.actor.origin_hook,
+                payload_s,
+                err_json,
+                complete_time,
+            ],
+        )?;
+        created.push(get_invocation_conn(tx, &inv_id)?);
+    }
+
+    Ok(created)
+}
+
+fn scrub_invocation_payload_on_tx(
+    tx: &Connection,
+    id: &str,
+    kind: &str,
+    payload: &Value,
+) -> Result<()> {
+    let mut scrubbed = payload.clone();
+    if scrub_sensitive_invocation_payload(kind, &mut scrubbed) {
+        let payload_s = serde_json::to_string(&scrubbed)
+            .map_err(|e| Error::Internal(format!("can't serialize scrubbed payload: {e}")))?;
+        tx.execute(
+            "UPDATE invocations SET payload_json = ?2 WHERE id = ?1",
+            params![id, payload_s],
+        )?;
+    }
+    Ok(())
+}
+
 /// Atomically enqueues matching `after_*` hooks inside the caller's SQLite write transaction.
 ///
 /// Called directly inside `Store::create_as_with_outbox`, `update_as_with_outbox`,
@@ -1959,6 +2233,15 @@ pub(crate) fn enqueue_after_hooks_on_tx(
         });
         if !record.parent.is_empty() {
             payload["parent"] = Value::String(record.parent.clone());
+        }
+        if let Some(Value::Object(extra)) = ctx.extra_payload.as_ref() {
+            if let Some(obj) = payload.as_object_mut() {
+                for (k, v) in extra {
+                    if !obj.contains_key(k) {
+                        obj.insert(k.clone(), v.clone());
+                    }
+                }
+            }
         }
         let payload_s = serde_json::to_string(&payload)
             .map_err(|e| Error::Internal(format!("can't serialize invocation payload: {e}")))?;
@@ -2567,7 +2850,24 @@ impl Store {
             _ => ids::generate("hk"),
         };
         let collection = input.collection.trim().to_string();
-        if input.event.is_proposal_event() {
+        if input.event.is_auth_event() {
+            if collection != "auth" {
+                return Err(Error::invalid(format!(
+                    "{} hooks must target collection \"auth\"",
+                    input.event.as_str()
+                )));
+            }
+            if input.transport == TransportKind::Ai {
+                return Err(Error::invalid(format!(
+                    "{} hooks cannot use transport \"ai\" because payloads contain sensitive one-time tokens",
+                    input.event.as_str()
+                )));
+            }
+        } else if collection == "auth" {
+            return Err(Error::invalid(
+                "collection \"auth\" only supports auth_* lifecycle hook events",
+            ));
+        } else if input.event.is_proposal_event() {
             if collection != "proposals" && collection != "*" {
                 return Err(Error::invalid(format!(
                     "{} hooks must target collection \"proposals\" or \"*\"",
@@ -2731,6 +3031,12 @@ impl Store {
         }
         if let Some(t) = patch.transport {
             cur.transport = t;
+        }
+        if cur.event.is_auth_event() && cur.transport == TransportKind::Ai {
+            return Err(Error::invalid(format!(
+                "{} hooks cannot use transport \"ai\" because payloads contain sensitive one-time tokens",
+                cur.event.as_str()
+            )));
         }
         if let Some(w) = patch.worker_id {
             cur.worker_id = w;
@@ -3853,6 +4159,10 @@ impl Store {
         Ok((op, inv))
     }
 
+    pub fn has_enabled_auth_hook(&self, event: HookEvent) -> Result<bool> {
+        has_enabled_auth_hook_conn(&self.conn(), event)
+    }
+
     pub fn get_invocation(&self, id: &str) -> Result<Invocation> {
         let id = id.trim().strip_prefix("invocations/").unwrap_or(id.trim());
         get_invocation_conn(&self.conn(), id)
@@ -4113,6 +4423,7 @@ impl Store {
              WHERE id = ?1",
             params![id, result_s, duration_ms, now],
         )?;
+        scrub_invocation_payload_on_tx(&tx, id, &cur.kind, &cur.payload)?;
         let mut notify_seq: Option<i64> = None;
         if let Some(ref op_id) = cur.operation_id {
             let op_response = result.get("output").cloned().unwrap_or(result);
@@ -4198,6 +4509,7 @@ impl Store {
                  WHERE id = ?1",
                 params![id, final_status.as_str(), err_s, duration_ms, now],
             )?;
+            scrub_invocation_payload_on_tx(&tx, id, &cur.kind, &cur.payload)?;
             if let Some(ref op_id) = cur.operation_id {
                 complete_operation_on_tx(&tx, op_id, None, Some(&error), &now)?;
                 let seq: i64 = tx.query_row(
@@ -4227,8 +4539,10 @@ impl Store {
             "status": 504,
             "detail": detail,
         });
-        let conn = self.conn();
-        conn.execute(
+        let mut conn = self.conn();
+        let tx = conn.transaction()?;
+        let cur = get_invocation_conn(&tx, id)?;
+        let changed = tx.execute(
             "UPDATE invocations
              SET status = 'timed_out',
                  lease_token = NULL,
@@ -4240,7 +4554,12 @@ impl Store {
              WHERE id = ?1 AND status IN ('pending', 'leased')",
             params![id, err.to_string(), duration_ms, now],
         )?;
-        get_invocation_conn(&conn, id)
+        if changed > 0 {
+            scrub_invocation_payload_on_tx(&tx, id, &cur.kind, &cur.payload)?;
+        }
+        let updated = get_invocation_conn(&tx, id)?;
+        tx.commit()?;
+        Ok(updated)
     }
 
     /// Reclaims expired leases on async invocations: retries if attempts remain, else moves to `dead_letter`.
@@ -4248,22 +4567,45 @@ impl Store {
         let now = timefmt::now();
         let mut conn = self.conn();
         let tx = conn.transaction()?;
-        let expired: Vec<(String, i64, i64, Option<String>)> = {
+        struct ExpiredRow {
+            id: String,
+            kind: String,
+            payload_json: String,
+            attempt: i64,
+            max_attempts: i64,
+            op_id: Option<String>,
+        }
+        let expired: Vec<ExpiredRow> = {
             let mut stmt = tx.prepare(
-                "SELECT id, attempt, max_attempts, operation_id FROM invocations
+                "SELECT id, kind, payload_json, attempt, max_attempts, operation_id FROM invocations
                  WHERE mode = 'async'
                    AND status = 'leased'
                    AND lease_expire_time IS NOT NULL
                    AND lease_expire_time <= ?1",
             )?;
             let rows = stmt.query_map(params![now], |r| {
-                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+                Ok(ExpiredRow {
+                    id: r.get(0)?,
+                    kind: r.get(1)?,
+                    payload_json: r.get(2)?,
+                    attempt: r.get(3)?,
+                    max_attempts: r.get(4)?,
+                    op_id: r.get(5)?,
+                })
             })?;
             rows.collect::<std::result::Result<_, _>>()?
         };
         let mut count = 0usize;
         let mut touched_ops = false;
-        for (id, attempt, max_attempts, op_id) in expired {
+        for row in expired {
+            let ExpiredRow {
+                id,
+                kind,
+                payload_json,
+                attempt,
+                max_attempts,
+                op_id,
+            } = row;
             count += 1;
             let err = json!({
                 "type": "about:blank",
@@ -4296,6 +4638,9 @@ impl Store {
                      WHERE id = ?1",
                     params![id, err.to_string(), now],
                 )?;
+                let parsed_payload: Value =
+                    serde_json::from_str(&payload_json).unwrap_or_else(|_| json!({}));
+                scrub_invocation_payload_on_tx(&tx, &id, &kind, &parsed_payload)?;
                 if let Some(ref oid) = op_id {
                     complete_operation_on_tx(&tx, oid, None, Some(&err), &now)?;
                     touched_ops = true;
@@ -4328,6 +4673,11 @@ impl Store {
         if cur.mode != ExecutionMode::Async {
             return Err(Error::FailedPrecondition(
                 "only async invocations can be replayed".into(),
+            ));
+        }
+        if is_sensitive_auth_kind(&cur.kind) {
+            return Err(Error::FailedPrecondition(
+                "auth lifecycle invocations cannot be replayed because one-time verification tokens are scrubbed on terminal completion; create a new invite or password reset instead".into(),
             ));
         }
         if !matches!(
@@ -4925,5 +5275,400 @@ mod tests {
             });
             assert!(res.is_err(), "hook collection \"{bad}\" should be rejected");
         }
+    }
+
+    #[test]
+    fn auth_lifecycle_hooks_enqueue_redact_scrub_and_block_ai() {
+        let store = test_store();
+        store
+            .create_worker(CreateWorkerInput {
+                id: Some("mailer".into()),
+                ..Default::default()
+            })
+            .unwrap();
+        store
+            .create_group(crate::CreateGroupInput {
+                id: "members".into(),
+                display_name: "Members".into(),
+                description: String::new(),
+            })
+            .unwrap();
+
+        // Guardrails: auth_* requires collection "auth" and forbids transport "ai".
+        assert!(store
+            .create_hook(CreateHookInput {
+                id: Some("bad-coll".into()),
+                display_name: String::new(),
+                description: String::new(),
+                collection: "users".into(),
+                event: HookEvent::AuthInviteCreated,
+                priority: 100,
+                enabled: true,
+                filter_cel: None,
+                transport: TransportKind::Pull,
+                worker_id: Some("mailer".into()),
+                http_url: None,
+                http_secret: None,
+                http_headers: BTreeMap::new(),
+                ai_config: None,
+                timeout_ms: None,
+                failure_policy: FailurePolicy::FailClosed,
+                max_attempts: 3,
+                recheck_on_approval: false,
+                token_mode: TokenMode::None,
+                token_scopes: vec![],
+                allow_self_trigger: false,
+                mutates_fields: vec![],
+                can_require_proposal: false,
+            })
+            .is_err());
+
+        assert!(store
+            .create_hook(CreateHookInput {
+                id: Some("bad-ai".into()),
+                display_name: String::new(),
+                description: String::new(),
+                collection: "auth".into(),
+                event: HookEvent::AuthInviteCreated,
+                priority: 100,
+                enabled: true,
+                filter_cel: None,
+                transport: TransportKind::Ai,
+                worker_id: None,
+                http_url: None,
+                http_secret: None,
+                http_headers: BTreeMap::new(),
+                ai_config: Some(AiHandlerConfig {
+                    prompt: "Send email".into(),
+                    ..Default::default()
+                }),
+                timeout_ms: None,
+                failure_policy: FailurePolicy::FailClosed,
+                max_attempts: 3,
+                recheck_on_approval: false,
+                token_mode: TokenMode::None,
+                token_scopes: vec![],
+                allow_self_trigger: false,
+                mutates_fields: vec![],
+                can_require_proposal: false,
+            })
+            .is_err());
+
+        assert!(store
+            .create_hook(CreateHookInput {
+                id: Some("bad-non-auth-event".into()),
+                display_name: String::new(),
+                description: String::new(),
+                collection: "auth".into(),
+                event: HookEvent::AfterCreate,
+                priority: 100,
+                enabled: true,
+                filter_cel: None,
+                transport: TransportKind::Pull,
+                worker_id: Some("mailer".into()),
+                http_url: None,
+                http_secret: None,
+                http_headers: BTreeMap::new(),
+                ai_config: None,
+                timeout_ms: None,
+                failure_policy: FailurePolicy::FailClosed,
+                max_attempts: 3,
+                recheck_on_approval: false,
+                token_mode: TokenMode::None,
+                token_scopes: vec![],
+                allow_self_trigger: false,
+                mutates_fields: vec![],
+                can_require_proposal: false,
+            })
+            .is_err());
+
+        // Register valid pull hooks for all three auth lifecycle events + users after_create.
+        let invite_hook = store
+            .create_hook(CreateHookInput {
+                id: Some("send-invite".into()),
+                display_name: "Send Invite".into(),
+                description: String::new(),
+                collection: "auth".into(),
+                event: HookEvent::AuthInviteCreated,
+                priority: 100,
+                enabled: true,
+                filter_cel: None,
+                transport: TransportKind::Pull,
+                worker_id: Some("mailer".into()),
+                http_url: None,
+                http_secret: None,
+                http_headers: BTreeMap::new(),
+                ai_config: None,
+                timeout_ms: None,
+                failure_policy: FailurePolicy::FailClosed,
+                max_attempts: 2,
+                recheck_on_approval: false,
+                token_mode: TokenMode::None,
+                token_scopes: vec![],
+                allow_self_trigger: false,
+                mutates_fields: vec![],
+                can_require_proposal: false,
+            })
+            .unwrap();
+
+        // Updating an auth hook to transport "ai" is also rejected.
+        assert!(store
+            .update_hook(
+                &invite_hook.id,
+                UpdateHookInput {
+                    transport: Some(TransportKind::Ai),
+                    ai_config: Some(Some(AiHandlerConfig {
+                        prompt: "nope".into(),
+                        ..Default::default()
+                    })),
+                    ..Default::default()
+                },
+            )
+            .is_err());
+
+        assert!(!store
+            .has_enabled_auth_hook(HookEvent::AuthPasswordResetRequested)
+            .unwrap());
+        store
+            .create_hook(CreateHookInput {
+                id: Some("send-reset".into()),
+                display_name: "Send Reset".into(),
+                description: String::new(),
+                collection: "auth".into(),
+                event: HookEvent::AuthPasswordResetRequested,
+                priority: 100,
+                enabled: true,
+                filter_cel: None,
+                transport: TransportKind::Pull,
+                worker_id: Some("mailer".into()),
+                http_url: None,
+                http_secret: None,
+                http_headers: BTreeMap::new(),
+                ai_config: None,
+                timeout_ms: None,
+                failure_policy: FailurePolicy::FailClosed,
+                max_attempts: 1,
+                recheck_on_approval: false,
+                token_mode: TokenMode::None,
+                token_scopes: vec![],
+                allow_self_trigger: false,
+                mutates_fields: vec![],
+                can_require_proposal: false,
+            })
+            .unwrap();
+        assert!(store
+            .has_enabled_auth_hook(HookEvent::AuthPasswordResetRequested)
+            .unwrap());
+
+        store
+            .create_hook(CreateHookInput {
+                id: Some("send-verify".into()),
+                display_name: "Send Verify".into(),
+                description: String::new(),
+                collection: "auth".into(),
+                event: HookEvent::AuthEmailVerificationRequested,
+                priority: 100,
+                enabled: true,
+                filter_cel: None,
+                transport: TransportKind::Pull,
+                worker_id: Some("mailer".into()),
+                http_url: None,
+                http_secret: None,
+                http_headers: BTreeMap::new(),
+                ai_config: None,
+                timeout_ms: None,
+                failure_policy: FailurePolicy::FailClosed,
+                max_attempts: 1,
+                recheck_on_approval: false,
+                token_mode: TokenMode::None,
+                token_scopes: vec![],
+                allow_self_trigger: false,
+                mutates_fields: vec![],
+                can_require_proposal: false,
+            })
+            .unwrap();
+
+        store
+            .create_hook(CreateHookInput {
+                id: Some("link-member".into()),
+                display_name: "Link Member".into(),
+                description: String::new(),
+                collection: "users".into(),
+                event: HookEvent::AfterCreate,
+                priority: 100,
+                enabled: true,
+                filter_cel: None,
+                transport: TransportKind::Pull,
+                worker_id: Some("mailer".into()),
+                http_url: None,
+                http_secret: None,
+                http_headers: BTreeMap::new(),
+                ai_config: None,
+                timeout_ms: None,
+                failure_policy: FailurePolicy::FailClosed,
+                max_attempts: 1,
+                recheck_on_approval: false,
+                token_mode: TokenMode::None,
+                token_scopes: vec![],
+                allow_self_trigger: false,
+                mutates_fields: vec![],
+                can_require_proposal: false,
+            })
+            .unwrap();
+
+        // Metadata validation: non-object and oversized objects are rejected.
+        assert!(store
+            .create_user_invite_with_metadata(
+                Some("bad@example.com"),
+                &[],
+                Some(&json!("not-an-object")),
+                3600,
+                "superusers/admin",
+            )
+            .is_err());
+        let huge = "x".repeat(crate::MAX_INVITE_METADATA_BYTES + 10);
+        assert!(store
+            .create_user_invite_with_metadata(
+                Some("huge@example.com"),
+                &[],
+                Some(&json!({ "blob": huge })),
+                3600,
+                "superusers/admin",
+            )
+            .is_err());
+
+        // Create invite with metadata & group.
+        store
+            .update_auth_settings(
+                crate::AuthSettingsPatch {
+                    signup_mode: Some(crate::SignupMode::InviteOnly),
+                    ..Default::default()
+                },
+                "superusers/admin",
+            )
+            .unwrap();
+        let meta = json!({
+            "church_name": "Grace Community",
+            "member_path": "churches/ch1/members/m1",
+        });
+        let invite = store
+            .create_user_invite_with_metadata(
+                Some("alice@example.com"),
+                &["groups/members".into()],
+                Some(&meta),
+                3600,
+                "superusers/admin",
+            )
+            .unwrap();
+        assert_eq!(invite.metadata.as_ref(), Some(&meta));
+
+        let listed_invites = store.list_user_invites(None).unwrap();
+        assert_eq!(listed_invites.len(), 1);
+        assert_eq!(listed_invites[0].metadata.as_ref(), Some(&meta));
+
+        // Admin read path redacts verification_token while invocation is still pending.
+        let pending = store
+            .list_invocations(ListInvocationsParams {
+                collection: Some("auth".into()),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(pending.len(), 1);
+        let redacted = pending[0].clone().redacted_for_read();
+        assert_eq!(
+            redacted.payload["verification_token"],
+            REDACTED_SECRET_PLACEHOLDER
+        );
+        assert_eq!(redacted.payload["metadata"], meta);
+
+        // Pull worker lease receives the real one-time verification_token.
+        let leased = store.lease_pull_invocations("mailer", 4, 30).unwrap();
+        assert_eq!(leased.len(), 1);
+        assert_eq!(leased[0].kind, "auth_invite_created");
+        assert_eq!(leased[0].payload["verification_token"], invite.token);
+        assert_eq!(leased[0].payload["email"], "alice@example.com");
+        assert_eq!(leased[0].payload["metadata"], meta);
+
+        // Completing the invocation scrubs verification_token in SQLite.
+        let lt = leased[0].lease_token.clone().unwrap();
+        let completed = store
+            .complete_invocation(&leased[0].id, Some(&lt), json!({"sent": true}), Some(12))
+            .unwrap();
+        assert_eq!(completed.status, InvocationStatus::Succeeded);
+        assert_eq!(
+            completed.payload["verification_token"],
+            REDACTED_SECRET_PLACEHOLDER
+        );
+        let persisted = store.get_invocation(&leased[0].id).unwrap();
+        assert_eq!(
+            persisted.payload["verification_token"],
+            REDACTED_SECRET_PLACEHOLDER
+        );
+
+        // Redeeming the invite emits users after_create with invite: { id, groups, metadata }.
+        let (user, _sess) = store
+            .sign_up_user(
+                "alice@example.com",
+                "password1234",
+                Some("Alice"),
+                Some(&invite.token),
+            )
+            .unwrap();
+        let user_invs = store.lease_pull_invocations("mailer", 4, 30).unwrap();
+        assert_eq!(user_invs.len(), 1);
+        assert_eq!(user_invs[0].kind, "after_create");
+        assert_eq!(user_invs[0].collection.as_deref(), Some("users"));
+        assert_eq!(user_invs[0].payload["invite"]["id"], invite.id);
+        assert_eq!(
+            user_invs[0].payload["invite"]["groups"],
+            json!(["groups/members"])
+        );
+        assert_eq!(user_invs[0].payload["invite"]["metadata"], meta);
+        let ult = user_invs[0].lease_token.clone().unwrap();
+        store
+            .complete_invocation(&user_invs[0].id, Some(&ult), json!({}), Some(5))
+            .unwrap();
+
+        // Password reset enqueues auth_password_reset_requested; terminal dead_letter scrubs token & blocks replay.
+        let reset = store
+            .request_password_reset("alice@example.com")
+            .unwrap()
+            .expect("active user gets reset token");
+        let reset_leased = store.lease_pull_invocations("mailer", 4, 30).unwrap();
+        assert_eq!(reset_leased.len(), 1);
+        assert_eq!(reset_leased[0].kind, "auth_password_reset_requested");
+        assert_eq!(reset_leased[0].payload["verification_token"], reset.token);
+        assert_eq!(reset_leased[0].payload["principal"], user.path());
+        let rlt = reset_leased[0].lease_token.clone().unwrap();
+        let dead = store
+            .fail_invocation(
+                &reset_leased[0].id,
+                Some(&rlt),
+                false,
+                json!({"detail": "smtp down"}),
+                Some(20),
+            )
+            .unwrap();
+        assert_eq!(dead.status, InvocationStatus::DeadLetter);
+        assert_eq!(
+            dead.payload["verification_token"],
+            REDACTED_SECRET_PLACEHOLDER
+        );
+        assert!(store.replay_invocation(&dead.id).is_err());
+
+        // Email verification token creation enqueues auth_email_verification_requested.
+        let verify = store
+            .create_verification_token(
+                "email_verify",
+                Some(&user.path()),
+                Some("alice@example.com"),
+                3600,
+                &user.path(),
+            )
+            .unwrap();
+        let verify_leased = store.lease_pull_invocations("mailer", 4, 30).unwrap();
+        assert_eq!(verify_leased.len(), 1);
+        assert_eq!(verify_leased[0].kind, "auth_email_verification_requested");
+        assert_eq!(verify_leased[0].payload["verification_token"], verify.token);
     }
 }

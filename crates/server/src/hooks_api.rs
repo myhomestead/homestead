@@ -336,14 +336,19 @@ pub async fn list_invocations(
         .filter(|s| !s.trim().is_empty())
         .map(InvocationStatus::parse)
         .transpose()?;
-    let results = hub.store.list_invocations(ListInvocationsParams {
-        target_kind: q.target_kind,
-        target_id: q.target_id,
-        worker_id: q.worker_id,
-        collection: q.collection,
-        status,
-        limit: q.limit,
-    })?;
+    let results: Vec<Invocation> = hub
+        .store
+        .list_invocations(ListInvocationsParams {
+            target_kind: q.target_kind,
+            target_id: q.target_id,
+            worker_id: q.worker_id,
+            collection: q.collection,
+            status,
+            limit: q.limit,
+        })?
+        .into_iter()
+        .map(Invocation::redacted_for_read)
+        .collect();
     ok_json(json!({ "results": results }))
 }
 
@@ -353,7 +358,7 @@ pub async fn get_invocation(
     Path(id): Path<String>,
 ) -> ApiResult {
     require_hook_admin(&hub, &who)?;
-    ok_json(hub.store.get_invocation(&id)?)
+    ok_json(hub.store.get_invocation(&id)?.redacted_for_read())
 }
 
 #[derive(Deserialize, Default)]

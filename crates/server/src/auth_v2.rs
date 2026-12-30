@@ -249,12 +249,17 @@ pub async fn request_password_reset(
         AUTH_RATE_WINDOW,
     )?;
     if let Some(tok) = hub.store.request_password_reset(email)? {
-        eprintln!(
-            "homestead auth: password reset token for {} (expires {}): {}",
-            email.trim().to_ascii_lowercase(),
-            tok.expire_time,
-            tok.token
-        );
+        if !hub
+            .store
+            .has_enabled_auth_hook(homestead_core::HookEvent::AuthPasswordResetRequested)?
+        {
+            eprintln!(
+                "homestead auth: password reset token for {} (expires {}): {}",
+                email.trim().to_ascii_lowercase(),
+                tok.expire_time,
+                tok.token
+            );
+        }
     }
     ok_json(json!({ "requested": true }))
 }
@@ -323,9 +328,23 @@ pub async fn create_invite(
         }
     }
 
-    let res = hub
-        .store
-        .create_user_invite(email, &groups, ttl, &actor.principal)?;
+    let metadata = match body.get("metadata") {
+        None | Some(Value::Null) => None,
+        Some(v @ Value::Object(_)) => Some(v),
+        Some(_) => {
+            return Err(ApiError(Error::invalid(
+                "metadata must be a JSON object",
+            )));
+        }
+    };
+
+    let res = hub.store.create_user_invite_with_metadata(
+        email,
+        &groups,
+        metadata,
+        ttl,
+        &actor.principal,
+    )?;
     ok_json(res)
 }
 

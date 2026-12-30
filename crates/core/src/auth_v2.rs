@@ -37,6 +37,7 @@ CREATE TABLE IF NOT EXISTS auth_verification_tokens (
     principal     TEXT,
     email         TEXT,
     groups_json   TEXT NOT NULL DEFAULT '[]',
+    metadata_json TEXT NOT NULL DEFAULT '{}',
     created_by    TEXT NOT NULL,
     create_time   TEXT NOT NULL,
     expire_time   TEXT NOT NULL,
@@ -54,6 +55,9 @@ CREATE TABLE IF NOT EXISTS auth_settings (
     update_time                TEXT NOT NULL
 );
 "#;
+
+/// Maximum serialized byte size for optional invite `metadata` JSON object.
+pub const MAX_INVITE_METADATA_BYTES: usize = 4096;
 
 /// Default password reset token TTL: 30 minutes.
 pub const PASSWORD_RESET_TTL_SECONDS: i64 = 30 * 60;
@@ -130,7 +134,7 @@ pub struct Superuser {
     pub update_time: String,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct VerificationTokenResult {
     pub id: String,
     pub token: String,
@@ -141,16 +145,20 @@ pub struct VerificationTokenResult {
     pub email: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub groups: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub metadata: Option<Value>,
     pub expire_time: String,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct UserInvite {
     pub id: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub email: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub groups: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub metadata: Option<Value>,
     pub created_by: String,
     pub create_time: String,
     pub expire_time: String,
@@ -159,6 +167,59 @@ pub struct UserInvite {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub principal: Option<String>,
     pub status: String,
+}
+
+pub(crate) fn parse_invite_metadata(raw: &str) -> Option<Value> {
+    match serde_json::from_str::<Value>(raw).ok()? {
+        Value::Object(map) if !map.is_empty() => Some(Value::Object(map)),
+        _ => None,
+    }
+}
+
+fn validate_invite_metadata(metadata: Option<&Value>) -> Result<(Option<Value>, String)> {
+    match metadata {
+        None | Some(Value::Null) => Ok((None, "{}".to_string())),
+        Some(Value::Object(map)) => {
+            if map.is_empty() {
+                return Ok((None, "{}".to_string()));
+            }
+            let encoded = serde_json::to_string(map)
+                .map_err(|e| Error::invalid(format!("invalid invite metadata: {e}")))?;
+            if encoded.len() > MAX_INVITE_METADATA_BYTES {
+                return Err(Error::invalid(format!(
+                    "invite metadata must be at most {MAX_INVITE_METADATA_BYTES} bytes"
+                )));
+            }
+            Ok((Some(Value::Object(map.clone())), encoded))
+        }
+        Some(_) => Err(Error::invalid("invite metadata must be a JSON object")),
+    }
+}
+
+fn actor_context_for_path_on_tx(tx: &Connection, actor_path: &str) -> crate::policy::ActorContext {
+    let principal = if let Some(id) = actor_path.strip_prefix("superusers/") {
+        crate::auth::Principal::Superuser {
+            id: id.to_string(),
+            email: String::new(),
+        }
+    } else if let Some(id) = actor_path.strip_prefix("users/") {
+        crate::auth::Principal::User {
+            id: id.to_string(),
+            email: None,
+        }
+    } else {
+        crate::auth::Principal::Anonymous
+    };
+    let mut ctx = crate::policy::ActorContext::from_principal(&principal, false);
+    if !actor_path.is_empty() && ctx.path == "anonymous" {
+        ctx.path = actor_path.to_string();
+        ctx.principal = actor_path.to_string();
+    }
+    if actor_path.starts_with("users/") {
+        let groups = crate::groups::resolve_groups_conn(tx, actor_path).unwrap_or_default();
+        ctx = ctx.with_resolved_groups(groups, Vec::new());
+    }
+    ctx
 }
 
 fn password_argon2() -> Argon2<'static> {
@@ -858,7 +919,12 @@ impl Store {
         let mut conn = self.conn();
         let tx = conn.transaction()?;
 
-        let (invite_id, invite_groups): (Option<String>, Vec<String>) = match settings.signup_mode {
+        struct RedeemedInvite {
+            id: Option<String>,
+            groups: Vec<String>,
+            metadata: Option<Value>,
+        }
+        let redeemed_invite = match settings.signup_mode {
             SignupMode::Closed => {
                 return Err(Error::PermissionDenied(
                     "self-service sign-up is disabled".into(),
@@ -875,12 +941,13 @@ impl Store {
                     id: String,
                     bound_email: Option<String>,
                     groups_json: String,
+                    metadata_json: String,
                     expire_time: String,
                     consumed: Option<String>,
                 }
                 let row: Option<InviteRow> = tx
                     .query_row(
-                        "SELECT id, email, groups_json, expire_time, consumed_time
+                        "SELECT id, email, groups_json, metadata_json, expire_time, consumed_time
                          FROM auth_verification_tokens
                          WHERE token_hash = ?1 AND kind = 'user_invite'",
                         params![hash_secret(raw)],
@@ -889,8 +956,9 @@ impl Store {
                                 id: r.get(0)?,
                                 bound_email: r.get(1)?,
                                 groups_json: r.get(2)?,
-                                expire_time: r.get(3)?,
-                                consumed: r.get(4)?,
+                                metadata_json: r.get(3)?,
+                                expire_time: r.get(4)?,
+                                consumed: r.get(5)?,
                             })
                         },
                     )
@@ -899,6 +967,7 @@ impl Store {
                     id,
                     bound_email,
                     groups_json,
+                    metadata_json,
                     expire_time,
                     consumed,
                 } = row.ok_or_else(|| {
@@ -917,10 +986,24 @@ impl Store {
                     }
                 }
                 let groups: Vec<String> = serde_json::from_str(&groups_json).unwrap_or_default();
-                (Some(id), groups)
+                let metadata = parse_invite_metadata(&metadata_json);
+                RedeemedInvite {
+                    id: Some(id),
+                    groups,
+                    metadata,
+                }
             }
-            SignupMode::Open => (None, Vec::new()),
+            SignupMode::Open => RedeemedInvite {
+                id: None,
+                groups: Vec::new(),
+                metadata: None,
+            },
         };
+        let RedeemedInvite {
+            id: invite_id,
+            groups: invite_groups,
+            metadata: invite_metadata,
+        } = redeemed_invite;
 
         if find_user_id_by_email_conn(&tx, &norm)?.is_some() {
             return Err(Error::AlreadyExists(format!(
@@ -941,7 +1024,7 @@ impl Store {
         let user_path_str = user.path();
         set_password_conn(&tx, &user_path_str, &hash)?;
         let now = timefmt::now();
-        if let Some(inv_id) = invite_id {
+        if let Some(ref inv_id) = invite_id {
             tx.execute(
                 "UPDATE auth_verification_tokens SET consumed_time = ?2, principal = ?3 WHERE id = ?1",
                 params![inv_id, now, user_path_str],
@@ -978,6 +1061,16 @@ impl Store {
             false,
         )
         .with_resolved_groups(resolved_groups, Vec::new());
+        let extra_payload = invite_id.as_ref().map(|inv_id| {
+            let mut inv_obj = json!({
+                "id": inv_id,
+                "groups": invite_groups,
+            });
+            if let Some(ref meta) = invite_metadata {
+                inv_obj["metadata"] = meta.clone();
+            }
+            json!({ "invite": inv_obj })
+        });
         let outbox_ctx = crate::hooks::OutboxEventContext {
             actor: actor_ctx,
             actor_path: user_path_str.clone(),
@@ -989,6 +1082,7 @@ impl Store {
                 "owner".into(),
             ],
             max_trigger_depth: crate::hooks::DEFAULT_MAX_TRIGGER_DEPTH,
+            extra_payload,
         };
         let enqueued = crate::hooks::enqueue_after_hooks_on_tx(
             &tx,
@@ -1195,7 +1289,9 @@ impl Store {
         ttl_secs: i64,
         actor: &str,
     ) -> Result<VerificationTokenResult> {
-        self.create_verification_token_with_groups(kind, principal, email, &[], ttl_secs, actor)
+        self.create_verification_token_with_options(
+            kind, principal, email, &[], None, ttl_secs, actor,
+        )
     }
 
     /// Creates a `user_invite` token with optional initial `groups` assigned atomically on sign-up.
@@ -1206,15 +1302,38 @@ impl Store {
         ttl_secs: i64,
         actor: &str,
     ) -> Result<VerificationTokenResult> {
-        self.create_verification_token_with_groups("user_invite", None, email, groups, ttl_secs, actor)
+        self.create_user_invite_with_metadata(email, groups, None, ttl_secs, actor)
     }
 
-    fn create_verification_token_with_groups(
+    /// Creates a `user_invite` token with optional initial `groups` and app-defined `metadata`
+    /// (forwarded to `auth_invite_created` hooks and attached as `invite.metadata` on `users` `after_create`).
+    pub fn create_user_invite_with_metadata(
+        &self,
+        email: Option<&str>,
+        groups: &[String],
+        metadata: Option<&Value>,
+        ttl_secs: i64,
+        actor: &str,
+    ) -> Result<VerificationTokenResult> {
+        self.create_verification_token_with_options(
+            "user_invite",
+            None,
+            email,
+            groups,
+            metadata,
+            ttl_secs,
+            actor,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn create_verification_token_with_options(
         &self,
         kind: &str,
         principal: Option<&str>,
         email: Option<&str>,
         groups: &[String],
+        metadata: Option<&Value>,
         ttl_secs: i64,
         actor: &str,
     ) -> Result<VerificationTokenResult> {
@@ -1222,6 +1341,7 @@ impl Store {
             Some(e) => Some(normalize_email(e)?),
             None => None,
         };
+        let (clean_metadata, metadata_json) = validate_invite_metadata(metadata)?;
         let mut canon_groups: Vec<String> = Vec::new();
         for g in groups {
             let trimmed = g.trim();
@@ -1237,10 +1357,11 @@ impl Store {
         let raw_token = format!("hbv_{}", ids::random(32));
         let now = timefmt::now();
         let expire_time = timefmt::after(ttl_secs.clamp(60, 30 * 24 * 3600));
-        let conn = self.conn();
+        let mut conn = self.conn();
+        let tx = conn.transaction()?;
         for g in &canon_groups {
             let gid = crate::groups::bare_group_id(g);
-            let exists: Option<i64> = conn
+            let exists: Option<i64> = tx
                 .query_row("SELECT 1 FROM groups WHERE id = ?1", params![gid], |r| r.get(0))
                 .optional()?;
             if exists.is_none() {
@@ -1248,10 +1369,10 @@ impl Store {
             }
         }
         let groups_json = serde_json::to_string(&canon_groups).unwrap_or_else(|_| "[]".into());
-        conn.execute(
+        tx.execute(
             "INSERT INTO auth_verification_tokens
-             (id, token_hash, kind, principal, email, groups_json, created_by, create_time, expire_time)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+             (id, token_hash, kind, principal, email, groups_json, metadata_json, created_by, create_time, expire_time)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
             params![
                 id,
                 hash_secret(&raw_token),
@@ -1259,17 +1380,50 @@ impl Store {
                 principal,
                 norm_email,
                 groups_json,
+                metadata_json,
                 actor,
                 now,
                 expire_time
             ],
         )?;
+        let auth_event = match kind {
+            "user_invite" => Some(crate::hooks::HookEvent::AuthInviteCreated),
+            "password_reset" => Some(crate::hooks::HookEvent::AuthPasswordResetRequested),
+            "email_verify" => Some(crate::hooks::HookEvent::AuthEmailVerificationRequested),
+            _ => None,
+        };
+        let enqueued = if let Some(ev) = auth_event {
+            let actor_ctx = actor_context_for_path_on_tx(&tx, actor);
+            crate::hooks::enqueue_auth_hooks_on_tx(
+                &tx,
+                ev,
+                &crate::hooks::AuthHookEventInput {
+                    token_id: &id,
+                    token_kind: kind,
+                    verification_token: &raw_token,
+                    email: norm_email.as_deref(),
+                    principal,
+                    groups: &canon_groups,
+                    metadata: clean_metadata.as_ref(),
+                    expire_time: &expire_time,
+                    created_by: actor,
+                    actor: &actor_ctx,
+                },
+            )?
+        } else {
+            Vec::new()
+        };
         log_event_conn(
-            &conn,
+            &tx,
             actor,
             &format!("auth.{kind}.create"),
             principal.or(norm_email.as_deref()).unwrap_or(&id),
         )?;
+        tx.commit()?;
+        drop(conn);
+        if !enqueued.is_empty() {
+            self.notify_outbox_invocations(&enqueued);
+        }
         Ok(VerificationTokenResult {
             id,
             token: raw_token,
@@ -1277,6 +1431,7 @@ impl Store {
             principal: principal.map(str::to_string),
             email: norm_email,
             groups: canon_groups,
+            metadata: clean_metadata,
             expire_time,
         })
     }
@@ -1288,8 +1443,9 @@ impl Store {
         let mut out = Vec::new();
         let map_row = |r: &rusqlite::Row<'_>| -> rusqlite::Result<UserInvite> {
             let groups_json: String = r.get(2)?;
-            let expire_time: String = r.get(5)?;
-            let consumed_time: Option<String> = r.get(6)?;
+            let metadata_json: String = r.get(3)?;
+            let expire_time: String = r.get(6)?;
+            let consumed_time: Option<String> = r.get(7)?;
             let status = if consumed_time.is_some() {
                 "accepted".to_string()
             } else if expire_time <= now {
@@ -1301,17 +1457,18 @@ impl Store {
                 id: r.get(0)?,
                 email: r.get(1)?,
                 groups: serde_json::from_str(&groups_json).unwrap_or_default(),
-                created_by: r.get(3)?,
-                create_time: r.get(4)?,
+                metadata: parse_invite_metadata(&metadata_json),
+                created_by: r.get(4)?,
+                create_time: r.get(5)?,
                 expire_time,
                 consumed_time,
-                principal: r.get(7)?,
+                principal: r.get(8)?,
                 status,
             })
         };
         if let Some(creator) = created_by {
             let mut stmt = conn.prepare(
-                "SELECT id, email, groups_json, created_by, create_time, expire_time, consumed_time, principal
+                "SELECT id, email, groups_json, metadata_json, created_by, create_time, expire_time, consumed_time, principal
                  FROM auth_verification_tokens
                  WHERE kind = 'user_invite' AND created_by = ?1
                  ORDER BY create_time DESC",
@@ -1322,7 +1479,7 @@ impl Store {
             }
         } else {
             let mut stmt = conn.prepare(
-                "SELECT id, email, groups_json, created_by, create_time, expire_time, consumed_time, principal
+                "SELECT id, email, groups_json, metadata_json, created_by, create_time, expire_time, consumed_time, principal
                  FROM auth_verification_tokens
                  WHERE kind = 'user_invite'
                  ORDER BY create_time DESC",

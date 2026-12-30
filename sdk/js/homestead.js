@@ -3819,6 +3819,10 @@ function buildClientCore({
         afterCreate(collection, fn) { hookHandlers.set(`after_create:${collection}`, fn); return api; },
         afterUpdate(collection, fn) { hookHandlers.set(`after_update:${collection}`, fn); return api; },
         afterDelete(collection, fn) { hookHandlers.set(`after_delete:${collection}`, fn); return api; },
+        onHook(event, collection, fn) { hookHandlers.set(`${event}:${collection}`, fn); return api; },
+        onAuthInviteCreated(fn) { hookHandlers.set("auth_invite_created:auth", fn); return api; },
+        onAuthPasswordResetRequested(fn) { hookHandlers.set("auth_password_reset_requested:auth", fn); return api; },
+        onAuthEmailVerificationRequested(fn) { hookHandlers.set("auth_email_verification_requested:auth", fn); return api; },
         action(key, fn) { actionHandlers.set(String(key), fn); return api; },
         async pollOnce(pollOpts = {}) {
           const body = {
