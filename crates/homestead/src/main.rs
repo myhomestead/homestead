@@ -99,6 +99,21 @@ fn open_browser(url: &str) {
         .spawn();
 }
 
+fn shutdown_grace_period() -> std::time::Duration {
+    let secs = std::env::var("HOMESTEAD_SHUTDOWN_TIMEOUT_SECS")
+        .ok()
+        .and_then(|s| s.trim().parse::<u64>().ok())
+        .unwrap_or(10)
+        .clamp(1, 300);
+    std::time::Duration::from_secs(secs)
+}
+
+async fn wait_and_shutdown(running: homestead_server::serve::Running) {
+    let sig = homestead_server::serve::shutdown_signal().await;
+    eprintln!("\nReceived {sig}, shutting down gracefully...");
+    running.shutdown(shutdown_grace_period()).await;
+}
+
 fn client() -> Client {
     Client::from_config(load_config().unwrap_or_else(|e| fail(e)))
 }
@@ -384,7 +399,7 @@ async fn main() {
                 }
             }
             println!("\nPress Ctrl-C to stop.");
-            let _ = tokio::signal::ctrl_c().await;
+            wait_and_shutdown(running).await;
         }
         "superuser" => {
             let dir = flag("--dir").map(PathBuf::from).unwrap_or_else(default_dir);
@@ -1821,7 +1836,7 @@ async fn main() {
                 open_browser(&primary_url);
             }
             println!("\nPress Ctrl-C to stop.");
-            let _ = tokio::signal::ctrl_c().await;
+            wait_and_shutdown(running).await;
         }
         "dev" => {
             let dir = flag("--dir")
@@ -2052,7 +2067,7 @@ async fn main() {
                 open_browser(&primary_url);
             }
             println!("\nWatching for changes. Press Ctrl-C to stop.");
-            let _ = tokio::signal::ctrl_c().await;
+            wait_and_shutdown(running).await;
         }
         "apply" => {
             let c = client();

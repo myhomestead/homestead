@@ -525,6 +525,20 @@ impl Store {
         Ok(digest.iter().map(|b| format!("{b:02x}")).collect())
     }
 
+    /// Flushes queued database writes on graceful shutdown.
+    ///
+    /// For local SQLite, runs a non-blocking `PRAGMA wal_checkpoint(PASSIVE)` through
+    /// the FIFO single-writer worker thread so every prior write is guaranteed committed
+    /// and unblocked WAL frames are flushed without contending with external WAL readers
+    /// such as Litestream. No-op for remote databases.
+    pub fn flush_on_shutdown(&self) -> Result<()> {
+        if self.db.is_remote() {
+            return Ok(());
+        }
+        let _ = self.conn().query_rows("PRAGMA wal_checkpoint(PASSIVE)", [])?;
+        Ok(())
+    }
+
     /// Returns the cached compiled policy AST for `collection`, compiling on first miss.
     pub(crate) fn compiled_policy(
         &self,
