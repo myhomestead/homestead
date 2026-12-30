@@ -29,7 +29,7 @@ base64 = "0.22"
 ureq = { version = "2", features = ["json"] }
 time = { version = "0.3", features = ["formatting", "parsing", "macros"] }
 axum = "0.8"
-tokio = { version = "1", features = ["macros", "rt-multi-thread", "net", "signal", "io-util", "fs", "process"] }
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "net", "signal", "io-util", "fs", "process", "sync"] }
 tower = { version = "0.5", features = ["util"] }
 http-body-util = "0.1"
 webauthn-rs = { version = "0.5", features = ["conditional-ui"] }
@@ -41,3 +41,4 @@ url = "2"
 regex = "1"
 serde_yaml_ng = "0.10"
 tar = "0.4"
+libsql = { version = "0.9", default-features = false, features = ["remote", "tls"] }

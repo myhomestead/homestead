@@ -14,6 +14,10 @@ categories = ["command-line-utilities", "web-programming::http-server"]
 name = "homestead"
 path = "src/main.rs"
 
+[features]
+default = []
+turso = ["homestead-core/turso", "homestead-server/turso"]
+
 [dependencies]
 homestead-core = { version = "0.3.0", path = "../core" }
 homestead-server = { version = "0.3.0", path = "../server" }
