@@ -197,6 +197,7 @@ Before opening your server to real users and AI agents:
 - [ ] **Per-agent velocity limits configured** (`homestead guardrails limits <app-id> --max-writes-per-hour ...`) so runaway agents trip into `propose_only` or `429` automatically.
 - [ ] **Local-only AI locks set** (`local_only: true`) for any app or agent handling sensitive records if cloud providers are also configured.
 - [ ] **HTTP webhook secrets set** and `HOMESTEAD_ALLOW_LOCAL_HOOK_URLS` left **unset** in production.
+- [ ] **External SPAs:** External browser apps authenticate via OAuth 2.1 PKCE using Homestead's built-in [Bearer-Only CORS](authentication.md#bearer-only-cors-for-external-apps) (no cross-origin cookies).
 
 ---
 

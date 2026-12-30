@@ -37,27 +37,27 @@ Whether a request arrives from your React app (`@myhomestead/sdk`), a `curl` scr
   └───────────────────────┘
 ```
 
-Because **every client hits the same policy and lifecycle engine**, an AI agent can never bypass a redaction rule or approval gate by calling REST instead of MCP, and your React UI automatically reflects every agent edit in real time over SSE.
+Every client hits the same policy and lifecycle engine. An AI agent cannot bypass a redaction rule or approval gate by calling REST instead of MCP. Your web UI also sees every agent edit in real time over SSE.
 
 ---
 
 ## How to Use Homestead (Opinionated Guidance)
 
-Inspired by single-binary tools like PocketBase, Homestead is intentionally opinionated. Knowing what it excels at—and where it draws boundaries—will save you time.
+Inspired by single-binary tools like PocketBase, Homestead makes deliberate tradeoffs. Knowing what it excels at—and where it draws boundaries—saves you time.
 
 ### What Homestead Is Built For
 
-- **Full-stack web and mobile apps with AI agents in the loop:** You get data modeling, auth, files, real-time sync, static hosting, and native MCP/approval controls in one deployable binary.
-- **Internal tools, ops hubs, and team SaaS:** Multi-tenant groups, expiring grants, `policy.approve` workflows, Slack/CLI/Console review queues, and 1-click undo out of the box.
-- **Local-first and self-hosted deployments:** Run on a \$5 VPS, a home server, a developer laptop, or a Docker container—backed by one SQLite file and encrypted deduplicated backups.
-- **Declarative, version-controlled backends:** Keep your entire schema, policy, hook, schedule, and prompt setup in `homestead.yaml` and sync changes safely with `homestead apply`.
+- **Full-stack web and mobile apps with AI agents:** Data modeling, auth, files, real-time sync, static hosting, and MCP approval controls ship in one binary.
+- **Internal tools, ops hubs, and team SaaS:** You get multi-tenant groups, expiring grants, `policy.approve` workflows, review queues (Console, CLI, Slack, macOS), and 1-click undo.
+- **Local-first and self-hosted deployments:** Run on a \$5 VPS, a home server, a laptop, or Docker. Everything lives in one SQLite file with encrypted deduplicated backups.
+- **Declarative, version-controlled backends:** Keep schemas, policies, hooks, schedules, and prompts in `homestead.yaml`, and deploy safe diffs with `homestead apply`.
 
 ### Keep in Mind (Deliberate Tradeoffs)
 
-- **Single-node SQLite (WAL mode), not horizontally sharded Postgres:** Homestead scales vertically to tens of thousands of reads/sec and millions of records on one machine with sub-millisecond local I/O. If you need multi-region active-active write sharding across dozens of database servers, use a distributed SQL database instead.
-- **No embedded JavaScript VM:** Instead of running untrusted JS inside the database process, Homestead runs custom logic via **zero-worker AI handlers** (for classification/extraction/drafting), **Pull Workers** (any language over outbound long-poll, no open port), **signed HTTP webhooks**, or **in-process Rust traits** (`Homestead::builder`).
-- **Two built-in primitives (`users` and `blobs`):** Every other table is a dynamic collection you define. Server operators (`superusers`) live in a separate table and never leak into app user lists or agent tokens.
-- **AEP REST conventions everywhere:** Resource paths are `{collection}/{id}` (lowercase, letter-prefixed IDs up to 63 chars), updates use `PATCH` with RFC 7396 JSON Merge Patch + `ETag`/`If-Match`, errors return RFC 9457 `application/problem+json`, and long-running approvals return AEP-151 `202 Accepted` Operations.
+- **Single-node SQLite (WAL), not horizontally sharded Postgres:** Homestead scales vertically to tens of thousands of reads/sec and millions of records on one machine. If you need multi-region active-active write sharding, pick a distributed SQL database instead.
+- **No embedded JavaScript VM:** Homestead keeps untrusted code out of the database process. Run custom logic via **zero-worker AI handlers**, **Pull Workers** (any language, no open port), **signed HTTP webhooks**, or **in-process Rust traits** (`Homestead::builder`).
+- **Two built-in primitives (`users` and `blobs`):** Every other table is a dynamic collection you define. Server operators (`superusers`) live in an isolated table and never leak into app user lists or agent tokens.
+- **AEP REST conventions everywhere:** Resource paths use `{collection}/{id}` (lowercase, letter-prefixed IDs up to 63 chars). Updates use `PATCH` with RFC 7396 JSON Merge Patch + `ETag`/`If-Match`. Errors return RFC 9457 `application/problem+json`, and pending approvals return AEP-151 `202 Accepted` Operations.
 
 ---
 

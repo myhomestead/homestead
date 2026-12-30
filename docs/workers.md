@@ -36,7 +36,7 @@ A **Pull Worker** connects *outbound* to Homestead over standard HTTP long-poll 
 3. ### Run the Worker Process (`@myhomestead/sdk`)
 
    ```ts
-   import { createClient } from "@myhomestead/sdk";
+   import { createClient, HomesteadError } from "@myhomestead/sdk";
 
    const hs = createClient({ url: "http://localhost:8787" });
    const worker = hs.worker("payout-worker", {
@@ -45,6 +45,7 @@ A **Pull Worker** connects *outbound* to Homestead over standard HTTP long-poll 
    });
 
    // Synchronous before_update validator (can allow, mutate, reject, or require_proposal)
+   // Note: set `can_require_proposal: true` on the hook if it may return `require_proposal`.
    worker.beforeUpdate("expenses", async (ctx) => {
      if (ctx.next.amount > 10_000) {
        return {
@@ -59,13 +60,20 @@ A **Pull Worker** connects *outbound* to Homestead over standard HTTP long-poll 
 
    // Durable after_update side effect (automatically retried on error)
    worker.afterUpdate("expenses", async (ctx) => {
-     // Use immutable `ctx.invocation_id` to guarantee idempotency across retries
-     await ctx.hs!.collection("payouts").create({
-       invocation_id: ctx.invocation_id,
-       expense: ctx.record.path,
-       amount: ctx.record.amount,
-       status: "paid",
-     });
+     // Pass immutable `ctx.invocation_id` as the record ID so retries never double-create
+     try {
+       await ctx.hs!.collection("payouts").create(
+         {
+           invocation_id: ctx.invocation_id,
+           expense: ctx.record.path,
+           amount: ctx.record.amount,
+           status: "paid",
+         },
+         { id: ctx.invocation_id },
+       );
+     } catch (err) {
+       if (!(err instanceof HomesteadError && err.status === 409)) throw err;
+     }
 
      await ctx.hs!.collection("expenses").update(ctx.record.path, {
        payout_status: "paid",

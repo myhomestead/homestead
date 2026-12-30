@@ -58,8 +58,8 @@ Every top-level block except `api_version` and `blueprint` is optional:
 api_version: homestead/v1
 
 blueprint:
-  id: expense-hub
-  name: Team Expense Hub
+  id: expense-tracker
+  name: Team Expense Tracker
   version: 0.1.0
   description: Expenses with human-in-the-loop approvals and weekly AI digests
   license: MIT

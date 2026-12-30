@@ -117,13 +117,20 @@ Here is what happens behind the scenes in [`examples/expense-approval-agent/`](.
        throw new Error("Simulated 503 payment gateway timeout");
      }
 
-     // Idempotent payout keyed on the immutable `ctx.invocation_id`
-     await ctx.hs!.collection("payouts").create({
-       invocation_id: ctx.invocation_id,
-       expense: ctx.record.path,
-       amount: ctx.record.amount,
-       status: "paid",
-     });
+     // Idempotent payout keyed on the immutable `ctx.invocation_id` (409 = already created)
+     try {
+       await ctx.hs!.collection("payouts").create(
+         {
+           invocation_id: ctx.invocation_id,
+           expense: ctx.record.path,
+           amount: ctx.record.amount,
+           status: "paid",
+         },
+         { id: ctx.invocation_id },
+       );
+     } catch (err) {
+       if (!(err instanceof HomesteadError && err.status === 409)) throw err;
+     }
 
      await ctx.hs!.collection("expenses").update(ctx.record.path, {
        payout_status: "paid",

@@ -65,7 +65,10 @@ Restore runs on a **fresh Homestead instance before first-run setup** (so you ne
 3. Select either your encrypted deduplicated backup folder (`POST /v1/homestead:restoreFromFolder`) or a portable `.hsbackup` file (`POST /v1/homestead:restore`), enter your recovery key, and submit.
 
 #### Headless / Scripted HTTP Restore
-Start a fresh `homestead serve` (note the printed one-time `Setup code`), then restore over HTTP:
+Start a fresh `homestead serve` pointing at an empty `--dir` / `--db` (note the printed one-time `Setup code`), then restore over HTTP:
+
+> [!WARNING]
+> **Do not** set `HOMESTEAD_SUPERUSER_EMAIL` / `HOMESTEAD_SUPERUSER_PASSWORD` before restoring. Those env vars auto-complete first-run setup on startup, which closes the pre-setup `:restore` / `:restoreFromFolder` endpoints.
 
 ```sh
 # Restore from a deduplicated backup folder on the server
@@ -79,6 +82,7 @@ curl -X POST http://127.0.0.1:8787/v1/homestead:restoreFromFolder \
 curl -X POST http://127.0.0.1:8787/v1/homestead:restore \
   -H "X-Setup-Code: $SETUP_CODE" \
   -H "X-Recovery-Key: $RECOVERY_KEY" \
+  -H "Content-Type: application/octet-stream" \
   --data-binary @homestead-2026-12-29.hsbackup
 ```
 <!-- tabs:end -->
