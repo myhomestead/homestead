@@ -2,7 +2,7 @@
 //! write-rate / blast-radius circuit breakers (`agent_write_limits`).
 
 use chrono::{Duration, Utc};
-use rusqlite::{params, Connection, OptionalExtension};
+use crate::db::{params, DbConn as Connection, OptionalExt as OptionalExtension};
 use serde::{Deserialize, Serialize};
 
 use crate::policy::ActorContext;
@@ -197,7 +197,6 @@ pub(crate) fn get_agent_write_limits_conn(
         },
     )
     .optional()
-    .map_err(Into::into)
 }
 
 pub(crate) fn set_agent_write_limits_conn(
@@ -413,7 +412,6 @@ impl Store {
             })
         })?;
         rows.collect::<std::result::Result<Vec<_>, _>>()
-            .map_err(Into::into)
     }
 
     /// Creates or replaces per-agent write/delete circuit breakers for `app_id`.

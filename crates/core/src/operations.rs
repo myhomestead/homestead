@@ -8,7 +8,10 @@
 //! `changes` (`collection = "operations"`) so callers waiting on `/v1/changes`
 //! wake up immediately.
 
-use rusqlite::{params, Connection, OptionalExtension};
+use crate::db::{
+    params, params_from_iter, DbConn as Connection, OptionalExt as OptionalExtension, SqlRow,
+    SqlValue,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
@@ -210,7 +213,7 @@ pub(crate) fn get_operation_row(conn: &Connection, id: &str) -> Result<Operation
     .ok_or_else(|| Error::NotFound(format!("operations/{id} not found")))
 }
 
-fn row_to_operation(r: &rusqlite::Row<'_>) -> rusqlite::Result<OperationRow> {
+fn row_to_operation(r: &SqlRow) -> Result<OperationRow> {
     let id: String = r.get(0)?;
     let actor: String = r.get(1)?;
     let done: i64 = r.get(2)?;
@@ -261,21 +264,21 @@ impl Store {
             "SELECT id, actor, done, metadata, response, error, proposal_id
              FROM operations WHERE 1=1",
         );
-        let mut params_vec: Vec<rusqlite::types::Value> = Vec::new();
+        let mut params_vec: Vec<SqlValue> = Vec::new();
         if !is_admin {
             sql.push_str(" AND actor = ?");
-            params_vec.push(rusqlite::types::Value::Text(who.path()));
+            params_vec.push(SqlValue::Text(who.path()));
         }
         if let Some(d) = done {
             sql.push_str(" AND done = ?");
-            params_vec.push(rusqlite::types::Value::Integer(if d { 1 } else { 0 }));
+            params_vec.push(SqlValue::Integer(if d { 1 } else { 0 }));
         }
         sql.push_str(" ORDER BY create_time DESC, id DESC LIMIT ?");
-        params_vec.push(rusqlite::types::Value::Integer(limit));
+        params_vec.push(SqlValue::Integer(limit));
 
         let mut stmt = conn.prepare(&sql)?;
         let rows = stmt
-            .query_map(rusqlite::params_from_iter(params_vec), row_to_operation)?
+            .query_map(params_from_iter(params_vec), row_to_operation)?
             .collect::<std::result::Result<Vec<_>, _>>()?;
         Ok(rows.into_iter().map(|r| r.op).collect())
     }

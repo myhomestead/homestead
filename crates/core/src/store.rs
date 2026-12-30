@@ -12,8 +12,10 @@ use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
-use rusqlite::types::Value as SqlValue;
-use rusqlite::{params, params_from_iter, Connection, OptionalExtension};
+use crate::db::{
+    params, params_from_iter, DbBackend, DbConn as Connection, OptionalExt as OptionalExtension,
+    SqlRow, SqlValue, SqliteBackend,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
@@ -196,7 +198,7 @@ pub type SchemaObserver = Arc<dyn Fn() + Send + Sync>;
 pub type OutboxObserver = Arc<dyn Fn(&[crate::hooks::Invocation]) + Send + Sync>;
 
 pub struct Store {
-    conn: Mutex<Connection>,
+    pub(crate) db: Arc<dyn DbBackend>,
     /// Folder holding local temp staging files and (when using LocalFsBlobBackend) uploaded files.
     pub(crate) blob_dir: std::path::PathBuf,
     /// Pluggable content-addressed blob storage backend (Local FS by default, or S3/R2).
@@ -366,12 +368,27 @@ impl Store {
         dir.push(".files");
         let mut secret = path.as_os_str().to_owned();
         secret.push(".ai-secrets");
-        Self::init(
-            Connection::open(path)?,
-            dir.into(),
-            blob_backend,
-            Some(secret.into()),
-        )
+        let db: Arc<dyn DbBackend> = Arc::new(SqliteBackend::open(path)?);
+        Self::init(db, dir.into(), blob_backend, Some(secret.into()))
+    }
+
+    /// Opens a store backed by any pluggable [`DbBackend`] (e.g., local SQLite or Turso/libSQL)
+    /// and a local filesystem blob directory.
+    pub fn open_with_db(db: Arc<dyn DbBackend>, blob_dir: std::path::PathBuf) -> Result<Self> {
+        let blob_backend = Arc::new(crate::blob_store::LocalFsBlobBackend::new(
+            blob_dir.clone(),
+        )?);
+        Self::open_with_db_and_blobs(db, blob_dir, blob_backend, None)
+    }
+
+    /// Opens a store backed by both a pluggable [`DbBackend`] and a pluggable [`crate::BlobBackend`].
+    pub fn open_with_db_and_blobs(
+        db: Arc<dyn DbBackend>,
+        blob_dir: std::path::PathBuf,
+        blob_backend: Arc<dyn crate::blob_store::BlobBackend>,
+        ai_secret_path: Option<std::path::PathBuf>,
+    ) -> Result<Self> {
+        Self::init(db, blob_dir, blob_backend, ai_secret_path)
     }
 
     /// An in-memory database, with uploaded blobs in a fresh temporary folder.
@@ -379,7 +396,8 @@ impl Store {
         let id = ids::random(12);
         let dir = std::env::temp_dir().join(format!("homestead-{id}"));
         let backend = Arc::new(crate::blob_store::LocalFsBlobBackend::new(dir.clone())?);
-        Self::init(Connection::open_in_memory()?, dir, backend, None)
+        let db: Arc<dyn DbBackend> = Arc::new(SqliteBackend::open_in_memory()?);
+        Self::init(db, dir, backend, None)
     }
 
     /// An in-memory database backed by a custom [`crate::BlobBackend`].
@@ -388,7 +406,13 @@ impl Store {
     ) -> Result<Self> {
         let id = ids::random(12);
         let dir = std::env::temp_dir().join(format!("homestead-{id}"));
-        Self::init(Connection::open_in_memory()?, dir, blob_backend, None)
+        let db: Arc<dyn DbBackend> = Arc::new(SqliteBackend::open_in_memory()?);
+        Self::init(db, dir, blob_backend, None)
+    }
+
+    /// Returns the active [`DbBackend`].
+    pub fn db_backend(&self) -> &Arc<dyn DbBackend> {
+        &self.db
     }
 
     /// Returns the active [`crate::BlobBackend`].
@@ -402,21 +426,24 @@ impl Store {
     }
 
     fn init(
-        conn: Connection,
+        db: Arc<dyn DbBackend>,
         blob_dir: std::path::PathBuf,
         blob_backend: Arc<dyn crate::blob_store::BlobBackend>,
         ai_secret_path: Option<std::path::PathBuf>,
     ) -> Result<Self> {
         std::fs::create_dir_all(&blob_dir)
             .map_err(|e| Error::Internal(format!("can't create {}: {e}", blob_dir.display())))?;
-        conn.execute_batch("PRAGMA journal_mode = WAL;")?;
+        let conn = Connection::from_backend(Arc::clone(&db));
+        if !db.is_remote() {
+            conn.execute_batch("PRAGMA journal_mode = WAL;")?;
+        }
         ensure_schema(&conn)?;
         let initial_secrets = ai_secret_path
             .as_deref()
             .map(crate::ai::read_secrets_file)
             .unwrap_or_default();
         Ok(Store {
-            conn: Mutex::new(conn),
+            db,
             blob_dir,
             blob_backend,
             ai_secret_path,
@@ -429,8 +456,8 @@ impl Store {
         })
     }
 
-    pub(crate) fn conn(&self) -> std::sync::MutexGuard<'_, Connection> {
-        self.conn.lock().expect("store lock poisoned")
+    pub(crate) fn conn(&self) -> Connection {
+        Connection::from_backend(Arc::clone(&self.db))
     }
 
     /// Returns the cached compiled policy AST for `collection`, compiling on first miss.
@@ -1794,7 +1821,7 @@ impl Store {
                 snapshot: serde_json::from_str(&snapshot).unwrap_or(Value::Null),
             })
         })?;
-        Ok(rows.collect::<std::result::Result<_, _>>()?)
+        rows.collect::<std::result::Result<_, _>>()
     }
 
     /// Links two existing resources (top-level or nested) with a relationship name, such as `paid_by`.
@@ -2188,7 +2215,7 @@ fn decode_token(token: &str) -> Result<i64> {
         .ok_or_else(|| Error::invalid("page_token is not valid"))
 }
 
-fn row_to_collection(r: &rusqlite::Row<'_>) -> rusqlite::Result<Result<Collection>> {
+fn row_to_collection(r: &SqlRow) -> Result<Result<Collection>> {
     let fields_raw: String = r.get(5)?;
     let fields = match serde_json::from_str(&fields_raw) {
         Ok(f) => f,
@@ -2210,7 +2237,7 @@ fn row_to_collection(r: &rusqlite::Row<'_>) -> rusqlite::Result<Result<Collectio
         },
         _ => None,
     };
-    let parent: Option<String> = r.get::<_, Option<String>>(1)?.filter(|s| !s.is_empty());
+    let parent: Option<String> = r.get::<Option<String>>(1)?.filter(|s| !s.is_empty());
     Ok(Ok(Collection {
         name: r.get(0)?,
         parent,
@@ -2293,11 +2320,11 @@ pub(crate) fn get_row_by_path(conn: &Connection, path: &str) -> Result<Resource>
     .ok_or_else(|| Error::NotFound(format!("{path} not found")))?
 }
 
-pub(crate) fn row_to_resource_pub(r: &rusqlite::Row<'_>) -> rusqlite::Result<Result<Resource>> {
+pub(crate) fn row_to_resource_pub(r: &SqlRow) -> Result<Result<Resource>> {
     row_to_resource(r)
 }
 
-fn row_to_resource(r: &rusqlite::Row<'_>) -> rusqlite::Result<Result<Resource>> {
+fn row_to_resource(r: &SqlRow) -> Result<Result<Resource>> {
     let data: String = r.get(4)?;
     let data = match serde_json::from_str::<Value>(&data) {
         Ok(Value::Object(m)) => m,
@@ -2938,20 +2965,18 @@ fn migrate_record_embeddings_conn(conn: &Connection) -> Result<()> {
             "SELECT path, collection, owner, model_id, text_hash, vector_json, update_time
              FROM record_embeddings",
         )?;
-        let out = stmt
-            .query_map([], |r| {
-                Ok((
-                    r.get(0)?,
-                    r.get(1)?,
-                    r.get(2)?,
-                    r.get(3)?,
-                    r.get(4)?,
-                    r.get(5)?,
-                    r.get(6)?,
-                ))
-            })?
-            .collect::<std::result::Result<Vec<_>, _>>()?;
-        out
+        stmt.query_map([], |r| {
+            Ok((
+                r.get(0)?,
+                r.get(1)?,
+                r.get(2)?,
+                r.get(3)?,
+                r.get(4)?,
+                r.get(5)?,
+                r.get(6)?,
+            ))
+        })?
+        .collect::<std::result::Result<Vec<_>, _>>()?
     };
     conn.execute_batch(
         "DROP TABLE record_embeddings;
@@ -3184,9 +3209,9 @@ impl Store {
         let mut stmt = conn.prepare(&sql)?;
         let rows = stmt.query_map(params_from_iter(values), |r| {
             Ok((
-                r.get::<_, String>(0)?,
-                r.get::<_, Option<Vec<u8>>>(1)?,
-                r.get::<_, String>(2)?,
+                r.get::<String>(0)?,
+                r.get::<Option<Vec<u8>>>(1)?,
+                r.get::<String>(2)?,
             ))
         })?;
         let mut best_by_path: HashMap<String, f32> = HashMap::new();
@@ -3241,10 +3266,10 @@ impl Store {
         )?;
         let rows = stmt.query_map(params![collection, model_id], |r| {
             Ok((
-                r.get::<_, String>(0)?,
-                r.get::<_, String>(1)?,
-                r.get::<_, Option<Vec<u8>>>(2)?,
-                r.get::<_, String>(3)?,
+                r.get::<String>(0)?,
+                r.get::<String>(1)?,
+                r.get::<Option<Vec<u8>>>(2)?,
+                r.get::<String>(3)?,
             ))
         })?;
         let mut best_by_path: HashMap<String, f32> = HashMap::new();
@@ -3294,11 +3319,11 @@ impl Store {
     /// How many live records a collection holds.
     pub fn count(&self, collection: &str) -> Result<i64> {
         self.collection(collection)?;
-        Ok(self.conn().query_row(
+        self.conn().query_row(
             "SELECT COUNT(*) FROM records WHERE collection = ?1 AND delete_time IS NULL",
             params![collection],
             |r| r.get(0),
-        )?)
+        )
     }
 
     /// Sets a plain setting, such as the Homestead's name.

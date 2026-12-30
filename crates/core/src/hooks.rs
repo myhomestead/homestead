@@ -6,7 +6,10 @@
 use std::collections::BTreeMap;
 
 use chrono::{DateTime, Datelike, Duration as ChronoDuration, TimeZone, Timelike, Utc};
-use rusqlite::{params, Connection, OptionalExtension};
+use crate::db::{
+    params, params_from_iter, DbConn as Connection, OptionalExt as OptionalExtension, SqlRow,
+    SqlValue,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
@@ -1573,7 +1576,7 @@ fn backoff_seconds(attempt: i64) -> i64 {
     base.min(300)
 }
 
-fn worker_from_row(r: &rusqlite::Row<'_>, online_cutoff: &str) -> rusqlite::Result<Worker> {
+fn worker_from_row(r: &SqlRow, online_cutoff: &str) -> Result<Worker> {
     let id: String = r.get(0)?;
     let disabled: i64 = r.get(3)?;
     let last_hb: Option<String> = r.get(4)?;
@@ -1596,7 +1599,7 @@ fn worker_from_row(r: &rusqlite::Row<'_>, online_cutoff: &str) -> rusqlite::Resu
     })
 }
 
-fn hook_from_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Hook> {
+fn hook_from_row(r: &SqlRow) -> Result<Hook> {
     let id: String = r.get(0)?;
     let event_s: String = r.get(4)?;
     let transport_s: String = r.get(8)?;
@@ -1615,7 +1618,7 @@ fn hook_from_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Hook> {
         collection: r.get(3)?,
         event: HookEvent::parse(&event_s).unwrap_or(HookEvent::AfterCreate),
         priority: r.get(5)?,
-        enabled: r.get::<_, i64>(6)? != 0,
+        enabled: r.get::<i64>(6)? != 0,
         filter_cel: r.get(7)?,
         transport: TransportKind::parse(&transport_s).unwrap_or(TransportKind::Pull),
         worker_id: r.get(9)?,
@@ -1626,18 +1629,18 @@ fn hook_from_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Hook> {
         timeout_ms: r.get(13)?,
         failure_policy: FailurePolicy::parse(&fp_s).unwrap_or(FailurePolicy::FailClosed),
         max_attempts: r.get(15)?,
-        recheck_on_approval: r.get::<_, i64>(16)? != 0,
+        recheck_on_approval: r.get::<i64>(16)? != 0,
         token_mode: TokenMode::parse(&tm_s).unwrap_or(TokenMode::None),
         token_scopes: serde_json::from_str(&scopes_s).unwrap_or_default(),
-        allow_self_trigger: r.get::<_, i64>(19)? != 0,
+        allow_self_trigger: r.get::<i64>(19)? != 0,
         mutates_fields: serde_json::from_str(&mutates_s).unwrap_or_default(),
-        can_require_proposal: r.get::<_, i64>(21)? != 0,
+        can_require_proposal: r.get::<i64>(21)? != 0,
         create_time: r.get(22)?,
         update_time: r.get(23)?,
     })
 }
 
-fn action_from_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Action> {
+fn action_from_row(r: &SqlRow) -> Result<Action> {
     let id: String = r.get(0)?;
     let scope_s: String = r.get(2)?;
     let mode_s: String = r.get(7)?;
@@ -1657,7 +1660,7 @@ fn action_from_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Action> {
         collection: r.get(3)?,
         display_name: r.get(4)?,
         description: r.get(5)?,
-        enabled: r.get::<_, i64>(6)? != 0,
+        enabled: r.get::<i64>(6)? != 0,
         execution_mode: ExecutionMode::parse(&mode_s).unwrap_or(ExecutionMode::Sync),
         input_schema: serde_json::from_str(&in_s)
             .unwrap_or_else(|_| json!({"type":"object","properties":{}})),
@@ -1672,7 +1675,7 @@ fn action_from_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Action> {
         max_attempts: r.get(16)?,
         allow_cel: r.get(17)?,
         require_proposal_cel: r.get(18)?,
-        expose_mcp: r.get::<_, i64>(19)? != 0,
+        expose_mcp: r.get::<i64>(19)? != 0,
         token_mode: TokenMode::parse(&tm_s).unwrap_or(TokenMode::DelegatedActor),
         token_scopes: serde_json::from_str(&scopes_s).unwrap_or_default(),
         create_time: r.get(22)?,
@@ -1680,7 +1683,7 @@ fn action_from_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Action> {
     })
 }
 
-fn schedule_from_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Schedule> {
+fn schedule_from_row(r: &SqlRow) -> Result<Schedule> {
     let id: String = r.get(0)?;
     let tk_s: String = r.get(6)?;
     let headers_s: String = r.get(10)?;
@@ -1696,7 +1699,7 @@ fn schedule_from_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Schedule> {
         description: r.get(2)?,
         cron_expr: r.get(3)?,
         timezone: r.get(4)?,
-        enabled: r.get::<_, i64>(5)? != 0,
+        enabled: r.get::<i64>(5)? != 0,
         target_kind: ScheduleTargetKind::parse(&tk_s).unwrap_or(ScheduleTargetKind::Ai),
         action_id: r.get(7)?,
         worker_id: r.get(8)?,
@@ -1716,7 +1719,7 @@ fn schedule_from_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Schedule> {
     })
 }
 
-fn invocation_from_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Invocation> {
+fn invocation_from_row(r: &SqlRow) -> Result<Invocation> {
     let id: String = r.get(0)?;
     let mode_s: String = r.get(2)?;
     let transport_s: String = r.get(5)?;
@@ -2656,7 +2659,7 @@ impl Store {
              FROM workers ORDER BY create_time ASC, id ASC",
         )?;
         let rows = stmt.query_map([], |r| worker_from_row(r, &cutoff))?;
-        Ok(rows.collect::<std::result::Result<_, _>>()?)
+        rows.collect::<std::result::Result<_, _>>()
     }
 
     pub fn update_worker(&self, id: &str, patch: UpdateWorkerInput) -> Result<Worker> {
@@ -2985,14 +2988,14 @@ impl Store {
         let conn = self.conn();
         let mut sql = String::from(HOOK_SELECT);
         let mut clauses: Vec<&str> = Vec::new();
-        let mut params_vec: Vec<rusqlite::types::Value> = Vec::new();
+        let mut params_vec: Vec<SqlValue> = Vec::new();
         if let Some(c) = collection {
             clauses.push("h.collection = ?");
-            params_vec.push(rusqlite::types::Value::Text(c.to_string()));
+            params_vec.push(SqlValue::Text(c.to_string()));
         }
         if let Some(ev) = event {
             clauses.push("h.event = ?");
-            params_vec.push(rusqlite::types::Value::Text(ev.as_str().to_string()));
+            params_vec.push(SqlValue::Text(ev.as_str().to_string()));
         }
         if !clauses.is_empty() {
             sql.push_str(" WHERE ");
@@ -3000,8 +3003,8 @@ impl Store {
         }
         sql.push_str(" ORDER BY h.collection ASC, h.event ASC, h.priority ASC, h.id ASC");
         let mut stmt = conn.prepare(&sql)?;
-        let rows = stmt.query_map(rusqlite::params_from_iter(params_vec), hook_from_row)?;
-        Ok(rows.collect::<std::result::Result<_, _>>()?)
+        let rows = stmt.query_map(params_from_iter(params_vec), hook_from_row)?;
+        rows.collect::<std::result::Result<_, _>>()
     }
 
     pub fn update_hook(&self, id: &str, patch: UpdateHookInput) -> Result<Hook> {
@@ -3164,7 +3167,7 @@ impl Store {
         );
         let mut stmt = conn.prepare(&sql)?;
         let rows = stmt.query_map(params![collection], hook_from_row)?;
-        Ok(rows.collect::<std::result::Result<_, _>>()?)
+        rows.collect::<std::result::Result<_, _>>()
     }
 
     pub fn hook_summaries_for_collection(&self, collection: &str) -> Result<Vec<HookSummary>> {
@@ -3205,14 +3208,13 @@ impl Store {
 
     /// Returns the raw HMAC signing secret for an HTTP hook or action (server-internal only).
     pub fn hook_signing_secret(&self, target_kind: &str, target_id: &str) -> Result<Option<String>> {
-        Ok(self
-            .conn()
+        self.conn()
             .query_row(
                 "SELECT signing_secret FROM hook_secrets WHERE target_kind = ?1 AND target_id = ?2",
                 params![target_kind, target_id],
                 |r| r.get(0),
             )
-            .optional()?)
+            .optional()
     }
 
     // ── Actions ─────────────────────────────────────────────────────────────
@@ -3441,7 +3443,7 @@ impl Store {
         );
         let mut stmt = conn.prepare(&sql)?;
         let rows = stmt.query_map([], action_from_row)?;
-        Ok(rows.collect::<std::result::Result<_, _>>()?)
+        rows.collect::<std::result::Result<_, _>>()
     }
 
     pub fn action_summaries_for_collection(&self, collection: &str) -> Result<Vec<ActionSummary>> {
@@ -3723,7 +3725,7 @@ impl Store {
         let sql = format!("{SCHEDULE_SELECT} ORDER BY sc.create_time ASC, sc.id ASC");
         let mut stmt = conn.prepare(&sql)?;
         let rows = stmt.query_map([], schedule_from_row)?;
-        Ok(rows.collect::<std::result::Result<_, _>>()?)
+        rows.collect::<std::result::Result<_, _>>()
     }
 
     pub fn update_schedule(&self, id: &str, patch: UpdateScheduleInput) -> Result<Schedule> {
@@ -4172,26 +4174,26 @@ impl Store {
         let conn = self.conn();
         let mut sql = String::from(INVOCATION_SELECT);
         let mut clauses: Vec<&str> = Vec::new();
-        let mut vals: Vec<rusqlite::types::Value> = Vec::new();
+        let mut vals: Vec<SqlValue> = Vec::new();
         if let Some(tk) = params_in.target_kind {
             clauses.push("target_kind = ?");
-            vals.push(rusqlite::types::Value::Text(tk));
+            vals.push(SqlValue::Text(tk));
         }
         if let Some(tid) = params_in.target_id {
             clauses.push("target_id = ?");
-            vals.push(rusqlite::types::Value::Text(tid));
+            vals.push(SqlValue::Text(tid));
         }
         if let Some(wid) = params_in.worker_id {
             clauses.push("worker_id = ?");
-            vals.push(rusqlite::types::Value::Text(wid));
+            vals.push(SqlValue::Text(wid));
         }
         if let Some(c) = params_in.collection {
             clauses.push("collection = ?");
-            vals.push(rusqlite::types::Value::Text(c));
+            vals.push(SqlValue::Text(c));
         }
         if let Some(st) = params_in.status {
             clauses.push("status = ?");
-            vals.push(rusqlite::types::Value::Text(st.as_str().to_string()));
+            vals.push(SqlValue::Text(st.as_str().to_string()));
         }
         if !clauses.is_empty() {
             sql.push_str(" WHERE ");
@@ -4199,10 +4201,10 @@ impl Store {
         }
         let limit = params_in.limit.unwrap_or(100).clamp(1, 500);
         sql.push_str(" ORDER BY create_time DESC, id DESC LIMIT ?");
-        vals.push(rusqlite::types::Value::Integer(limit));
+        vals.push(SqlValue::Integer(limit));
         let mut stmt = conn.prepare(&sql)?;
-        let rows = stmt.query_map(rusqlite::params_from_iter(vals), invocation_from_row)?;
-        Ok(rows.collect::<std::result::Result<_, _>>()?)
+        let rows = stmt.query_map(params_from_iter(vals), invocation_from_row)?;
+        rows.collect::<std::result::Result<_, _>>()
     }
 
     /// Atomically leases up to `max_items` due pull invocations for `worker_id` (sync prioritized first).

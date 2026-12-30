@@ -62,8 +62,9 @@ pub use blob_store::{
     S3BlobBackend, S3BlobConfig,
 };
 pub use db::{
-    DatabaseConfig, DatabaseEnvOverrides, DbBackend, DbExecutor, DbExecutorExt, DbFuture,
-    DbTransaction, FromSqlValue, LibsqlConfig, SqlDialect, SqlRow, SqlValue, SqliteBackend,
+    DatabaseConfig, DatabaseEnvOverrides, DbBackend, DbConn, DbExecutor, DbExecutorExt, DbFuture,
+    DbTransaction, DbTx, FromSqlValue, LibsqlConfig, SqlDialect, SqlRow, SqlValue, SqliteBackend,
+    ToSqlParam,
 };
 #[cfg(feature = "turso")]
 pub use db::LibsqlBackend;

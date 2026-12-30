@@ -7,7 +7,9 @@
 //!   and last-auth-method protection on unlink.
 
 use base64::Engine;
-use rusqlite::{params, Connection, OptionalExtension};
+use crate::db::{
+    params, DbConn as Connection, OptionalExt as OptionalExtension, SqlRow,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -181,7 +183,7 @@ fn validate_http_url(label: &str, raw: &str) -> Result<String> {
     Ok(trimmed.to_string())
 }
 
-fn row_to_provider(r: &rusqlite::Row<'_>) -> rusqlite::Result<OAuthProviderConfig> {
+fn row_to_provider(r: &SqlRow) -> Result<OAuthProviderConfig> {
     let secret: String = r.get(4)?;
     let scopes_s: String = r.get(8)?;
     let enabled: i64 = r.get(9)?;
@@ -202,7 +204,7 @@ fn row_to_provider(r: &rusqlite::Row<'_>) -> rusqlite::Result<OAuthProviderConfi
     })
 }
 
-fn row_to_identity(r: &rusqlite::Row<'_>) -> rusqlite::Result<OAuthIdentity> {
+fn row_to_identity(r: &SqlRow) -> Result<OAuthIdentity> {
     let user_id: String = r.get(3)?;
     Ok(OAuthIdentity {
         id: r.get(0)?,
@@ -242,12 +244,12 @@ pub(crate) fn public_oauth_providers_conn(conn: &Connection) -> Result<Vec<Value
     )?;
     let rows = stmt.query_map([], |r| {
         Ok(json!({
-            "id": r.get::<_, String>(0)?,
-            "kind": r.get::<_, String>(1)?,
-            "display_name": r.get::<_, String>(2)?,
+            "id": r.get::<String>(0)?,
+            "kind": r.get::<String>(1)?,
+            "display_name": r.get::<String>(2)?,
         }))
     })?;
-    Ok(rows.collect::<std::result::Result<_, _>>()?)
+    rows.collect::<std::result::Result<_, _>>()
 }
 
 fn get_provider_conn(conn: &Connection, id: &str) -> Result<OAuthProviderConfig> {
@@ -272,7 +274,7 @@ impl Store {
              FROM auth_oauth_providers ORDER BY id ASC",
         )?;
         let rows = stmt.query_map([], row_to_provider)?;
-        Ok(rows.collect::<std::result::Result<_, _>>()?)
+        rows.collect::<std::result::Result<_, _>>()
     }
 
     pub fn get_oauth_provider(&self, id: &str) -> Result<OAuthProviderConfig> {
@@ -996,7 +998,7 @@ impl Store {
              FROM auth_oauth_identities WHERE user_id = ?1 ORDER BY create_time ASC",
         )?;
         let rows = stmt.query_map(params![clean], row_to_identity)?;
-        Ok(rows.collect::<std::result::Result<_, _>>()?)
+        rows.collect::<std::result::Result<_, _>>()
     }
 
     /// Unlinks an OAuth identity from `users/{user_id}`, refusing to remove the user's

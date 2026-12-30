@@ -12,7 +12,7 @@ use std::collections::BTreeMap;
 use std::net::IpAddr;
 use std::path::Path;
 
-use rusqlite::{params, Connection, OptionalExtension};
+use crate::db::{params, DbConn as Connection, OptionalExt as OptionalExtension};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -1289,14 +1289,14 @@ impl Store {
                 actor: r.get(2)?,
                 tier: r.get(3)?,
                 provider_kind: r.get(4)?,
-                blob_count: u32::try_from(r.get::<_, i64>(5)?.max(0)).unwrap_or(0),
-                input_tokens: u64::try_from(r.get::<_, i64>(6)?.max(0)).unwrap_or(0),
-                output_tokens: u64::try_from(r.get::<_, i64>(7)?.max(0)).unwrap_or(0),
-                latency_ms: u64::try_from(r.get::<_, i64>(8)?.max(0)).unwrap_or(0),
+                blob_count: u32::try_from(r.get::<i64>(5)?.max(0)).unwrap_or(0),
+                input_tokens: u64::try_from(r.get::<i64>(6)?.max(0)).unwrap_or(0),
+                output_tokens: u64::try_from(r.get::<i64>(7)?.max(0)).unwrap_or(0),
+                latency_ms: u64::try_from(r.get::<i64>(8)?.max(0)).unwrap_or(0),
                 outcome: r.get(9)?,
             })
         })?;
-        Ok(rows.collect::<std::result::Result<_, _>>()?)
+        rows.collect::<std::result::Result<_, _>>()
     }
 }
 

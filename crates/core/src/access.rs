@@ -11,7 +11,7 @@
 
 use std::collections::{BTreeSet, HashSet};
 
-use rusqlite::{params, Connection};
+use crate::db::{params, DbConn as Connection};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
@@ -527,7 +527,7 @@ impl Store {
 
 /// Resolves an [`ActorContext`] (including transitive groups) on an existing SQLite connection/tx.
 pub(crate) fn actor_context_conn(
-    conn: &rusqlite::Connection,
+    conn: &Connection,
     who: &Principal,
 ) -> Result<ActorContext> {
     if who.is_anonymous() {
@@ -2103,10 +2103,8 @@ impl Store {
                 let conn = self.conn();
                 let mut stmt =
                     conn.prepare("SELECT person FROM app_grants WHERE app_id = ?1 ORDER BY person")?;
-                let rows = stmt
-                    .query_map(params![app_id], |r| r.get(0))?
-                    .collect::<std::result::Result<Vec<_>, _>>()?;
-                rows
+                stmt.query_map(params![app_id], |r| r.get(0))?
+                    .collect::<std::result::Result<Vec<_>, _>>()?
             };
             return Ok(Principal::App {
                 id: app.id,

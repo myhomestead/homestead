@@ -1,7 +1,7 @@
 //! The change feed native apps sync from, and the access log: what apps
 //! and guests read and changed, by day.
 
-use rusqlite::params;
+use crate::db::{params, OptionalExt as OptionalExtension};
 use serde::Serialize;
 use serde_json::Value;
 
@@ -50,11 +50,10 @@ pub struct AccessEntry {
 impl Store {
     /// The newest change's position, or 0.
     pub fn latest_change(&self) -> Result<i64> {
-        Ok(self
-            .conn()
+        self.conn()
             .query_row("SELECT COALESCE(MAX(seq), 0) FROM changes", [], |r| {
                 r.get(0)
-            })?)
+            })
     }
 
     /// Changes after `since`, oldest first.
@@ -91,7 +90,7 @@ impl Store {
                 time: r.get(8)?,
             })
         })?;
-        Ok(rows.collect::<std::result::Result<_, _>>()?)
+        rows.collect::<std::result::Result<_, _>>()
     }
 
     /// A top-level record as it was at `revision`.
@@ -101,7 +100,6 @@ impl Store {
 
     /// Any record (top-level or nested) as it was at `revision`.
     pub fn snapshot_at_path(&self, path: &str, revision: i64) -> Result<Option<Value>> {
-        use rusqlite::OptionalExtension;
         let s: Option<String> = self
             .conn()
             .query_row(
@@ -140,7 +138,6 @@ impl Store {
         revision: i64,
         before_seq: i64,
     ) -> Result<Option<Value>> {
-        use rusqlite::OptionalExtension;
         if revision < 1 {
             return Ok(None);
         }
@@ -205,7 +202,7 @@ impl Store {
                 last_time: r.get(5)?,
             })
         })?;
-        Ok(rows.collect::<std::result::Result<_, _>>()?)
+        rows.collect::<std::result::Result<_, _>>()
     }
 }
 

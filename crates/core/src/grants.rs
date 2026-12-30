@@ -6,7 +6,10 @@
 
 use std::collections::HashSet;
 
-use rusqlite::{params, Connection, OptionalExtension};
+use crate::db::{
+    params, params_from_iter, DbConn as Connection, OptionalExt as OptionalExtension, SqlRow,
+    SqlValue,
+};
 use serde::{Deserialize, Serialize};
 
 use crate::access::RecordVerb;
@@ -192,7 +195,7 @@ fn verb_matches(grant_verbs: &[String], verb: RecordVerb) -> bool {
     })
 }
 
-fn row_to_grant(r: &rusqlite::Row<'_>) -> rusqlite::Result<Grant> {
+fn row_to_grant(r: &SqlRow) -> Result<Grant> {
     let id: String = r.get(0)?;
     let verbs_s: String = r.get(3)?;
     let effect_s: String = r.get(4)?;
@@ -232,7 +235,7 @@ pub(crate) fn delete_grants_for_collection_conn(conn: &Connection, collection: &
         let like_pat = format!("%{suffix}");
         let ids_to_del: Vec<String> = stmt
             .query_map(params![like_pat], |r| {
-                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+                Ok((r.get::<String>(0)?, r.get::<String>(1)?))
             })?
             .filter_map(|r| r.ok())
             .filter(|(_, res)| {
@@ -474,28 +477,26 @@ impl Store {
             "SELECT id, subject, resource, verbs, effect, fields, condition, granted_by, expire_time, create_time
              FROM grants WHERE (expire_time IS NULL OR expire_time > ?)",
         );
-        let mut vals: Vec<rusqlite::types::Value> = vec![rusqlite::types::Value::Text(now)];
+        let mut vals: Vec<SqlValue> = vec![SqlValue::Text(now)];
         if let Some(sub) = subject.map(str::trim).filter(|s| !s.is_empty()) {
             sql.push_str(" AND subject = ?");
-            vals.push(rusqlite::types::Value::Text(sub.to_string()));
+            vals.push(SqlValue::Text(sub.to_string()));
         }
         if let Some(res) = resource.map(str::trim).filter(|s| !s.is_empty()) {
             sql.push_str(" AND resource = ?");
-            vals.push(rusqlite::types::Value::Text(res.to_string()));
+            vals.push(SqlValue::Text(res.to_string()));
         }
         if let Some(eff) = effect.map(str::trim).filter(|s| !s.is_empty()) {
             sql.push_str(" AND effect = ?");
-            vals.push(rusqlite::types::Value::Text(eff.to_ascii_lowercase()));
+            vals.push(SqlValue::Text(eff.to_ascii_lowercase()));
         }
         sql.push_str(" ORDER BY create_time DESC, id DESC LIMIT 500");
 
         let rows: Vec<Grant> = {
             let conn = self.conn();
             let mut stmt = conn.prepare(&sql)?;
-            let mapped = stmt
-                .query_map(rusqlite::params_from_iter(vals), row_to_grant)?
-                .collect::<std::result::Result<Vec<_>, _>>()?;
-            mapped
+            stmt.query_map(params_from_iter(vals), row_to_grant)?
+                .collect::<std::result::Result<Vec<_>, _>>()?
         };
 
         if actor.is_admin_group() {
@@ -647,19 +648,13 @@ pub(crate) fn evaluate_grants_for_resource_conn(
          WHERE resource IN ({marks})
            AND (expire_time IS NULL OR expire_time > ?)"
     );
-    let mut vals: Vec<rusqlite::types::Value> = tiers
-        .iter()
-        .cloned()
-        .map(rusqlite::types::Value::Text)
-        .collect();
-    vals.push(rusqlite::types::Value::Text(now));
+    let mut vals: Vec<SqlValue> = tiers.iter().cloned().map(SqlValue::Text).collect();
+    vals.push(SqlValue::Text(now));
 
     let grants: Vec<Grant> = {
         let mut stmt = conn.prepare(&sql)?;
-        let rows = stmt
-            .query_map(rusqlite::params_from_iter(vals), row_to_grant)?
-            .collect::<std::result::Result<Vec<_>, _>>()?;
-        rows
+        stmt.query_map(params_from_iter(vals), row_to_grant)?
+            .collect::<std::result::Result<Vec<_>, _>>()?
     };
 
     // Filter grants by verb, subject applicability, and CEL condition once.
@@ -806,16 +801,13 @@ pub(crate) fn has_any_grants_for_collection_conn(
            AND (expire_time IS NULL OR expire_time > ?)
          LIMIT 1"
     );
-    let mut vals: Vec<rusqlite::types::Value> = keys
-        .into_iter()
-        .map(rusqlite::types::Value::Text)
-        .collect();
-    vals.push(rusqlite::types::Value::Text(root.to_string()));
-    vals.push(rusqlite::types::Value::Text(root.to_string()));
-    vals.push(rusqlite::types::Value::Text(now));
+    let mut vals: Vec<SqlValue> = keys.into_iter().map(SqlValue::Text).collect();
+    vals.push(SqlValue::Text(root.to_string()));
+    vals.push(SqlValue::Text(root.to_string()));
+    vals.push(SqlValue::Text(now));
 
     let found: Option<i64> = conn
-        .query_row(&sql, rusqlite::params_from_iter(vals), |r| r.get(0))
+        .query_row(&sql, params_from_iter(vals), |r| r.get(0))
         .optional()?;
     Ok(found.is_some())
 }

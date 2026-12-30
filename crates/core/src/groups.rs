@@ -10,7 +10,9 @@
 
 use std::collections::{HashSet, VecDeque};
 
-use rusqlite::{params, Connection, OptionalExtension};
+use crate::db::{
+    params, DbConn as Connection, OptionalExt as OptionalExtension, SqlRow,
+};
 use serde::{Deserialize, Serialize};
 
 use crate::store::Store;
@@ -114,7 +116,7 @@ fn validate_member_role(raw: Option<&str>) -> Result<String> {
     }
 }
 
-fn row_to_group(r: &rusqlite::Row<'_>) -> rusqlite::Result<Group> {
+fn row_to_group(r: &SqlRow) -> Result<Group> {
     let id: String = r.get(0)?;
     Ok(Group {
         path: format!("groups/{id}"),
@@ -126,7 +128,7 @@ fn row_to_group(r: &rusqlite::Row<'_>) -> rusqlite::Result<Group> {
     })
 }
 
-fn row_to_member(r: &rusqlite::Row<'_>) -> rusqlite::Result<GroupMember> {
+fn row_to_member(r: &SqlRow) -> Result<GroupMember> {
     let group_id: String = r.get(0)?;
     Ok(GroupMember {
         group: format!("groups/{group_id}"),

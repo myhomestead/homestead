@@ -10,14 +10,17 @@
 //!   [`DbTransaction`] so additional backends (such as Postgres) can plug in behind the same async
 //!   interface without re-architecting callers.
 
+use std::any::Any;
+use std::borrow::Cow;
 use std::fmt;
 use std::future::Future;
+use std::ops::Deref;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
-use std::sync::{mpsc, Arc};
+use std::sync::{mpsc, Arc, Mutex, OnceLock};
 use std::thread;
 
-use rusqlite::{params_from_iter, Connection};
+use rusqlite::{params_from_iter as rusqlite_params_from_iter, Connection};
 use tokio::sync::oneshot;
 
 use crate::{Error, Result};
@@ -57,9 +60,21 @@ impl From<i64> for SqlValue {
     }
 }
 
+impl From<&i64> for SqlValue {
+    fn from(v: &i64) -> Self {
+        Self::Integer(*v)
+    }
+}
+
 impl From<i32> for SqlValue {
     fn from(v: i32) -> Self {
         Self::Integer(i64::from(v))
+    }
+}
+
+impl From<&i32> for SqlValue {
+    fn from(v: &i32) -> Self {
+        Self::Integer(i64::from(*v))
     }
 }
 
@@ -69,9 +84,33 @@ impl From<u32> for SqlValue {
     }
 }
 
+impl From<&u32> for SqlValue {
+    fn from(v: &u32) -> Self {
+        Self::Integer(i64::from(*v))
+    }
+}
+
+impl From<u64> for SqlValue {
+    fn from(v: u64) -> Self {
+        Self::Integer(v.min(i64::MAX as u64) as i64)
+    }
+}
+
+impl From<&u64> for SqlValue {
+    fn from(v: &u64) -> Self {
+        Self::Integer((*v).min(i64::MAX as u64) as i64)
+    }
+}
+
 impl From<u8> for SqlValue {
     fn from(v: u8) -> Self {
         Self::Integer(i64::from(v))
+    }
+}
+
+impl From<&u8> for SqlValue {
+    fn from(v: &u8) -> Self {
+        Self::Integer(i64::from(*v))
     }
 }
 
@@ -81,15 +120,33 @@ impl From<usize> for SqlValue {
     }
 }
 
+impl From<&usize> for SqlValue {
+    fn from(v: &usize) -> Self {
+        Self::Integer((*v).min(i64::MAX as usize) as i64)
+    }
+}
+
 impl From<f64> for SqlValue {
     fn from(v: f64) -> Self {
         Self::Real(v)
     }
 }
 
+impl From<&f64> for SqlValue {
+    fn from(v: &f64) -> Self {
+        Self::Real(*v)
+    }
+}
+
 impl From<bool> for SqlValue {
     fn from(v: bool) -> Self {
         Self::Integer(if v { 1 } else { 0 })
+    }
+}
+
+impl From<&bool> for SqlValue {
+    fn from(v: &bool) -> Self {
+        Self::Integer(if *v { 1 } else { 0 })
     }
 }
 
@@ -111,15 +168,39 @@ impl From<&str> for SqlValue {
     }
 }
 
+impl From<&&str> for SqlValue {
+    fn from(v: &&str) -> Self {
+        Self::Text((*v).to_string())
+    }
+}
+
+impl From<Cow<'_, str>> for SqlValue {
+    fn from(v: Cow<'_, str>) -> Self {
+        Self::Text(v.into_owned())
+    }
+}
+
 impl From<Vec<u8>> for SqlValue {
     fn from(v: Vec<u8>) -> Self {
         Self::Blob(v)
     }
 }
 
+impl From<&Vec<u8>> for SqlValue {
+    fn from(v: &Vec<u8>) -> Self {
+        Self::Blob(v.clone())
+    }
+}
+
 impl From<&[u8]> for SqlValue {
     fn from(v: &[u8]) -> Self {
         Self::Blob(v.to_vec())
+    }
+}
+
+impl From<&SqlValue> for SqlValue {
+    fn from(v: &SqlValue) -> Self {
+        v.clone()
     }
 }
 
@@ -202,6 +283,20 @@ impl FromSqlValue for i32 {
     fn from_sql_value(val: &SqlValue) -> Result<Self> {
         let i = i64::from_sql_value(val)?;
         i32::try_from(i).map_err(|_| Error::Internal(format!("SQL integer {i} overflows i32")))
+    }
+}
+
+impl FromSqlValue for u32 {
+    fn from_sql_value(val: &SqlValue) -> Result<Self> {
+        let i = i64::from_sql_value(val)?;
+        u32::try_from(i).map_err(|_| Error::Internal(format!("SQL integer {i} overflows u32")))
+    }
+}
+
+impl FromSqlValue for u64 {
+    fn from_sql_value(val: &SqlValue) -> Result<Self> {
+        let i = i64::from_sql_value(val)?;
+        u64::try_from(i).map_err(|_| Error::Internal(format!("SQL integer {i} overflows u64")))
     }
 }
 
@@ -399,6 +494,520 @@ pub trait DbBackend: DbExecutor + fmt::Debug {
     fn local_sqlite_path(&self) -> Option<&Path> {
         None
     }
+
+    /// Downcast hook for backend-specific local features (such as SQLite C backup/restore).
+    fn as_any(&self) -> &dyn Any;
+}
+
+// ── Synchronous Facade over Async DbBackend (for Store modules) ─────────────
+
+fn db_runtime() -> &'static tokio::runtime::Runtime {
+    static RT: OnceLock<tokio::runtime::Runtime> = OnceLock::new();
+    RT.get_or_init(|| {
+        tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .thread_name("homestead-db-rt")
+            .enable_all()
+            .build()
+            .expect("build homestead db runtime")
+    })
+}
+
+/// Executes an async database future on Homestead's dedicated DB runtime without ever
+/// nesting `Runtime::block_on` on a caller's Tokio thread.
+pub(crate) fn block_on_db<F, T>(fut: F) -> T
+where
+    F: Future<Output = T> + Send + 'static,
+    T: Send + 'static,
+{
+    let (tx, rx) = mpsc::sync_channel(1);
+    db_runtime().spawn(async move {
+        let res = fut.await;
+        let _ = tx.send(res);
+    });
+    rx.recv().expect("homestead db runtime task panicked")
+}
+
+/// Borrows any Rust value and converts it to a backend-agnostic [`SqlValue`].
+/// Used by [`db_params!`] so `params![res.id, opt, "lit"]` borrows arguments
+/// without moving them, matching `rusqlite::params!` ergonomics.
+pub trait ToSqlParam {
+    fn to_sql_param(&self) -> SqlValue;
+}
+
+impl<T: ToSqlParam + ?Sized> ToSqlParam for &T {
+    fn to_sql_param(&self) -> SqlValue {
+        (**self).to_sql_param()
+    }
+}
+
+impl<T: ToSqlParam> ToSqlParam for Option<T> {
+    fn to_sql_param(&self) -> SqlValue {
+        match self {
+            Some(v) => v.to_sql_param(),
+            None => SqlValue::Null,
+        }
+    }
+}
+
+impl ToSqlParam for SqlValue {
+    fn to_sql_param(&self) -> SqlValue {
+        self.clone()
+    }
+}
+
+impl ToSqlParam for i64 {
+    fn to_sql_param(&self) -> SqlValue {
+        SqlValue::Integer(*self)
+    }
+}
+
+impl ToSqlParam for i32 {
+    fn to_sql_param(&self) -> SqlValue {
+        SqlValue::Integer(i64::from(*self))
+    }
+}
+
+impl ToSqlParam for i16 {
+    fn to_sql_param(&self) -> SqlValue {
+        SqlValue::Integer(i64::from(*self))
+    }
+}
+
+impl ToSqlParam for i8 {
+    fn to_sql_param(&self) -> SqlValue {
+        SqlValue::Integer(i64::from(*self))
+    }
+}
+
+impl ToSqlParam for isize {
+    fn to_sql_param(&self) -> SqlValue {
+        SqlValue::Integer(*self as i64)
+    }
+}
+
+impl ToSqlParam for u64 {
+    fn to_sql_param(&self) -> SqlValue {
+        SqlValue::Integer((*self).min(i64::MAX as u64) as i64)
+    }
+}
+
+impl ToSqlParam for u32 {
+    fn to_sql_param(&self) -> SqlValue {
+        SqlValue::Integer(i64::from(*self))
+    }
+}
+
+impl ToSqlParam for u16 {
+    fn to_sql_param(&self) -> SqlValue {
+        SqlValue::Integer(i64::from(*self))
+    }
+}
+
+impl ToSqlParam for u8 {
+    fn to_sql_param(&self) -> SqlValue {
+        SqlValue::Integer(i64::from(*self))
+    }
+}
+
+impl ToSqlParam for usize {
+    fn to_sql_param(&self) -> SqlValue {
+        SqlValue::Integer((*self).min(i64::MAX as usize) as i64)
+    }
+}
+
+impl ToSqlParam for f64 {
+    fn to_sql_param(&self) -> SqlValue {
+        SqlValue::Real(*self)
+    }
+}
+
+impl ToSqlParam for f32 {
+    fn to_sql_param(&self) -> SqlValue {
+        SqlValue::Real(f64::from(*self))
+    }
+}
+
+impl ToSqlParam for bool {
+    fn to_sql_param(&self) -> SqlValue {
+        SqlValue::Integer(if *self { 1 } else { 0 })
+    }
+}
+
+impl ToSqlParam for str {
+    fn to_sql_param(&self) -> SqlValue {
+        SqlValue::Text(self.to_string())
+    }
+}
+
+impl ToSqlParam for String {
+    fn to_sql_param(&self) -> SqlValue {
+        SqlValue::Text(self.clone())
+    }
+}
+
+impl ToSqlParam for Cow<'_, str> {
+    fn to_sql_param(&self) -> SqlValue {
+        SqlValue::Text(self.as_ref().to_string())
+    }
+}
+
+impl ToSqlParam for [u8] {
+    fn to_sql_param(&self) -> SqlValue {
+        SqlValue::Blob(self.to_vec())
+    }
+}
+
+impl ToSqlParam for Vec<u8> {
+    fn to_sql_param(&self) -> SqlValue {
+        SqlValue::Blob(self.clone())
+    }
+}
+
+impl ToSqlParam for rusqlite::types::Value {
+    fn to_sql_param(&self) -> SqlValue {
+        SqlValue::from(self.clone())
+    }
+}
+
+impl ToSqlParam for rusqlite::types::Null {
+    fn to_sql_param(&self) -> SqlValue {
+        SqlValue::Null
+    }
+}
+
+/// Converts parameter lists (`[]`, `params![...]`, `Vec<SqlValue>`, `&[SqlValue]`) into `Vec<SqlValue>`.
+pub trait IntoSqlParams {
+    fn into_sql_params(self) -> Vec<SqlValue>;
+}
+
+impl IntoSqlParams for () {
+    fn into_sql_params(self) -> Vec<SqlValue> {
+        Vec::new()
+    }
+}
+
+impl IntoSqlParams for [SqlValue; 0] {
+    fn into_sql_params(self) -> Vec<SqlValue> {
+        Vec::new()
+    }
+}
+
+impl<T: ToSqlParam> IntoSqlParams for [T; 1] {
+    fn into_sql_params(self) -> Vec<SqlValue> {
+        self.iter().map(ToSqlParam::to_sql_param).collect()
+    }
+}
+
+impl<T: ToSqlParam> IntoSqlParams for [T; 2] {
+    fn into_sql_params(self) -> Vec<SqlValue> {
+        self.iter().map(ToSqlParam::to_sql_param).collect()
+    }
+}
+
+impl<T: ToSqlParam> IntoSqlParams for [T; 3] {
+    fn into_sql_params(self) -> Vec<SqlValue> {
+        self.iter().map(ToSqlParam::to_sql_param).collect()
+    }
+}
+
+impl<T: ToSqlParam> IntoSqlParams for [T; 4] {
+    fn into_sql_params(self) -> Vec<SqlValue> {
+        self.iter().map(ToSqlParam::to_sql_param).collect()
+    }
+}
+
+impl<T: ToSqlParam> IntoSqlParams for [T; 5] {
+    fn into_sql_params(self) -> Vec<SqlValue> {
+        self.iter().map(ToSqlParam::to_sql_param).collect()
+    }
+}
+
+impl<T: ToSqlParam> IntoSqlParams for [T; 6] {
+    fn into_sql_params(self) -> Vec<SqlValue> {
+        self.iter().map(ToSqlParam::to_sql_param).collect()
+    }
+}
+
+impl<T: ToSqlParam> IntoSqlParams for &[T] {
+    fn into_sql_params(self) -> Vec<SqlValue> {
+        self.iter().map(ToSqlParam::to_sql_param).collect()
+    }
+}
+
+impl<T: ToSqlParam> IntoSqlParams for Vec<T> {
+    fn into_sql_params(self) -> Vec<SqlValue> {
+        self.iter().map(ToSqlParam::to_sql_param).collect()
+    }
+}
+
+impl<T: ToSqlParam> IntoSqlParams for &Vec<T> {
+    fn into_sql_params(self) -> Vec<SqlValue> {
+        self.iter().map(ToSqlParam::to_sql_param).collect()
+    }
+}
+
+/// Converts any iterator of SQL-compatible values into `Vec<SqlValue>`.
+pub fn params_from_iter<I, T>(iter: I) -> Vec<SqlValue>
+where
+    I: IntoIterator<Item = T>,
+    T: ToSqlParam,
+{
+    iter.into_iter().map(|v| v.to_sql_param()).collect()
+}
+
+/// Macro matching `rusqlite::params![...]` syntax while producing `Vec<SqlValue>`.
+#[macro_export]
+macro_rules! db_params {
+    () => {
+        Vec::<$crate::db::SqlValue>::new()
+    };
+    ($($param:expr),+ $(,)?) => {
+        vec![$($crate::db::ToSqlParam::to_sql_param(&($param))),+]
+    };
+}
+
+pub use crate::db_params as params;
+
+/// Turns `Err(Error::Database(rusqlite::Error::QueryReturnedNoRows))` into `Ok(None)`,
+/// matching `rusqlite::OptionalExtension` semantics without swallowing other errors.
+pub trait OptionalExt<T> {
+    fn optional(self) -> Result<Option<T>>;
+}
+
+impl<T> OptionalExt<T> for Result<T> {
+    fn optional(self) -> Result<Option<T>> {
+        match self {
+            Ok(v) => Ok(Some(v)),
+            Err(Error::Database(rusqlite::Error::QueryReturnedNoRows)) => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+}
+
+#[derive(Clone)]
+enum DbTarget {
+    Backend(Arc<dyn DbBackend>),
+    Tx(Arc<Mutex<Option<Box<dyn DbTransaction>>>>),
+}
+
+/// Synchronous query/transaction handle backed by any pluggable async [`DbBackend`].
+///
+/// Mirrors the ergonomics of `rusqlite::Connection` (`execute`, `execute_batch`, `query_row`,
+/// `prepare`, `transaction`, `last_insert_rowid`) so all `homestead-core` modules run
+/// transparently on local SQLite, Turso/libSQL, or future Postgres backends.
+#[derive(Clone)]
+pub struct DbConn {
+    target: DbTarget,
+}
+
+impl DbConn {
+    pub fn from_backend(db: Arc<dyn DbBackend>) -> Self {
+        Self {
+            target: DbTarget::Backend(db),
+        }
+    }
+
+    pub fn is_remote(&self) -> bool {
+        match &self.target {
+            DbTarget::Backend(db) => db.is_remote(),
+            DbTarget::Tx(_) => false,
+        }
+    }
+
+    pub fn execute(&self, sql: &str, params: impl IntoSqlParams) -> Result<usize> {
+        let sql_owned = sql.to_string();
+        let vals = params.into_sql_params();
+        let target = self.target.clone();
+        let n = block_on_db(async move {
+            match target {
+                DbTarget::Backend(db) => db.execute(&sql_owned, &vals).await,
+                DbTarget::Tx(slot) => {
+                    let tx = slot
+                        .lock()
+                        .expect("db tx lock")
+                        .take()
+                        .ok_or_else(|| Error::Internal("transaction already finished".into()))?;
+                    let res = tx.execute(&sql_owned, &vals).await;
+                    *slot.lock().expect("db tx lock") = Some(tx);
+                    res
+                }
+            }
+        })?;
+        Ok(n as usize)
+    }
+
+    pub fn execute_batch(&self, sql: &str) -> Result<()> {
+        let sql_owned = sql.to_string();
+        let target = self.target.clone();
+        block_on_db(async move {
+            match target {
+                DbTarget::Backend(db) => db.execute_batch(&sql_owned).await,
+                DbTarget::Tx(slot) => {
+                    let tx = slot
+                        .lock()
+                        .expect("db tx lock")
+                        .take()
+                        .ok_or_else(|| Error::Internal("transaction already finished".into()))?;
+                    let res = tx.execute_batch(&sql_owned).await;
+                    *slot.lock().expect("db tx lock") = Some(tx);
+                    res
+                }
+            }
+        })
+    }
+
+    pub fn query_rows(&self, sql: &str, params: impl IntoSqlParams) -> Result<Vec<SqlRow>> {
+        let sql_owned = sql.to_string();
+        let vals = params.into_sql_params();
+        let target = self.target.clone();
+        block_on_db(async move {
+            match target {
+                DbTarget::Backend(db) => db.query(&sql_owned, &vals).await,
+                DbTarget::Tx(slot) => {
+                    let tx = slot
+                        .lock()
+                        .expect("db tx lock")
+                        .take()
+                        .ok_or_else(|| Error::Internal("transaction already finished".into()))?;
+                    let res = tx.query(&sql_owned, &vals).await;
+                    *slot.lock().expect("db tx lock") = Some(tx);
+                    res
+                }
+            }
+        })
+    }
+
+    pub fn query_row<T, F>(&self, sql: &str, params: impl IntoSqlParams, f: F) -> Result<T>
+    where
+        F: FnOnce(&SqlRow) -> Result<T>,
+    {
+        let rows = self.query_rows(sql, params)?;
+        match rows.first() {
+            Some(row) => f(row),
+            None => Err(Error::Database(rusqlite::Error::QueryReturnedNoRows)),
+        }
+    }
+
+    pub fn prepare(&self, sql: &str) -> Result<DbStmt<'_>> {
+        Ok(DbStmt {
+            conn: self,
+            sql: sql.to_string(),
+        })
+    }
+
+    pub fn last_insert_rowid(&self) -> i64 {
+        let target = self.target.clone();
+        block_on_db(async move {
+            match target {
+                DbTarget::Backend(db) => db.last_insert_rowid().await.unwrap_or(0),
+                DbTarget::Tx(slot) => {
+                    let Some(tx) = slot.lock().expect("db tx lock").take() else {
+                        return 0;
+                    };
+                    let res = tx.last_insert_rowid().await.unwrap_or(0);
+                    *slot.lock().expect("db tx lock") = Some(tx);
+                    res
+                }
+            }
+        })
+    }
+
+    pub fn transaction(&mut self) -> Result<DbTx> {
+        let DbTarget::Backend(db) = self.target.clone() else {
+            return Err(Error::Internal(
+                "nested transactions are not supported on DbConn".into(),
+            ));
+        };
+        let tx = block_on_db(async move { db.begin().await })?;
+        let slot = Arc::new(Mutex::new(Some(tx)));
+        Ok(DbTx {
+            conn: DbConn {
+                target: DbTarget::Tx(Arc::clone(&slot)),
+            },
+            slot,
+        })
+    }
+}
+
+/// Prepared-statement facade bound to a [`DbConn`].
+pub struct DbStmt<'a> {
+    conn: &'a DbConn,
+    sql: String,
+}
+
+impl<'a> DbStmt<'a> {
+    pub fn query_map<T, F>(
+        &mut self,
+        params: impl IntoSqlParams,
+        mut f: F,
+    ) -> Result<std::vec::IntoIter<Result<T>>>
+    where
+        F: FnMut(&SqlRow) -> Result<T>,
+    {
+        let rows = self.conn.query_rows(&self.sql, params)?;
+        let mapped: Vec<Result<T>> = rows.iter().map(&mut f).collect();
+        Ok(mapped.into_iter())
+    }
+
+    pub fn query_row<T, F>(&mut self, params: impl IntoSqlParams, f: F) -> Result<T>
+    where
+        F: FnOnce(&SqlRow) -> Result<T>,
+    {
+        self.conn.query_row(&self.sql, params, f)
+    }
+
+    pub fn exists(&mut self, params: impl IntoSqlParams) -> Result<bool> {
+        Ok(!self.conn.query_rows(&self.sql, params)?.is_empty())
+    }
+}
+
+/// Active database transaction backed by [`DbTransaction`].
+/// Derefs to [`DbConn`] so helper functions taking `&DbConn` work inside or outside transactions.
+/// Automatically rolls back if dropped without calling [`commit`](DbTx::commit).
+pub struct DbTx {
+    conn: DbConn,
+    slot: Arc<Mutex<Option<Box<dyn DbTransaction>>>>,
+}
+
+impl Deref for DbTx {
+    type Target = DbConn;
+
+    fn deref(&self) -> &Self::Target {
+        &self.conn
+    }
+}
+
+impl DbTx {
+    pub fn commit(self) -> Result<()> {
+        let tx = self
+            .slot
+            .lock()
+            .expect("db tx lock")
+            .take()
+            .ok_or_else(|| Error::Internal("transaction already finished".into()))?;
+        block_on_db(async move { tx.commit().await })
+    }
+
+    pub fn rollback(self) -> Result<()> {
+        let tx = self
+            .slot
+            .lock()
+            .expect("db tx lock")
+            .take()
+            .ok_or_else(|| Error::Internal("transaction already finished".into()))?;
+        block_on_db(async move { tx.rollback().await })
+    }
+}
+
+impl Drop for DbTx {
+    fn drop(&mut self) {
+        if let Some(tx) = self.slot.lock().expect("db tx lock").take() {
+            block_on_db(async move {
+                let _ = tx.rollback().await;
+            });
+        }
+    }
 }
 
 // ── Database Configuration ──────────────────────────────────────────────────
@@ -510,6 +1119,12 @@ impl DatabaseConfig {
         )))
     }
 
+    /// Instantiates the configured [`DbBackend`] on Homestead's dedicated DB runtime
+    /// (safe to call from synchronous constructors or inside an existing Tokio runtime).
+    pub fn build_sync(self) -> Result<Arc<dyn DbBackend>> {
+        block_on_db(async move { self.build().await })
+    }
+
     /// Instantiates the configured [`DbBackend`].
     pub async fn build(self) -> Result<Arc<dyn DbBackend>> {
         match self {
@@ -535,6 +1150,8 @@ async fn build_libsql_backend(_cfg: LibsqlConfig) -> Result<Arc<dyn DbBackend>> 
 
 // ── Local SQLite Backend (rusqlite on dedicated single-writer thread) ───────
 
+type RawSqliteOp = Box<dyn FnOnce(&mut Connection) -> Result<()> + Send>;
+
 enum SqliteCmd {
     Execute {
         sql: String,
@@ -555,6 +1172,10 @@ enum SqliteCmd {
     },
     Begin {
         reply: oneshot::Sender<Result<mpsc::Sender<SqliteTxCmd>>>,
+    },
+    Raw {
+        op: RawSqliteOp,
+        reply: oneshot::Sender<Result<()>>,
     },
 }
 
@@ -624,9 +1245,25 @@ impl SqliteBackend {
             .expect("spawn homestead-sqlite thread");
         Self { tx, path, label }
     }
+
+    /// Runs a raw `rusqlite::Connection` closure on the SQLite worker thread
+    /// (used for local-only SQLite C API restore).
+    pub(crate) fn with_raw_connection<F>(&self, f: F) -> Result<()>
+    where
+        F: FnOnce(&mut Connection) -> Result<()> + Send + 'static,
+    {
+        let (reply, rx) = oneshot::channel();
+        self.tx
+            .send(SqliteCmd::Raw {
+                op: Box::new(f),
+                reply,
+            })
+            .map_err(|_| worker_closed())?;
+        block_on_db(async move { rx.await.map_err(|_| worker_closed())? })
+    }
 }
 
-fn sqlite_worker_loop(conn: Connection, rx: mpsc::Receiver<SqliteCmd>) {
+fn sqlite_worker_loop(mut conn: Connection, rx: mpsc::Receiver<SqliteCmd>) {
     while let Ok(cmd) = rx.recv() {
         match cmd {
             SqliteCmd::Execute { sql, params, reply } => {
@@ -684,13 +1321,16 @@ fn sqlite_worker_loop(conn: Connection, rx: mpsc::Receiver<SqliteCmd>) {
                     let _ = conn.execute_batch("ROLLBACK;");
                 }
             }
+            SqliteCmd::Raw { op, reply } => {
+                let _ = reply.send(op(&mut conn));
+            }
         }
     }
 }
 
 fn sqlite_execute(conn: &Connection, sql: &str, params: &[SqlValue]) -> Result<u64> {
     let vals: Vec<rusqlite::types::Value> = params.iter().map(Into::into).collect();
-    let changed = conn.execute(sql, params_from_iter(vals))?;
+    let changed = conn.execute(sql, rusqlite_params_from_iter(vals))?;
     Ok(changed as u64)
 }
 
@@ -699,7 +1339,7 @@ fn sqlite_query(conn: &Connection, sql: &str, params: &[SqlValue]) -> Result<Vec
     let mut stmt = conn.prepare(sql)?;
     let col_count = stmt.column_count();
     let mut rows_out = Vec::new();
-    let mut rows = stmt.query(params_from_iter(vals))?;
+    let mut rows = stmt.query(rusqlite_params_from_iter(vals))?;
     while let Some(row) = rows.next()? {
         let mut row_vals = Vec::with_capacity(col_count);
         for i in 0..col_count {
@@ -789,6 +1429,10 @@ impl DbBackend for SqliteBackend {
 
     fn local_sqlite_path(&self) -> Option<&Path> {
         self.path.as_deref()
+    }
+
+    fn as_any(&self) -> &dyn Any {
+        self
     }
 }
 
@@ -1017,6 +1661,10 @@ impl DbBackend for LibsqlBackend {
                 tx: tokio::sync::Mutex::new(Some(tx)),
             }) as Box<dyn DbTransaction>)
         })
+    }
+
+    fn as_any(&self) -> &dyn Any {
+        self
     }
 }
 
@@ -1327,5 +1975,112 @@ mod tests {
             },
         );
         assert!(bad.is_err());
+    }
+
+    /// Wraps an inner backend while reporting `is_remote() == true` and opaque `as_any()`,
+    /// verifying `Store` runs end-to-end strictly through the `DbBackend` trait.
+    #[derive(Debug)]
+    struct RemoteSimBackend(SqliteBackend);
+
+    impl DbExecutor for RemoteSimBackend {
+        fn dialect(&self) -> SqlDialect {
+            self.0.dialect()
+        }
+        fn execute<'a>(&'a self, sql: &'a str, params: &'a [SqlValue]) -> DbFuture<'a, u64> {
+            self.0.execute(sql, params)
+        }
+        fn execute_batch<'a>(&'a self, sql: &'a str) -> DbFuture<'a, ()> {
+            self.0.execute_batch(sql)
+        }
+        fn query<'a>(&'a self, sql: &'a str, params: &'a [SqlValue]) -> DbFuture<'a, Vec<SqlRow>> {
+            self.0.query(sql, params)
+        }
+        fn last_insert_rowid<'a>(&'a self) -> DbFuture<'a, i64> {
+            self.0.last_insert_rowid()
+        }
+    }
+
+    impl DbBackend for RemoteSimBackend {
+        fn kind(&self) -> &'static str {
+            "remote-sim"
+        }
+        fn describe(&self) -> String {
+            "remote-sim (simulated libsql)".into()
+        }
+        fn is_remote(&self) -> bool {
+            true
+        }
+        fn begin<'a>(&'a self) -> DbFuture<'a, Box<dyn DbTransaction>> {
+            self.0.begin()
+        }
+        fn as_any(&self) -> &dyn Any {
+            self
+        }
+    }
+
+    #[tokio::test]
+    async fn store_runs_end_to_end_on_custom_remote_db_backend_inside_tokio() {
+        let dir = std::env::temp_dir().join(format!("hs-remote-store-{}", crate::ids::random(8)));
+        let backend: Arc<dyn DbBackend> =
+            Arc::new(RemoteSimBackend(SqliteBackend::open_in_memory().unwrap()));
+        let store = crate::Store::open_with_db(backend, dir.clone()).unwrap();
+        assert!(store.db_backend().is_remote());
+        assert_eq!(store.db_backend().kind(), "remote-sim");
+
+        // Full schema, superuser, record CRUD, revision history, and search work inside Tokio.
+        let su = store
+            .upsert_superuser("admin@grace.org", "super-secret-pw", Some("Admin"), "test")
+            .unwrap();
+        assert_eq!(su.email, "admin@grace.org");
+
+        store
+            .register_collection(
+                &crate::Collection {
+                    name: "notes".into(),
+                    parent: None,
+                    type_name: "note".into(),
+                    id_prefix: "nt".into(),
+                    description: "Notes".into(),
+                    fields: vec![crate::Field {
+                        name: "title".into(),
+                        kind: crate::Kind::String {
+                            min_length: None,
+                            max_length: None,
+                            pattern: None,
+                        },
+                        required: true,
+                        description: String::new(),
+                        searchable: Some(true),
+                        default: None,
+                        default_now: false,
+                        immutable: false,
+                    }],
+                    policy: None,
+                },
+                &su.path,
+            )
+            .unwrap();
+
+        let created = store
+            .create(
+                "notes",
+                None,
+                serde_json::json!({ "title": "Pluggable DB works!" }),
+                &su.path,
+            )
+            .unwrap();
+        let fetched = store.get("notes", &created.id).unwrap();
+        assert_eq!(fetched.data["title"], "Pluggable DB works!");
+
+        // Local-only SQLite snapshot backup refuses remote DBs cleanly.
+        store.create_recovery_key().unwrap();
+        let mut sink = Vec::new();
+        let backup_err = store.write_backup(&mut sink).unwrap_err();
+        assert!(
+            matches!(backup_err, Error::FailedPrecondition(_)),
+            "expected FailedPrecondition for remote backup, got {backup_err:?}"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

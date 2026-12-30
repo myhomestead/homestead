@@ -8,7 +8,7 @@
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 
-use rusqlite::{params, OptionalExtension};
+use crate::db::{params, DbConn as Connection, OptionalExt as OptionalExtension, SqlRow};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 
@@ -282,15 +282,14 @@ impl Store {
     }
 
     fn find_blob(&self, sha256: &str, owner: &str, creator: &str) -> Result<Option<Blob>> {
-        Ok(self
-            .conn()
+        self.conn()
             .query_row(
                 "SELECT id, sha256, size_bytes, content_type, owner, creator, create_time FROM blobs
                  WHERE sha256 = ?1 AND owner = ?2 AND creator = ?3",
                 params![sha256, owner, creator],
                 row_to_blob,
             )
-            .optional()?)
+            .optional()
     }
 
     pub fn blob(&self, id: &str) -> Result<Blob> {
@@ -354,7 +353,6 @@ impl Store {
             },
         )
         .optional()
-        .map_err(Into::into)
     }
 
     pub fn put_blob_derived(&self, derived: &BlobDerived) -> Result<()> {
@@ -390,7 +388,7 @@ impl Store {
     /// Returns `Some(sha256)` when no remaining blob references that hash so the
     /// caller can unlink the on-disk file **after** committing the transaction.
     pub(crate) fn delete_blob_on_tx(
-        conn: &rusqlite::Connection,
+        conn: &Connection,
         id: &str,
     ) -> Result<(Blob, Option<String>)> {
         let blob: Blob = conn
@@ -436,7 +434,7 @@ impl Store {
     }
 }
 
-fn row_to_blob(r: &rusqlite::Row<'_>) -> rusqlite::Result<Blob> {
+fn row_to_blob(r: &SqlRow) -> Result<Blob> {
     let id: String = r.get(0)?;
     Ok(Blob {
         path: format!("blobs/{id}"),
