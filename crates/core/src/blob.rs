@@ -92,12 +92,8 @@ fn valid_content_type(ct: &str) -> bool {
 }
 
 impl Store {
-    fn blob_file(&self, sha256: &str) -> PathBuf {
-        self.blob_dir.join(&sha256[..2]).join(sha256)
-    }
-
     /// Allocates a unique temporary file path inside `<blob_dir>/.tmp` on the
-    /// same filesystem as the blob store, so committing via rename is atomic.
+    /// same filesystem as the local blob store, so local commits can rename atomically.
     pub fn blob_temp_path(&self) -> Result<PathBuf> {
         let dir = self.blob_dir.join(".tmp");
         std::fs::create_dir_all(&dir).map_err(|e| Error::Internal(e.to_string()))?;
@@ -154,24 +150,8 @@ impl Store {
             return Ok(existing);
         }
 
-        let file = self.blob_file(sha256);
-        if !file.exists() {
-            let dir = file.parent().expect("blob folder");
-            if let Err(e) = std::fs::create_dir_all(dir) {
-                cleanup();
-                return Err(Error::Internal(e.to_string()));
-            }
-            if let Err(e) = std::fs::rename(temp_path, &file) {
-                // Cross-device fallback (shouldn't happen with blob_temp_path)
-                if std::fs::copy(temp_path, &file).is_err() {
-                    cleanup();
-                    return Err(Error::Internal(e.to_string()));
-                }
-                cleanup();
-            }
-        } else {
-            cleanup();
-        }
+        self.blob_backend
+            .put_from_temp_file(sha256, temp_path, size_bytes, &content_type)?;
 
         let id = format!("b{}", &sha256[..24]) + &ids::random(4);
         let blob = Blob {
@@ -273,14 +253,32 @@ impl Store {
         self.put_blob_from_reader(bytes, content_type, owner, creator)
     }
 
-    /// Returns metadata and the verified on-disk file path for `id`.
+    /// Returns metadata and the verified on-disk file path for `id` (local backend only).
     pub fn blob_file_path(&self, id: &str) -> Result<(Blob, PathBuf)> {
         let blob = self.blob(id)?;
-        let path = self.blob_file(&blob.sha256);
+        let path = self
+            .blob_backend
+            .local_path(&blob.sha256)
+            .ok_or_else(|| {
+                Error::FailedPrecondition(format!(
+                    "blob backend \"{}\" does not expose local file paths",
+                    self.blob_backend.kind()
+                ))
+            })?;
         if !path.is_file() {
             return Err(Error::Internal(format!("file for blobs/{id} is missing")));
         }
         Ok((blob, path))
+    }
+
+    /// Opens a streaming reader (or local file path) for `sha256`, optionally restricted to an
+    /// inclusive byte range `(start, end)`.
+    pub fn open_blob_stream(
+        &self,
+        sha256: &str,
+        range: Option<(u64, u64)>,
+    ) -> Result<crate::blob_store::BlobReadStream> {
+        self.blob_backend.open_stream(sha256, range)
     }
 
     fn find_blob(&self, sha256: &str, owner: &str, creator: &str) -> Result<Option<Blob>> {
@@ -323,7 +321,9 @@ impl Store {
 
     pub fn read_blob(&self, id: &str) -> Result<(Blob, Vec<u8>)> {
         let blob = self.blob(id)?;
-        let bytes = std::fs::read(self.blob_file(&blob.sha256))
+        let bytes = self
+            .blob_backend
+            .get_bytes(&blob.sha256)
             .map_err(|e| Error::Internal(format!("file for blobs/{id} is missing: {e}")))?;
         Ok((blob, bytes))
     }
@@ -414,10 +414,10 @@ impl Store {
     }
 
     pub(crate) fn remove_blob_file_if_unreferenced(&self, sha256: &str) {
-        let _ = std::fs::remove_file(self.blob_file(sha256));
+        let _ = self.blob_backend.delete(sha256);
     }
 
-    /// Deletes a blob. The file goes too once no other blob shares it.
+    /// Deletes a blob. The object goes too once no other blob shares it.
     pub fn delete_blob(&self, id: &str) -> Result<()> {
         let blob = self.blob(id)?;
         let conn = self.conn();
@@ -428,8 +428,9 @@ impl Store {
             params![blob.sha256],
             |r| r.get(0),
         )?;
+        drop(conn);
         if others == 0 {
-            let _ = std::fs::remove_file(self.blob_file(&blob.sha256));
+            let _ = self.blob_backend.delete(&blob.sha256);
         }
         Ok(())
     }

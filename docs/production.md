@@ -187,6 +187,29 @@ sudo journalctl -u homestead -f
 
 ---
 
+## Pluggable blob storage (Cloudflare R2 and S3)
+
+By default, uploaded blobs are stored content-addressed under `<db>.files/<2-hex>/<sha256>`. To offload uploaded files to **Cloudflare R2**, AWS S3, Tigris, Backblaze B2, or MinIO while keeping SQLite metadata, Permissions v2 authorization, HTTP Range streaming, and deduplication intact, configure the S3-compatible blob backend via environment variables or CLI flags:
+
+```sh
+export HOMESTEAD_BLOB_BACKEND=r2
+export HOMESTEAD_BLOB_S3_BUCKET=my-app-blobs
+export HOMESTEAD_BLOB_S3_ENDPOINT=https://<account-id>.r2.cloudflarestorage.com
+export HOMESTEAD_BLOB_S3_REGION=auto
+export HOMESTEAD_BLOB_S3_PREFIX=prod/blobs
+export HOMESTEAD_BLOB_S3_ACCESS_KEY_ID=<r2-access-key-id>
+export HOMESTEAD_BLOB_S3_SECRET_ACCESS_KEY=<r2-secret-access-key>
+
+homestead serve --listen 127.0.0.1:8787 --origin https://api.example.com
+```
+
+Notes:
+- Objects are written using AWS SigV4 with content-addressed keys (`[prefix/]<sha256[..2]>/<sha256>`) and verified `x-amz-content-sha256` payload hashes.
+- Downloads stream through Homestead with full Permissions v2 enforcement, `If-None-Match` (`304 Not Modified`), `HEAD`, and `Range` (`206 Partial Content`) support.
+- Credentials are read strictly from environment variables (`HOMESTEAD_BLOB_S3_ACCESS_KEY_ID` / `HOMESTEAD_BLOB_S3_SECRET_ACCESS_KEY`, falling back to `AWS_ACCESS_KEY_ID` / `AWS_SECRET_ACCESS_KEY`) and never logged. Set `HOMESTEAD_BLOB_S3_PATH_STYLE=false` if your provider requires virtual-hosted bucket URLs.
+
+---
+
 ## Production security checklist
 
 Check each item before opening your server to users and AI agents:

@@ -163,18 +163,16 @@ pub async fn list(
 }
 
 pub(crate) fn visible_blob(hub: &Hub, who: &Principal, id: &str) -> Option<homestead_core::Blob> {
-    authorize_read_download(hub, who, id)
-        .ok()
-        .map(|(blob, _)| blob)
+    authorize_read_blob(hub, who, id).ok()
 }
 
-fn authorize_read_download(
+fn authorize_read_blob(
     hub: &Hub,
     who: &Principal,
     id: &str,
-) -> Result<(homestead_core::Blob, std::path::PathBuf), ApiError> {
+) -> Result<homestead_core::Blob, ApiError> {
     if hub.extensions.blob_allows_read(hub, who, &format!("blobs/{id}")) {
-        return Ok(hub.store.blob_file_path(id)?);
+        return Ok(hub.store.blob(id)?);
     }
     if let Principal::App { scopes, .. } = who {
         if !app_allows_blob(scopes, Access::Read) {
@@ -184,19 +182,19 @@ fn authorize_read_download(
             ))));
         }
     }
-    let (blob, path) = hub.store.blob_file_path(id)?;
+    let blob = hub.store.blob(id)?;
     if !hub.store.authorize_blob(who, &blob, Access::Read)? {
         return Err(ApiError(Error::NotFound(format!("blobs/{id} not found"))));
     }
-    Ok((blob, path))
+    Ok(blob)
 }
 
 fn authorize_inspect(
     hub: &Hub,
     who: &Principal,
     id: &str,
-) -> Result<(homestead_core::Blob, std::path::PathBuf), ApiError> {
-    authorize_read_download(hub, who, id)
+) -> Result<homestead_core::Blob, ApiError> {
+    authorize_read_blob(hub, who, id)
 }
 
 fn authorize_delete(hub: &Hub, who: &Principal, id: &str) -> Result<(), ApiError> {
@@ -306,6 +304,37 @@ fn set_header(h: &mut HeaderMap, name: header::HeaderName, value: &str) {
     }
 }
 
+fn body_from_blocking_reader(reader: Box<dyn std::io::Read + Send>, max_len: u64) -> Body {
+    let (tx, rx) =
+        tokio::sync::mpsc::channel::<std::result::Result<axum::body::Bytes, std::io::Error>>(4);
+    tokio::task::spawn_blocking(move || {
+        use std::io::Read;
+        let mut limited = reader.take(max_len);
+        let mut buf = vec![0u8; 64 * 1024];
+        loop {
+            match limited.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => {
+                    if tx
+                        .blocking_send(Ok(axum::body::Bytes::copy_from_slice(&buf[..n])))
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+                Err(e) => {
+                    let _ = tx.blocking_send(Err(e));
+                    break;
+                }
+            }
+        }
+    });
+    let stream = futures_util::stream::unfold(rx, |mut rx| async move {
+        rx.recv().await.map(|item| (item, rx))
+    });
+    Body::from_stream(stream)
+}
+
 async fn serve_download(
     hub: AppState,
     who: Principal,
@@ -314,7 +343,7 @@ async fn serve_download(
     headers: HeaderMap,
     is_head: bool,
 ) -> ApiResult {
-    let (blob, file_path) = authorize_read_download(&hub, &who, id)?;
+    let blob = authorize_read_blob(&hub, &who, id)?;
     let etag = format!("\"{}\"", blob.sha256);
     let cache_control = "private, max-age=31536000, immutable";
     let inline = INLINE.contains(&blob.content_type.as_str());
@@ -339,7 +368,7 @@ async fn serve_download(
         .and_then(|v| v.to_str().ok())
         .map(|raw| parse_range_header(raw, total));
 
-    let (status, start, len, content_range) = match range {
+    let (status, start, end, len, content_range) = match range {
         Some(ByteRange::Unsatisfiable) => {
             let mut res = StatusCode::RANGE_NOT_SATISFIABLE.into_response();
             let h = res.headers_mut();
@@ -352,28 +381,59 @@ async fn serve_download(
             (
                 StatusCode::PARTIAL_CONTENT,
                 s,
+                e,
                 slice_len,
                 Some(format!("bytes {s}-{e}/{total}")),
             )
         }
-        None | Some(ByteRange::Ignore) => (StatusCode::OK, 0, total, None),
+        None | Some(ByteRange::Ignore) => (
+            StatusCode::OK,
+            0,
+            total.saturating_sub(1),
+            total,
+            None,
+        ),
     };
 
     let body = if is_head {
+        let h = hub.clone();
+        let sha = blob.sha256.clone();
+        let blob_id = id.to_string();
+        let exists = tokio::task::spawn_blocking(move || h.store.blob_backend().exists(&sha))
+            .await
+            .map_err(|e| ApiError(Error::Internal(e.to_string())))??;
+        if !exists {
+            return Err(ApiError(Error::Internal(format!(
+                "file for blobs/{blob_id} is missing"
+            ))));
+        }
         Body::empty()
     } else {
-        let mut file = tokio::fs::File::open(&file_path)
+        let h = hub.clone();
+        let sha = blob.sha256.clone();
+        let range_opt = (status == StatusCode::PARTIAL_CONTENT).then_some((start, end));
+        let stream = tokio::task::spawn_blocking(move || h.store.open_blob_stream(&sha, range_opt))
             .await
-            .map_err(|e| ApiError(Error::Internal(format!("open blob: {e}"))))?;
-        if start > 0 {
-            file.seek(SeekFrom::Start(start))
-                .await
-                .map_err(|e| ApiError(Error::Internal(format!("seek blob: {e}"))))?;
-        }
-        if status == StatusCode::PARTIAL_CONTENT {
-            Body::from_stream(ReaderStream::new(file.take(len)))
-        } else {
-            Body::from_stream(ReaderStream::new(file))
+            .map_err(|e| ApiError(Error::Internal(e.to_string())))??;
+        match stream {
+            homestead_core::BlobReadStream::LocalFile(file_path) => {
+                let mut file = tokio::fs::File::open(&file_path)
+                    .await
+                    .map_err(|e| ApiError(Error::Internal(format!("open blob: {e}"))))?;
+                if start > 0 {
+                    file.seek(SeekFrom::Start(start))
+                        .await
+                        .map_err(|e| ApiError(Error::Internal(format!("seek blob: {e}"))))?;
+                }
+                if status == StatusCode::PARTIAL_CONTENT {
+                    Body::from_stream(ReaderStream::new(file.take(len)))
+                } else {
+                    Body::from_stream(ReaderStream::new(file))
+                }
+            }
+            homestead_core::BlobReadStream::Reader(reader) => {
+                body_from_blocking_reader(reader, len)
+            }
         }
     };
 
@@ -428,7 +488,7 @@ pub async fn get(
     let who = authenticate_download(&hub, &q, &id_method, &headers)?;
     match id_method.split_once(':') {
         None => {
-            let (blob, _) = authorize_read_download(&hub, &who, &id_method)?;
+            let blob = authorize_read_blob(&hub, &who, &id_method)?;
             ok_json(blob)
         }
         Some((id, "download")) => serve_download(hub, who, id, q, headers, false).await,

@@ -7951,6 +7951,237 @@ async fn proposals_sse_and_bridge_app_decisions() {
     drop(hub);
 }
 
+#[tokio::test]
+async fn s3_blob_backend_upload_download_range_head_etag_and_delete() {
+    use std::collections::HashMap;
+    use std::sync::{Arc, Mutex};
+
+    use axum::extract::{Path as AxumPath, State as AxumState};
+    use axum::routing::any;
+    use axum::Router as AxumRouter;
+    use homestead_core::{S3BlobBackend, S3BlobConfig};
+
+    #[derive(Default)]
+    struct MockS3State {
+        objects: Mutex<HashMap<String, Vec<u8>>>,
+        auth_headers: Mutex<Vec<String>>,
+    }
+
+    async fn mock_s3_handler(
+        AxumState(state): AxumState<Arc<MockS3State>>,
+        AxumPath(key): AxumPath<String>,
+        method: axum::http::Method,
+        headers: axum::http::HeaderMap,
+        body: axum::body::Bytes,
+    ) -> axum::response::Response {
+        use axum::response::IntoResponse;
+
+        let auth = headers
+            .get(axum::http::header::AUTHORIZATION)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("")
+            .to_string();
+        if !auth.starts_with("AWS4-HMAC-SHA256 ") {
+            return (StatusCode::FORBIDDEN, "missing sigv4").into_response();
+        }
+        state.auth_headers.lock().unwrap().push(auth);
+
+        match method {
+            axum::http::Method::HEAD => {
+                if let Some(bytes) = state.objects.lock().unwrap().get(&key) {
+                    (
+                        StatusCode::OK,
+                        [(axum::http::header::CONTENT_LENGTH, bytes.len().to_string())],
+                    )
+                        .into_response()
+                } else {
+                    StatusCode::NOT_FOUND.into_response()
+                }
+            }
+            axum::http::Method::PUT => {
+                state
+                    .objects
+                    .lock()
+                    .unwrap()
+                    .insert(key, body.to_vec());
+                StatusCode::OK.into_response()
+            }
+            axum::http::Method::GET => {
+                let Some(bytes) = state.objects.lock().unwrap().get(&key).cloned() else {
+                    return StatusCode::NOT_FOUND.into_response();
+                };
+                if let Some(range_hdr) = headers
+                    .get(axum::http::header::RANGE)
+                    .and_then(|v| v.to_str().ok())
+                {
+                    if let Some(spec) = range_hdr.strip_prefix("bytes=") {
+                        if let Some((s_str, e_str)) = spec.split_once('-') {
+                            let s: usize = s_str.parse().unwrap_or(0);
+                            let e: usize = e_str.parse().unwrap_or(bytes.len().saturating_sub(1));
+                            let slice = bytes[s..=(e.min(bytes.len() - 1))].to_vec();
+                            return (StatusCode::PARTIAL_CONTENT, slice).into_response();
+                        }
+                    }
+                }
+                (StatusCode::OK, bytes).into_response()
+            }
+            axum::http::Method::DELETE => {
+                state.objects.lock().unwrap().remove(&key);
+                StatusCode::NO_CONTENT.into_response()
+            }
+            _ => StatusCode::METHOD_NOT_ALLOWED.into_response(),
+        }
+    }
+
+    let s3_state = Arc::new(MockS3State::default());
+    let s3_app = AxumRouter::new()
+        .route("/{*key}", any(mock_s3_handler))
+        .with_state(s3_state.clone());
+    let s3_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let s3_addr = s3_listener.local_addr().unwrap();
+    let s3_handle = tokio::spawn(async move {
+        let _ = axum::serve(s3_listener, s3_app).await;
+    });
+
+    let backend = Arc::new(
+        S3BlobBackend::new(S3BlobConfig {
+            bucket: "church-blobs".into(),
+            endpoint: Some(format!("http://{s3_addr}")),
+            region: "auto".into(),
+            prefix: "grace".into(),
+            access_key_id: "R2TESTKEY".into(),
+            secret_access_key: "r2-test-secret".into(),
+            session_token: None,
+            path_style: true,
+        })
+        .unwrap(),
+    );
+
+    let store = Store::open_in_memory_with_blob_backend(backend).unwrap();
+    let hub = Arc::new(
+        Hub::new(
+            store,
+            Config {
+                origin: "http://localhost:8787".into(),
+                setup_code: Some("test-setup".into()),
+                sandbox: None,
+                local_key: None,
+            },
+        )
+        .unwrap(),
+    );
+    let router = homestead_server::router_shared(hub.clone());
+    let (_, su) = call(
+        &router,
+        "POST",
+        "/v1/superusers:bootstrap",
+        None,
+        Some(json!({
+            "email": "admin@example.com",
+            "password": "password1234",
+            "display_name": "Admin",
+            "setup_code": "test-setup"
+        })),
+    )
+    .await;
+    let admin = su["token"].as_str().unwrap().to_string();
+
+    // 1. Upload blob via HTTP -> streamed to mock S3 with SigV4.
+    let payload = b"0123456789abcdefghij";
+    let upload_req = Request::builder()
+        .method("POST")
+        .uri("/v1/blobs?owner=household")
+        .header("authorization", format!("Bearer {admin}"))
+        .header("content-type", "text/plain")
+        .body(Body::from(payload.to_vec()))
+        .unwrap();
+    let upload_res = router.clone().oneshot(upload_req).await.unwrap();
+    assert_eq!(upload_res.status(), StatusCode::OK);
+    let upload_json: Value =
+        serde_json::from_slice(&upload_res.into_body().collect().await.unwrap().to_bytes())
+            .unwrap();
+    let blob_id = upload_json["id"].as_str().unwrap().to_string();
+    let sha = upload_json["sha256"].as_str().unwrap().to_string();
+    let expected_s3_key = format!("church-blobs/grace/{}/{sha}", &sha[..2]);
+    assert_eq!(
+        s3_state.objects.lock().unwrap().get(&expected_s3_key).map(Vec::as_slice),
+        Some(payload.as_slice())
+    );
+
+    // 2. Metadata GET works without local files.
+    let (st, meta) = call(&router, "GET", &format!("/v1/blobs/{blob_id}"), Some(&admin), None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(meta["size_bytes"], payload.len() as i64);
+
+    // 3. HEAD :download succeeds with Content-Length + ETag.
+    let head_req = Request::builder()
+        .method("HEAD")
+        .uri(format!("/v1/blobs/{blob_id}:download"))
+        .header("authorization", format!("Bearer {admin}"))
+        .body(Body::empty())
+        .unwrap();
+    let head_res = router.clone().oneshot(head_req).await.unwrap();
+    assert_eq!(head_res.status(), StatusCode::OK);
+    assert_eq!(
+        head_res.headers().get("content-length").unwrap().to_str().unwrap(),
+        payload.len().to_string()
+    );
+    let etag = head_res.headers().get("etag").unwrap().to_str().unwrap().to_string();
+
+    // 4. Full GET :download streams exact bytes from mock S3.
+    let dl_req = Request::builder()
+        .method("GET")
+        .uri(format!("/v1/blobs/{blob_id}:download"))
+        .header("authorization", format!("Bearer {admin}"))
+        .body(Body::empty())
+        .unwrap();
+    let dl_res = router.clone().oneshot(dl_req).await.unwrap();
+    assert_eq!(dl_res.status(), StatusCode::OK);
+    assert_eq!(
+        dl_res.into_body().collect().await.unwrap().to_bytes().as_ref(),
+        payload
+    );
+
+    // 5. Range GET :download returns 206 Partial Content with exact slice.
+    let range_req = Request::builder()
+        .method("GET")
+        .uri(format!("/v1/blobs/{blob_id}:download"))
+        .header("authorization", format!("Bearer {admin}"))
+        .header("range", "bytes=4-9")
+        .body(Body::empty())
+        .unwrap();
+    let range_res = router.clone().oneshot(range_req).await.unwrap();
+    assert_eq!(range_res.status(), StatusCode::PARTIAL_CONTENT);
+    assert_eq!(
+        range_res.headers().get("content-range").unwrap().to_str().unwrap(),
+        format!("bytes 4-9/{}", payload.len())
+    );
+    assert_eq!(
+        range_res.into_body().collect().await.unwrap().to_bytes().as_ref(),
+        b"456789"
+    );
+
+    // 6. If-None-Match returns 304 Not Modified.
+    let inm_req = Request::builder()
+        .method("GET")
+        .uri(format!("/v1/blobs/{blob_id}:download"))
+        .header("authorization", format!("Bearer {admin}"))
+        .header("if-none-match", &etag)
+        .body(Body::empty())
+        .unwrap();
+    let inm_res = router.clone().oneshot(inm_req).await.unwrap();
+    assert_eq!(inm_res.status(), StatusCode::NOT_MODIFIED);
+
+    // 7. DELETE removes object from mock S3.
+    let (st, _) = call(&router, "DELETE", &format!("/v1/blobs/{blob_id}"), Some(&admin), None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(!s3_state.objects.lock().unwrap().contains_key(&expected_s3_key));
+    assert!(!s3_state.auth_headers.lock().unwrap().is_empty());
+
+    s3_handle.abort();
+    drop(hub);
+}
+
 
 
 

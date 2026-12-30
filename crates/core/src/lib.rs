@@ -14,6 +14,7 @@ pub mod auth;
 pub mod auth_v2;
 pub mod backup;
 pub mod blob;
+pub mod blob_store;
 pub mod device_flow;
 pub mod error;
 pub mod feed;
@@ -55,6 +56,10 @@ pub use oauth_providers::{
     OAuthProviderConfig, OAuthProviderPublic, StartedOAuthFlow, UpsertOAuthProviderInput,
 };
 pub use blob::{Blob, BlobDerived};
+pub use blob_store::{
+    BlobBackend, BlobBackendConfig, BlobEnvOverrides, BlobReadStream, LocalFsBlobBackend,
+    S3BlobBackend, S3BlobConfig,
+};
 pub use device_flow::{
     ApproveDeviceInput, DeviceAuthorizationInfo, DeviceAuthorizationStart, DEVICE_GRANT_TYPE,
 };

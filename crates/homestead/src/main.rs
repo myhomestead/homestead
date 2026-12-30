@@ -9,7 +9,7 @@ use serde_json::{json, Value};
 const HELP: &str = "homestead: single-binary AI-native AEP backend (SQLite + Data UI + OpenAPI + MCP + AI)
 
 Server, Static Hosting & Dev:
-  homestead serve [--dir <path>] [--db <path>] [--listen <addr>] [--origin <url>] [--port <n>] [--public-dir <dir>] [--no-spa-fallback] [--open]
+  homestead serve [--dir <path>] [--db <path>] [--listen <addr>] [--origin <url>] [--port <n>] [--public-dir <dir>] [--no-spa-fallback] [--blob-backend local|s3|r2] [--blob-dir <dir>] [--blob-s3-bucket <bucket>] [--blob-s3-endpoint <url>] [--blob-s3-region <region>] [--blob-s3-prefix <prefix>] [--open]
   homestead dev [--port <n>] [--dir <path>] [--public-dir <dir>] [--typegen <file>] [--open]
   homestead up [<dir|file|github:owner/repo[@ref]>] [--port <n>] [--dir <path>] [--mount app|root] [--adopt] [--force-conflicts] [--allow-breaking] [--allow-security-changes] [--prune] [--force-delete-data] [--no-serve] [--yes] [--open]
   homestead superuser create --email <email> --password <pw> [--name <display_name>] [--dir <path>] [--db <path>]
@@ -180,6 +180,12 @@ async fn main() {
                     | "--note"
                     | "--reason"
                     | "--public-dir"
+                    | "--blob-backend"
+                    | "--blob-dir"
+                    | "--blob-s3-bucket"
+                    | "--blob-s3-endpoint"
+                    | "--blob-s3-region"
+                    | "--blob-s3-prefix"
                     | "--file"
                     | "-f"
                     | "-o"
@@ -248,6 +254,23 @@ async fn main() {
                 homestead_server::StaticSiteConfig::new(path)
                     .with_spa_fallback(!has("--no-spa-fallback"))
             });
+            let blob_cfg = homestead_core::BlobBackendConfig::from_env_with_overrides(
+                homestead_core::BlobEnvOverrides {
+                    backend: flag("--blob-backend"),
+                    local_dir: flag("--blob-dir").map(PathBuf::from),
+                    s3_bucket: flag("--blob-s3-bucket"),
+                    s3_endpoint: flag("--blob-s3-endpoint"),
+                    s3_region: flag("--blob-s3-region"),
+                    s3_prefix: flag("--blob-s3-prefix"),
+                    s3_path_style: None,
+                },
+            )
+            .unwrap_or_else(|e| fail(format!("invalid blob backend config: {e}")));
+            let default_blob_dir = PathBuf::from(format!("{db}.files"));
+            let blob_backend = blob_cfg
+                .build(default_blob_dir)
+                .unwrap_or_else(|e| fail(format!("failed to initialize blob backend: {e}")));
+            let blob_desc = blob_backend.describe();
 
             let listener = tokio::net::TcpListener::bind(&listen)
                 .await
@@ -257,18 +280,23 @@ async fn main() {
                 std::env::var("HOMESTEAD_SUPERUSER_PASSWORD"),
             ) {
                 if !env_email.trim().is_empty() && !env_pw.is_empty() {
-                    let store = homestead_core::Store::open(&db).unwrap_or_else(|e| fail(e));
+                    let store = homestead_core::Store::open_with_blob_backend(
+                        &db,
+                        blob_backend.clone(),
+                    )
+                    .unwrap_or_else(|e| fail(e));
                     let su = store
                         .upsert_superuser(env_email.trim(), &env_pw, None, "env")
                         .unwrap_or_else(|e| fail(format!("superuser env bootstrap failed: {e}")));
                     println!("Superuser ready: {} ({})", su.email, su.path);
                 }
             }
-            let running = homestead_server::serve::start_homestead_with_site(
+            let running = homestead_server::serve::start_homestead_with_site_and_blobs(
                 &db,
                 listener,
                 &origin,
                 public_site.clone(),
+                Some(blob_backend),
             )
             .await
             .unwrap_or_else(|e| fail(e));
@@ -283,6 +311,7 @@ async fn main() {
             println!("  OpenAPI:  {}/v1/openapi.json", running.local);
             println!("  MCP:      {}/mcp", running.local);
             println!("  Database: {db}");
+            println!("  Blobs:    {blob_desc}");
             if let Some(code) = &running.setup_code {
                 println!("  Setup code: {code}");
             }
