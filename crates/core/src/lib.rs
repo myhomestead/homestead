@@ -15,6 +15,7 @@ pub mod auth_v2;
 pub mod backup;
 pub mod blob;
 pub mod blob_store;
+pub mod db;
 pub mod device_flow;
 pub mod error;
 pub mod feed;
@@ -60,6 +61,12 @@ pub use blob_store::{
     BlobBackend, BlobBackendConfig, BlobEnvOverrides, BlobReadStream, LocalFsBlobBackend,
     S3BlobBackend, S3BlobConfig,
 };
+pub use db::{
+    DatabaseConfig, DatabaseEnvOverrides, DbBackend, DbExecutor, DbExecutorExt, DbFuture,
+    DbTransaction, FromSqlValue, LibsqlConfig, SqlDialect, SqlRow, SqlValue, SqliteBackend,
+};
+#[cfg(feature = "turso")]
+pub use db::LibsqlBackend;
 pub use device_flow::{
     ApproveDeviceInput, DeviceAuthorizationInfo, DeviceAuthorizationStart, DEVICE_GRANT_TYPE,
 };
