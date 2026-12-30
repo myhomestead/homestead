@@ -22,6 +22,19 @@ Setting `--origin https://api.example.com` ensures three things:
 - **Passkey binding.** WebAuthn passkeys bind to `api.example.com`.
 - **OAuth 2.1 and MCP discovery.** `/.well-known/oauth-protected-resource` and `/.well-known/oauth-authorization-server` advertise your HTTPS URL so cloud assistants (`claude.ai`, `chatgpt.com`) and external SPAs can connect.
 
+### Separate-origin frontend CORS (`--cors-origins`)
+
+By default, `/v1/*` accepts browser CORS requests only from loopback dev origins, mounted Blueprint app hosts, and approved OAuth 2.1 client origins. If your SPA is hosted on a separate origin (for example, Cloudflare Pages or Vercel at `https://app.example.com`) and calls `POST /v1/auth:signInWithPassword` or `/v1/*` directly with Bearer tokens, allowlist it explicitly via `--cors-origins` or `HOMESTEAD_CORS_ORIGINS`:
+
+```sh
+homestead serve \
+  --listen 127.0.0.1:8787 \
+  --origin https://api.example.com \
+  --cors-origins https://app.example.com,https://staging.example.com
+```
+
+Wildcards (`*`) are rejected, and CORS remains strictly Bearer-only (`Access-Control-Allow-Credentials` is never set, so cookies cannot be sent cross-origin).
+
 ---
 
 ## HTTPS reverse proxies and tunnels

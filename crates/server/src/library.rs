@@ -769,6 +769,7 @@ pub struct HomesteadConfig {
     sandbox: Option<String>,
     allow_local_hook_urls: Option<bool>,
     blob_backend: Option<Arc<dyn homestead_core::BlobBackend>>,
+    cors_origins: Vec<String>,
 }
 
 impl HomesteadConfig {
@@ -783,6 +784,7 @@ impl HomesteadConfig {
             sandbox: None,
             allow_local_hook_urls: None,
             blob_backend: None,
+            cors_origins: Vec::new(),
         }
     }
 
@@ -797,6 +799,7 @@ impl HomesteadConfig {
             sandbox: None,
             allow_local_hook_urls: Some(true),
             blob_backend: None,
+            cors_origins: Vec::new(),
         }
     }
 
@@ -828,6 +831,16 @@ impl HomesteadConfig {
     /// Configures a custom [`homestead_core::BlobBackend`] (such as S3 / Cloudflare R2).
     pub fn with_blob_backend(mut self, backend: Arc<dyn homestead_core::BlobBackend>) -> Self {
         self.blob_backend = Some(backend);
+        self
+    }
+
+    /// Configures explicit Bearer-only CORS origins (e.g. for split frontend/backend SPAs).
+    pub fn with_cors_origins<I, S>(mut self, origins: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        self.cors_origins = origins.into_iter().map(Into::into).collect();
         self
     }
 }
@@ -1041,6 +1054,9 @@ impl HomesteadBuilder {
         )?;
         if let Some(allow) = self.config.allow_local_hook_urls {
             hub.hooks.set_allow_local_http_urls(allow);
+        }
+        if !self.config.cors_origins.is_empty() {
+            hub.set_cors_origins(self.config.cors_origins)?;
         }
         if let Some(site) = self.public_site {
             hub.set_public_site(Some(site));

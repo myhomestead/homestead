@@ -9,7 +9,7 @@ use serde_json::{json, Value};
 const HELP: &str = "homestead: single-binary AI-native AEP backend (SQLite + Data UI + OpenAPI + MCP + AI)
 
 Server, Static Hosting & Dev:
-  homestead serve [--dir <path>] [--db <path>] [--listen <addr>] [--origin <url>] [--port <n>] [--public-dir <dir>] [--no-spa-fallback] [--blob-backend local|s3|r2] [--blob-dir <dir>] [--blob-s3-bucket <bucket>] [--blob-s3-endpoint <url>] [--blob-s3-region <region>] [--blob-s3-prefix <prefix>] [--open]
+  homestead serve [--dir <path>] [--db <path>] [--listen <addr>] [--origin <url>] [--port <n>] [--public-dir <dir>] [--no-spa-fallback] [--cors-origins <origins>] [--blob-backend local|s3|r2] [--blob-dir <dir>] [--blob-s3-bucket <bucket>] [--blob-s3-endpoint <url>] [--blob-s3-region <region>] [--blob-s3-prefix <prefix>] [--open]
   homestead dev [--port <n>] [--dir <path>] [--public-dir <dir>] [--typegen <file>] [--open]
   homestead up [<dir|file|github:owner/repo[@ref]>] [--port <n>] [--dir <path>] [--mount app|root] [--adopt] [--force-conflicts] [--allow-breaking] [--allow-security-changes] [--prune] [--force-delete-data] [--no-serve] [--yes] [--open]
   homestead superuser create --email <email> --password <pw> [--name <display_name>] [--dir <path>] [--db <path>]
@@ -125,6 +125,21 @@ async fn main() {
             .and_then(|i| args.get(i + 1))
             .cloned()
     };
+    let flags_all = |name: &str| -> Vec<String> {
+        let mut out = Vec::new();
+        let mut i = 0;
+        while i < args.len() {
+            if args[i] == name {
+                if let Some(v) = args.get(i + 1) {
+                    out.push(v.clone());
+                }
+                i += 2;
+            } else {
+                i += 1;
+            }
+        }
+        out
+    };
     let has = |name: &str| args.iter().any(|a| a == name);
     let positional: Vec<&String> = {
         let mut out = Vec::new();
@@ -180,6 +195,7 @@ async fn main() {
                     | "--note"
                     | "--reason"
                     | "--public-dir"
+                    | "--cors-origins"
                     | "--blob-backend"
                     | "--blob-dir"
                     | "--blob-s3-bucket"
@@ -254,6 +270,28 @@ async fn main() {
                 homestead_server::StaticSiteConfig::new(path)
                     .with_spa_fallback(!has("--no-spa-fallback"))
             });
+            let cors_raw_values = {
+                let cli_vals = flags_all("--cors-origins");
+                if !cli_vals.is_empty() {
+                    cli_vals
+                } else {
+                    std::env::var("HOMESTEAD_CORS_ORIGINS")
+                        .ok()
+                        .filter(|s| !s.trim().is_empty())
+                        .into_iter()
+                        .collect()
+                }
+            };
+            let mut cors_origins = Vec::new();
+            for raw in cors_raw_values {
+                let parsed = homestead_server::parse_cors_origins(&raw)
+                    .unwrap_or_else(|e| fail(format!("invalid --cors-origins: {e}")));
+                for o in parsed {
+                    if !cors_origins.contains(&o) {
+                        cors_origins.push(o);
+                    }
+                }
+            }
             let blob_cfg = homestead_core::BlobBackendConfig::from_env_with_overrides(
                 homestead_core::BlobEnvOverrides {
                     backend: flag("--blob-backend"),
@@ -291,12 +329,15 @@ async fn main() {
                     println!("Superuser ready: {} ({})", su.email, su.path);
                 }
             }
-            let running = homestead_server::serve::start_homestead_with_site_and_blobs(
+            let running = homestead_server::serve::start_homestead_with_options(
                 &db,
                 listener,
                 &origin,
-                public_site.clone(),
-                Some(blob_backend),
+                homestead_server::serve::ServeOptions {
+                    public_site: public_site.clone(),
+                    blob_backend: Some(blob_backend),
+                    cors_origins: cors_origins.clone(),
+                },
             )
             .await
             .unwrap_or_else(|e| fail(e));
@@ -312,6 +353,9 @@ async fn main() {
             println!("  MCP:      {}/mcp", running.local);
             println!("  Database: {db}");
             println!("  Blobs:    {blob_desc}");
+            if !cors_origins.is_empty() {
+                println!("  CORS:     {}", cors_origins.join(", "));
+            }
             if let Some(code) = &running.setup_code {
                 println!("  Setup code: {code}");
             }
