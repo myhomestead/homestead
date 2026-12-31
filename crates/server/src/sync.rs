@@ -535,9 +535,9 @@ pub async fn access_log(
     ok_json(json!({"results": hub.store.access_log(q.principal.as_deref(), days)?}))
 }
 
-/// Starts a lightweight background change & schema poller when backed by a remote database
-/// (e.g. Turso / libSQL), so SSE `/v1/changes:stream`, long-polling `/v1/changes`, MCP
-/// subscriptions, and in-memory group/policy caches stay synchronized across stateless replicas.
+/// Starts a lightweight background change & schema poller when backed by a remote database,
+/// so SSE `/v1/changes:stream`, long-polling `/v1/changes`, MCP subscriptions, and in-memory
+/// group/policy caches stay synchronized across stateless replicas.
 ///
 /// No-op for local single-process SQLite databases. Controlled via
 /// `HOMESTEAD_REMOTE_POLL_INTERVAL_MS` (default `1000` ms, `0` disables).

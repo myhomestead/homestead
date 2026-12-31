@@ -831,7 +831,7 @@ impl HomesteadConfig {
         self
     }
 
-    /// Configures a custom [`homestead_core::DbBackend`] (such as Turso / libSQL).
+    /// Configures a custom [`homestead_core::DbBackend`].
     pub fn with_db_backend(mut self, backend: Arc<dyn homestead_core::DbBackend>) -> Self {
         self.db_backend = Some(backend);
         self

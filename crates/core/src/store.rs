@@ -375,7 +375,7 @@ impl Store {
         Self::init(db, dir.into(), blob_backend, Some(secret.into()))
     }
 
-    /// Opens a store backed by any pluggable [`DbBackend`] (e.g., local SQLite or Turso/libSQL)
+    /// Opens a store backed by any pluggable [`DbBackend`] (e.g., local SQLite or custom backend)
     /// and a local filesystem blob directory.
     pub fn open_with_db(db: Arc<dyn DbBackend>, blob_dir: std::path::PathBuf) -> Result<Self> {
         let blob_backend = Arc::new(crate::blob_store::LocalFsBlobBackend::new(

@@ -37,9 +37,7 @@ jobs:
         uses: swatinem/rust-cache@v2
 
       - name: Run Clippy
-        run: |
-          cargo clippy --workspace --all-targets -- -D warnings
-          cargo clippy --workspace --features turso --all-targets -- -D warnings
+        run: cargo clippy --workspace --all-targets -- -D warnings
 
       - name: Run Rust workspace tests
         run: cargo test --workspace
