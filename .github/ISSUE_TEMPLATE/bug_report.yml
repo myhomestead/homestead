@@ -24,7 +24,7 @@ body:
     id: version
     attributes:
       label: Homestead version & OS
-      placeholder: "e.g. homestead 0.2.0, macOS 15 arm64"
+      placeholder: "homestead 0.3.0, macOS 15 arm64"
     validations:
       required: true
   - type: textarea

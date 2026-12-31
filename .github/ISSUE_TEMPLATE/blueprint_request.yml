@@ -1,0 +1,16 @@
+name: Blueprint request
+description: Suggest a starter homestead.yaml Blueprint for homestead up
+labels: ["enhancement", "documentation"]
+body:
+  - type: textarea
+    id: workflow
+    attributes:
+      label: Workflow or app idea
+      description: What app or agent workflow should this Blueprint set up?
+    validations:
+      required: true
+  - type: textarea
+    id: details
+    attributes:
+      label: Collections, rules, and integrations
+      description: Which collections, approval rules, hooks, or static UI screens would make it immediately useful?
