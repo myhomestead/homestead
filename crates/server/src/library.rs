@@ -1195,18 +1195,42 @@ impl Homestead {
 
     /// Serves Homestead on `listener` until shutdown.
     pub async fn serve(&self, listener: tokio::net::TcpListener) -> std::result::Result<(), String> {
+        self.serve_with_graceful_shutdown(listener, async {
+            let _ = crate::serve::shutdown_signal().await;
+        })
+        .await
+    }
+
+    /// Serves Homestead on `listener` until `signal` resolves, then drains in-flight requests
+    /// and flushes SQLite state cleanly.
+    pub async fn serve_with_graceful_shutdown<F>(
+        &self,
+        listener: tokio::net::TcpListener,
+        signal: F,
+    ) -> std::result::Result<(), String>
+    where
+        F: Future<Output = ()> + Send + 'static,
+    {
         let addr = listener
             .local_addr()
             .map_err(|e| format!("could not read listener address: {e}"))?;
         let local = format!("http://localhost:{}", addr.port());
         self.hub.set_local_origin(&local);
         let app = self.router();
-        axum::serve(
+        let serve_res = axum::serve(
             listener,
             app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
         )
+        .with_graceful_shutdown(signal)
         .await
-        .map_err(|e| format!("server error: {e}"))
+        .map_err(|e| format!("server error: {e}"));
+        let hub = Arc::clone(&self.hub);
+        if let Ok(Err(e)) =
+            tokio::task::spawn_blocking(move || hub.store.flush_on_shutdown()).await
+        {
+            eprintln!("shutdown database flush warning: {e}");
+        }
+        serve_res
     }
 }
 

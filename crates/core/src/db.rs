@@ -2167,4 +2167,33 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir_a);
         let _ = std::fs::remove_dir_all(&dir_b);
     }
+
+    #[test]
+    fn store_flush_on_shutdown_completes_cleanly_for_local_and_remote() {
+        // File-backed local SQLite flushes cleanly and persists data across reopen.
+        let dir = std::env::temp_dir().join(format!("hs-flush-{}", crate::ids::random(8)));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("homestead.db");
+        {
+            let store = crate::Store::open(&db_path).unwrap();
+            store
+                .upsert_superuser("admin@grace.org", "super-secret-pw", Some("Admin"), "test")
+                .unwrap();
+            store.flush_on_shutdown().unwrap();
+        }
+        {
+            let reopened = crate::Store::open(&db_path).unwrap();
+            assert_eq!(reopened.superuser_count().unwrap(), 1);
+            reopened.flush_on_shutdown().unwrap();
+        }
+
+        // Remote backend flush is a clean no-op.
+        let remote_dir = dir.join("remote-blobs");
+        let remote: Arc<dyn DbBackend> =
+            Arc::new(RemoteSimBackend(SqliteBackend::open_in_memory().unwrap()));
+        let remote_store = crate::Store::open_with_db(remote, remote_dir).unwrap();
+        remote_store.flush_on_shutdown().unwrap();
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

@@ -1,14 +1,43 @@
 //! Running a hub on this computer: used by the `homestead-hub` binary and
 //! by the desktop app, which runs the hub inside itself.
 
+use std::fmt;
 use std::net::SocketAddr;
+use std::time::Duration;
 
 use homestead_core::{ids, Store};
 
 use crate::{Config, Hub};
 
+/// Waits for `SIGINT` (Ctrl-C) or, on Unix platforms, `SIGTERM` (sent by Docker,
+/// Kubernetes, systemd, and Cloudflare Containers before stopping or sleeping a container).
+/// Returns the name of the received signal.
+pub async fn shutdown_signal() -> &'static str {
+    let ctrl_c = async {
+        let _ = tokio::signal::ctrl_c().await;
+    };
+
+    #[cfg(unix)]
+    let terminate = async {
+        match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+            Ok(mut sigterm) => {
+                let _ = sigterm.recv().await;
+            }
+            Err(_) => std::future::pending::<()>().await,
+        }
+    };
+
+    #[cfg(not(unix))]
+    let terminate = std::future::pending::<()>();
+
+    tokio::select! {
+        _ = ctrl_c => "SIGINT",
+        _ = terminate => "SIGTERM",
+    }
+}
+
 /// A hub that is serving.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct Running {
     pub addr: SocketAddr,
     /// The Homestead's configured origin (e.g. `http://localhost:<port>` or reverse-proxy URL).
@@ -22,6 +51,22 @@ pub struct Running {
     /// True when a root static site (`--public-dir` / `site.mount: root`) owns `/`,
     /// placing the Admin Console at `/_/`.
     pub has_public_site: bool,
+    shutdown_tx: tokio::sync::watch::Sender<bool>,
+    done_rx: tokio::sync::watch::Receiver<bool>,
+    hub: std::sync::Arc<Hub>,
+}
+
+impl fmt::Debug for Running {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Running")
+            .field("addr", &self.addr)
+            .field("origin", &self.origin)
+            .field("local", &self.local)
+            .field("setup_code", &self.setup_code)
+            .field("local_key", &self.local_key)
+            .field("has_public_site", &self.has_public_site)
+            .finish()
+    }
 }
 
 impl Running {
@@ -37,6 +82,20 @@ impl Running {
         match &self.setup_code {
             Some(code) => format!("{base}#setup={code}&local={}", self.local_key),
             None => format!("{base}#local={}", self.local_key),
+        }
+    }
+
+    /// Stops accepting new connections, drains in-flight HTTP requests up to `grace`,
+    /// and flushes SQLite state cleanly so container/Litestream shutdowns never lose writes.
+    pub async fn shutdown(&self, grace: Duration) {
+        let _ = self.shutdown_tx.send(true);
+        let mut done_rx = self.done_rx.clone();
+        let _ = tokio::time::timeout(grace, done_rx.wait_for(|v| *v)).await;
+        let hub = std::sync::Arc::clone(&self.hub);
+        if let Ok(Err(e)) =
+            tokio::task::spawn_blocking(move || hub.store.flush_on_shutdown()).await
+        {
+            eprintln!("shutdown database flush warning: {e}");
         }
     }
 }
@@ -226,10 +285,19 @@ async fn start_with_options(
     }
     let router = crate::router_shared(hub.clone());
     let app = router.into_make_service_with_connect_info::<SocketAddr>();
+    let (shutdown_tx, mut shutdown_rx) = tokio::sync::watch::channel(false);
+    let (done_tx, done_rx) = tokio::sync::watch::channel(false);
     tokio::spawn(async move {
-        if let Err(e) = axum::serve(listener, app).await {
+        let shutdown_fut = async move {
+            let _ = shutdown_rx.wait_for(|v| *v).await;
+        };
+        if let Err(e) = axum::serve(listener, app)
+            .with_graceful_shutdown(shutdown_fut)
+            .await
+        {
             eprintln!("server error: {e}");
         }
+        let _ = done_tx.send(true);
     });
     Ok(Running {
         addr,
@@ -238,11 +306,15 @@ async fn start_with_options(
         setup_code,
         local_key,
         has_public_site,
+        shutdown_tx,
+        done_rx,
+        hub,
     })
 }
 
 #[cfg(test)]
 mod tests {
+    use std::time::Duration;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     #[tokio::test]
@@ -276,6 +348,13 @@ mod tests {
         // Loopback was recognized, so it got as far as checking the key.
         assert!(out.starts_with("HTTP/1.1 403"), "{out}");
         assert!(out.contains("key isn't right"), "{out}");
+
+        // Graceful shutdown stops the listener and flushes SQLite cleanly.
+        running.shutdown(Duration::from_secs(2)).await;
+        assert!(
+            tokio::net::TcpStream::connect(running.addr).await.is_err(),
+            "listener should be closed after graceful shutdown"
+        );
         std::fs::remove_dir_all(&dir).ok();
     }
 }
