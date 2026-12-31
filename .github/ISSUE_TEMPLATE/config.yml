@@ -1,8 +1,11 @@
 blank_issues_enabled: true
 contact_links:
-  - name: Documentation
-    url: https://myhomestead.dev/docs/getting-started/
+  - name: Documentation and quickstart
+    url: https://myhomestead.dev/docs/quickstart/
     about: Guides for installation, Blueprints, SDK, MCP, proposals, guardrails, and hooks.
-  - name: Security Vulnerability (Private Report)
+  - name: GitHub Discussions
+    url: https://github.com/myhomestead/homestead/discussions
+    about: Ask questions, share what you built, or suggest Blueprint ideas.
+  - name: Security vulnerability (private report)
     url: https://github.com/myhomestead/homestead/security/advisories/new
     about: Report security issues privately instead of opening a public issue.
