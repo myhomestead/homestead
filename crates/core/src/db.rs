@@ -3,12 +3,9 @@
 //! - [`SqliteBackend`] (default): runs embedded `rusqlite::Connection` on a dedicated single-writer
 //!   worker thread with WAL mode, atomic `BEGIN IMMEDIATE` transactions, automatic rollback on
 //!   drop, and zero external dependencies.
-//! - `LibsqlBackend` (optional Cargo feature `turso`): connects to **Turso** (`libsql://...`) or
-//!   self-hosted `sqld` (`http://...` / `https://...`) using the official `libsql` crate with
-//!   `default-features = false, features = ["remote", "tls"]` (no duplicate C SQLite symbols).
 //! - Designed around [`SqlDialect`], [`SqlValue`], [`SqlRow`], [`DbExecutor`], [`DbBackend`], and
-//!   [`DbTransaction`] so additional backends (such as Postgres) can plug in behind the same async
-//!   interface without re-architecting callers.
+//!   [`DbTransaction`] so additional backends (such as Postgres or custom storage adapters) can
+//!   plug in behind the same async interface without re-architecting callers.
 
 use std::any::Any;
 use std::borrow::Cow;
@@ -473,9 +470,9 @@ pub trait DbTransaction: DbExecutor {
     fn rollback(self: Box<Self>) -> DbFuture<'static, ()>;
 }
 
-/// Pluggable async database backend (Local SQLite, Turso/libSQL, or future Postgres).
+/// Pluggable async database backend (Local SQLite by default, extensible for Postgres or custom adapters).
 pub trait DbBackend: DbExecutor + fmt::Debug {
-    /// Short backend identifier (`"sqlite"`, `"libsql"`, `"postgres"`).
+    /// Short backend identifier (`"sqlite"`, `"postgres"`, etc.).
     fn kind(&self) -> &'static str;
 
     /// Safe human-readable summary for startup logs (never includes credentials/tokens).
@@ -795,7 +792,7 @@ enum DbTarget {
 ///
 /// Mirrors the ergonomics of `rusqlite::Connection` (`execute`, `execute_batch`, `query_row`,
 /// `prepare`, `transaction`, `last_insert_rowid`) so all `homestead-core` modules run
-/// transparently on local SQLite, Turso/libSQL, or future Postgres backends.
+/// transparently on any pluggable [`DbBackend`].
 #[derive(Clone)]
 pub struct DbConn {
     target: DbTarget,
@@ -1012,29 +1009,6 @@ impl Drop for DbTx {
 
 // ── Database Configuration ──────────────────────────────────────────────────
 
-/// Configuration for connecting to a remote Turso / libSQL (`sqld`) database.
-#[derive(Clone)]
-pub struct LibsqlConfig {
-    pub url: String,
-    pub auth_token: String,
-}
-
-impl fmt::Debug for LibsqlConfig {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("LibsqlConfig")
-            .field("url", &self.url)
-            .field(
-                "auth_token",
-                &if self.auth_token.is_empty() {
-                    ""
-                } else {
-                    "[redacted]"
-                },
-            )
-            .finish()
-    }
-}
-
 /// Optional CLI flag overrides merged on top of `HOMESTEAD_DATABASE_*` environment variables.
 #[derive(Clone, Debug, Default)]
 pub struct DatabaseEnvOverrides {
@@ -1046,11 +1020,10 @@ pub struct DatabaseEnvOverrides {
 pub enum DatabaseConfig {
     Sqlite { path: PathBuf },
     InMemory,
-    Libsql(LibsqlConfig),
 }
 
 impl DatabaseConfig {
-    /// Resolves database configuration from `HOMESTEAD_DATABASE_URL` / `HOMESTEAD_DATABASE_AUTH_TOKEN`
+    /// Resolves database configuration from `HOMESTEAD_DATABASE_URL`
     /// (falling back to `default_sqlite_path` when no URL is specified).
     pub fn from_env_with_overrides(
         default_sqlite_path: PathBuf,
@@ -1090,32 +1063,15 @@ impl DatabaseConfig {
             });
         }
 
-        if url.starts_with("libsql://")
-            || url.starts_with("https://")
-            || url.starts_with("http://")
-        {
-            let parsed = url::Url::parse(&url)
-                .map_err(|e| Error::invalid(format!("invalid database URL \"{url}\": {e}")))?;
-            if parsed.host_str().is_none() {
-                return Err(Error::invalid(format!(
-                    "database URL \"{url}\" must include a host"
-                )));
-            }
-            let auth_token = env_non_empty("HOMESTEAD_DATABASE_AUTH_TOKEN")
-                .or_else(|| env_non_empty("TURSO_AUTH_TOKEN"))
-                .unwrap_or_default();
-            return Ok(Self::Libsql(LibsqlConfig { url, auth_token }));
-        }
-
         if url.starts_with("postgres://") || url.starts_with("postgresql://") {
             return Err(Error::FailedPrecondition(
-                "Postgres DbBackend is not yet implemented; use local SQLite or a Turso/libSQL URL (libsql://...)"
+                "Postgres DbBackend is not yet implemented; use local SQLite (`sqlite://...`)"
                     .into(),
             ));
         }
 
         Err(Error::invalid(format!(
-            "unsupported database URL scheme in \"{url}\": expected sqlite://, libsql://, https://, or http://"
+            "unsupported database URL scheme in \"{url}\": expected sqlite:// or file://"
         )))
     }
 
@@ -1130,22 +1086,8 @@ impl DatabaseConfig {
         match self {
             Self::Sqlite { path } => Ok(Arc::new(SqliteBackend::open(&path)?)),
             Self::InMemory => Ok(Arc::new(SqliteBackend::open_in_memory()?)),
-            Self::Libsql(cfg) => build_libsql_backend(cfg).await,
         }
     }
-}
-
-#[cfg(feature = "turso")]
-async fn build_libsql_backend(cfg: LibsqlConfig) -> Result<Arc<dyn DbBackend>> {
-    Ok(Arc::new(LibsqlBackend::connect(cfg).await?))
-}
-
-#[cfg(not(feature = "turso"))]
-async fn build_libsql_backend(_cfg: LibsqlConfig) -> Result<Arc<dyn DbBackend>> {
-    Err(Error::FailedPrecondition(
-        "Turso / libSQL database backend requires building Homestead with `--features turso`"
-            .into(),
-    ))
 }
 
 // ── Local SQLite Backend (rusqlite on dedicated single-writer thread) ───────
@@ -1513,242 +1455,6 @@ impl DbTransaction for SqliteTransaction {
     }
 }
 
-// ── Optional Turso / libSQL Backend (--features turso) ──────────────────────
-
-#[cfg(feature = "turso")]
-pub struct LibsqlBackend {
-    db: libsql::Database,
-    conn: libsql::Connection,
-    label: String,
-}
-
-#[cfg(feature = "turso")]
-impl fmt::Debug for LibsqlBackend {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("LibsqlBackend")
-            .field("label", &self.label)
-            .finish()
-    }
-}
-
-#[cfg(feature = "turso")]
-fn to_libsql_value(v: &SqlValue) -> libsql::Value {
-    match v {
-        SqlValue::Null => libsql::Value::Null,
-        SqlValue::Integer(i) => libsql::Value::Integer(*i),
-        SqlValue::Real(f) => libsql::Value::Real(*f),
-        SqlValue::Text(s) => libsql::Value::Text(s.clone()),
-        SqlValue::Blob(b) => libsql::Value::Blob(b.clone()),
-    }
-}
-
-#[cfg(feature = "turso")]
-fn from_libsql_value(v: libsql::Value) -> SqlValue {
-    match v {
-        libsql::Value::Null => SqlValue::Null,
-        libsql::Value::Integer(i) => SqlValue::Integer(i),
-        libsql::Value::Real(f) => SqlValue::Real(f),
-        libsql::Value::Text(s) => SqlValue::Text(s),
-        libsql::Value::Blob(b) => SqlValue::Blob(b),
-    }
-}
-
-#[cfg(feature = "turso")]
-fn map_libsql_err(e: libsql::Error) -> Error {
-    Error::Internal(format!("libsql: {e}"))
-}
-
-#[cfg(feature = "turso")]
-async fn collect_libsql_rows(mut rows: libsql::Rows) -> Result<Vec<SqlRow>> {
-    let col_count = rows.column_count().max(0) as usize;
-    let mut out = Vec::new();
-    while let Some(row) = rows.next().await.map_err(map_libsql_err)? {
-        let mut vals = Vec::with_capacity(col_count);
-        for i in 0..col_count {
-            let v = row.get_value(i as i32).map_err(map_libsql_err)?;
-            vals.push(from_libsql_value(v));
-        }
-        out.push(SqlRow::new(vals));
-    }
-    Ok(out)
-}
-
-#[cfg(feature = "turso")]
-impl LibsqlBackend {
-    /// Connects to a remote Turso (`libsql://...`) or self-hosted `sqld` (`http(s)://...`) server.
-    pub async fn connect(cfg: LibsqlConfig) -> Result<Self> {
-        let parsed = url::Url::parse(&cfg.url)
-            .map_err(|e| Error::invalid(format!("invalid libsql URL: {e}")))?;
-        let safe_host = parsed.host_str().unwrap_or("unknown");
-        let label = format!("libsql ({}://{safe_host})", parsed.scheme());
-        let db = libsql::Builder::new_remote(cfg.url, cfg.auth_token)
-            .build()
-            .await
-            .map_err(map_libsql_err)?;
-        let conn = db.connect().map_err(map_libsql_err)?;
-        Ok(Self { db, conn, label })
-    }
-}
-
-#[cfg(feature = "turso")]
-impl DbExecutor for LibsqlBackend {
-    fn dialect(&self) -> SqlDialect {
-        SqlDialect::Sqlite
-    }
-
-    fn execute<'a>(&'a self, sql: &'a str, params: &'a [SqlValue]) -> DbFuture<'a, u64> {
-        let vals: Vec<libsql::Value> = params.iter().map(to_libsql_value).collect();
-        Box::pin(async move {
-            self.conn
-                .execute(sql, libsql::params_from_iter(vals))
-                .await
-                .map_err(map_libsql_err)
-        })
-    }
-
-    fn execute_batch<'a>(&'a self, sql: &'a str) -> DbFuture<'a, ()> {
-        Box::pin(async move {
-            self.conn
-                .execute_batch(sql)
-                .await
-                .map_err(map_libsql_err)?;
-            Ok(())
-        })
-    }
-
-    fn query<'a>(&'a self, sql: &'a str, params: &'a [SqlValue]) -> DbFuture<'a, Vec<SqlRow>> {
-        let vals: Vec<libsql::Value> = params.iter().map(to_libsql_value).collect();
-        Box::pin(async move {
-            let rows = self
-                .conn
-                .query(sql, libsql::params_from_iter(vals))
-                .await
-                .map_err(map_libsql_err)?;
-            collect_libsql_rows(rows).await
-        })
-    }
-
-    fn last_insert_rowid<'a>(&'a self) -> DbFuture<'a, i64> {
-        Box::pin(async move {
-            let row = self.query_one("SELECT last_insert_rowid()", &[]).await?;
-            row.get(0)
-        })
-    }
-}
-
-#[cfg(feature = "turso")]
-impl DbBackend for LibsqlBackend {
-    fn kind(&self) -> &'static str {
-        "libsql"
-    }
-
-    fn describe(&self) -> String {
-        self.label.clone()
-    }
-
-    fn is_remote(&self) -> bool {
-        true
-    }
-
-    fn begin<'a>(&'a self) -> DbFuture<'a, Box<dyn DbTransaction>> {
-        Box::pin(async move {
-            let tx_conn = self.db.connect().map_err(map_libsql_err)?;
-            let tx = tx_conn
-                .transaction_with_behavior(libsql::TransactionBehavior::Immediate)
-                .await
-                .map_err(map_libsql_err)?;
-            Ok(Box::new(LibsqlTransaction {
-                tx: tokio::sync::Mutex::new(Some(tx)),
-            }) as Box<dyn DbTransaction>)
-        })
-    }
-
-    fn as_any(&self) -> &dyn Any {
-        self
-    }
-}
-
-#[cfg(feature = "turso")]
-struct LibsqlTransaction {
-    tx: tokio::sync::Mutex<Option<libsql::Transaction>>,
-}
-
-#[cfg(feature = "turso")]
-impl DbExecutor for LibsqlTransaction {
-    fn dialect(&self) -> SqlDialect {
-        SqlDialect::Sqlite
-    }
-
-    fn execute<'a>(&'a self, sql: &'a str, params: &'a [SqlValue]) -> DbFuture<'a, u64> {
-        let vals: Vec<libsql::Value> = params.iter().map(to_libsql_value).collect();
-        Box::pin(async move {
-            let guard = self.tx.lock().await;
-            let tx = guard
-                .as_ref()
-                .ok_or_else(|| Error::Internal("transaction already finished".into()))?;
-            tx.execute(sql, libsql::params_from_iter(vals))
-                .await
-                .map_err(map_libsql_err)
-        })
-    }
-
-    fn execute_batch<'a>(&'a self, sql: &'a str) -> DbFuture<'a, ()> {
-        Box::pin(async move {
-            let guard = self.tx.lock().await;
-            let tx = guard
-                .as_ref()
-                .ok_or_else(|| Error::Internal("transaction already finished".into()))?;
-            tx.execute_batch(sql).await.map_err(map_libsql_err)?;
-            Ok(())
-        })
-    }
-
-    fn query<'a>(&'a self, sql: &'a str, params: &'a [SqlValue]) -> DbFuture<'a, Vec<SqlRow>> {
-        let vals: Vec<libsql::Value> = params.iter().map(to_libsql_value).collect();
-        Box::pin(async move {
-            let guard = self.tx.lock().await;
-            let tx = guard
-                .as_ref()
-                .ok_or_else(|| Error::Internal("transaction already finished".into()))?;
-            let rows = tx
-                .query(sql, libsql::params_from_iter(vals))
-                .await
-                .map_err(map_libsql_err)?;
-            collect_libsql_rows(rows).await
-        })
-    }
-
-    fn last_insert_rowid<'a>(&'a self) -> DbFuture<'a, i64> {
-        Box::pin(async move {
-            let row = self.query_one("SELECT last_insert_rowid()", &[]).await?;
-            row.get(0)
-        })
-    }
-}
-
-#[cfg(feature = "turso")]
-impl DbTransaction for LibsqlTransaction {
-    fn commit(self: Box<Self>) -> DbFuture<'static, ()> {
-        Box::pin(async move {
-            let mut guard = self.tx.lock().await;
-            let tx = guard
-                .take()
-                .ok_or_else(|| Error::Internal("transaction already finished".into()))?;
-            tx.commit().await.map_err(map_libsql_err)
-        })
-    }
-
-    fn rollback(self: Box<Self>) -> DbFuture<'static, ()> {
-        Box::pin(async move {
-            let mut guard = self.tx.lock().await;
-            let tx = guard
-                .take()
-                .ok_or_else(|| Error::Internal("transaction already finished".into()))?;
-            tx.rollback().await.map_err(map_libsql_err)
-        })
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1909,30 +1615,8 @@ mod tests {
         let _ = std::fs::remove_file(format!("{}-shm", path.display()));
     }
 
-    #[cfg(not(feature = "turso"))]
-    #[tokio::test]
-    async fn libsql_config_explains_feature_flag_when_turso_disabled() {
-        let cfg = DatabaseConfig::Libsql(LibsqlConfig {
-            url: "libsql://grace-org.turso.io".into(),
-            auth_token: "tok".into(),
-        });
-        let err = cfg.build().await.unwrap_err();
-        assert!(
-            err.to_string().contains("--features turso"),
-            "unexpected error: {err}"
-        );
-    }
-
     #[test]
-    fn database_config_parses_urls_and_redacts_auth_token() {
-        let cfg = LibsqlConfig {
-            url: "libsql://grace-org.turso.io".into(),
-            auth_token: "eyJhbGciOiJFZERTQSJ9.super-secret".into(),
-        };
-        let dbg = format!("{cfg:?}");
-        assert!(!dbg.contains("super-secret"));
-        assert!(dbg.contains("[redacted]"));
-
+    fn database_config_parses_sqlite_urls_and_rejects_unsupported_schemes() {
         let local = DatabaseConfig::from_env_with_overrides(
             PathBuf::from("/tmp/default.db"),
             DatabaseEnvOverrides {
@@ -1950,15 +1634,6 @@ mod tests {
         )
         .unwrap();
         assert!(matches!(mem, DatabaseConfig::InMemory));
-
-        let turso = DatabaseConfig::from_env_with_overrides(
-            PathBuf::from("/tmp/default.db"),
-            DatabaseEnvOverrides {
-                url: Some("libsql://grace-org.turso.io".into()),
-            },
-        )
-        .unwrap();
-        assert!(matches!(turso, DatabaseConfig::Libsql(_)));
 
         let pg = DatabaseConfig::from_env_with_overrides(
             PathBuf::from("/tmp/default.db"),
@@ -2005,7 +1680,7 @@ mod tests {
             "remote-sim"
         }
         fn describe(&self) -> String {
-            "remote-sim (simulated libsql)".into()
+            "remote-sim (simulated remote backend)".into()
         }
         fn is_remote(&self) -> bool {
             true

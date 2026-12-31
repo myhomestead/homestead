@@ -10,10 +10,6 @@ readme = "../../README.md"
 keywords = ["sqlite", "baas", "aep", "permissions", "ai-agents"]
 categories = ["database", "web-programming"]
 
-[features]
-default = []
-turso = ["dep:libsql"]
-
 [dependencies]
 serde.workspace = true
 serde_json.workspace = true
@@ -31,4 +27,3 @@ serde_yaml_ng.workspace = true
 tokio.workspace = true
 ureq.workspace = true
 url.workspace = true
-libsql = { workspace = true, optional = true }

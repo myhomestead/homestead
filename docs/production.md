@@ -200,50 +200,28 @@ sudo journalctl -u homestead -f
 
 ---
 
-## Pluggable database storage (Turso / libSQL)
+## Ephemeral containers with Litestream + Cloudflare R2
 
-By default, Homestead embeds SQLite locally with zero external dependencies. When deploying Homestead on stateless containers (such as **Cloudflare Containers**, Fly.io, Railway, or multi-replica Docker/Kubernetes) where a local disk volume is unavailable or undesirable, you can build Homestead with the opt-in `turso` Cargo feature and connect to a remote **Turso** (`libsql://...`) or self-hosted `sqld` (`https://...`) database:
+When deploying Homestead on ephemeral single-writer containers—such as **Cloudflare Containers** (where each tenant's Durable Object guarantees strictly one active container instance at a time) or Fly.io / Railway with object-storage persistence—you can keep Homestead's fast local SQLite engine intact by pairing it with [Litestream](https://litestream.io) and Cloudflare R2 (or S3):
 
 ```sh
-# 1. Build with optional Turso / libSQL support (not compiled into default builds)
-cargo build --release -p homestead-cli --features turso
+#!/bin/sh
+set -e
 
-# 2. Configure remote database + R2 blobs + CORS for a separate-origin SPA
-export HOMESTEAD_DATABASE_URL="libsql://my-app-org.turso.io"
-export HOMESTEAD_DATABASE_AUTH_TOKEN="<turso-auth-token>"
-export HOMESTEAD_SUPERUSER_EMAIL="admin@example.com"
-export HOMESTEAD_SUPERUSER_PASSWORD="<strong-password>"
+# 1. Restore latest SQLite state from R2 on cold start (no-op on first boot)
+litestream restore -if-replica-exists -o /data/homestead.db /data/homestead.db
 
-# Optional: offload uploaded files to Cloudflare R2 / S3
-export HOMESTEAD_BLOB_BACKEND="r2"
-export HOMESTEAD_BLOB_S3_BUCKET="my-app-blobs"
-export HOMESTEAD_BLOB_S3_ENDPOINT="https://<account-id>.r2.cloudflarestorage.com"
-export HOMESTEAD_BLOB_S3_REGION="auto"
-export HOMESTEAD_BLOB_S3_ACCESS_KEY_ID="<r2-access-key-id>"
-export HOMESTEAD_BLOB_S3_SECRET_ACCESS_KEY="<r2-secret-access-key>"
-
-homestead serve \
-  --listen 0.0.0.0:8787 \
-  --origin https://api.example.com \
-  --cors-origins https://app.example.com
+# 2. Run standard Homestead on local SQLite while Litestream streams WAL frames to R2
+exec litestream replicate -exec \
+  "homestead serve --db /data/homestead.db --listen 0.0.0.0:8787 --origin https://api.example.com"
 ```
 
-### Multi-replica synchronization and backups
+### Recommended pairing for 100% Cloudflare deployments
 
-When `HOMESTEAD_DATABASE_URL` points to a remote database (`libsql://`, `http://`, or `https://`), Homestead automatically enables multi-replica coordination with zero extra brokers:
-
-- **Real-time SSE and schema propagation:** A lightweight background poller checks `changes.seq` and collection schema fingerprints every `1000ms` (configurable via `HOMESTEAD_REMOTE_POLL_INTERVAL_MS`, or `0` to disable) and wakes local `/v1/changes:stream`, `/v1/changes?wait=...`, MCP subscriptions, and outbox dispatchers when a peer replica commits a write.
-- **Bounded cache TTL:** In-memory group membership and compiled CEL policy caches automatically expire after `5000ms` (configurable via `HOMESTEAD_REMOTE_CACHE_TTL_MS`) and invalidate immediately whenever the poller detects peer writes. Local SQLite deployments keep zero-TTL caching with instant in-process invalidation.
-- **Backups:** Local SQLite `VACUUM INTO` snapshot/restore commands return `FAILED_PRECONDITION` on remote databases; use your Turso / `sqld` provider's point-in-time recovery and native snapshots instead.
-
-### Stateless cloud container example (Cloudflare Containers + Turso + R2)
-
-Pair a static SPA on Cloudflare Pages/Workers Assets with a stateless Homestead container backed by Turso + Cloudflare R2:
-
-- **Database:** Turso (`HOMESTEAD_DATABASE_URL=libsql://...`, `HOMESTEAD_DATABASE_AUTH_TOKEN`)
-- **Blobs:** Cloudflare R2 (`HOMESTEAD_BLOB_BACKEND=r2`, `HOMESTEAD_BLOB_S3_*`)
-- **Transactional email:** Register `auth_invite_created` / `auth_password_reset_requested` / `auth_email_verification_requested` HTTP hooks pointing to a small Cloudflare Worker using Cloudflare Email Service (or Resend/Postmark).
-- **Frontend:** Host the SPA on your custom domain and allowlist it with `--cors-origins https://app.example.com` (or serve it directly from Homestead with `--public-dir`).
+- **Database replication:** Litestream streams SQLite WAL frames to R2 (`db/` prefix). Offload uploaded files to R2 via `HOMESTEAD_BLOB_BACKEND=r2` (`blobs/` prefix) so `homestead.db` stays small and cold-start restores complete in hundreds of milliseconds.
+- **Graceful shutdown (`SIGTERM`):** `homestead serve` handles `SIGTERM` (and `SIGINT`), draining in-flight HTTP requests (bounded by `HOMESTEAD_SHUTDOWN_TIMEOUT_SECS`, default `10s`) and flushing local SQLite WAL state so Litestream completes its final R2 sync cleanly before the container sleeps.
+- **Single-writer guarantee:** Always route each SQLite database to a single active container instance (for example, one Durable Object per tenant via `env.HOMESTEAD.getByName(tenantId)` on Cloudflare Containers).
+- **Custom database backends (Rust library):** Embedders using `homestead-server` can also plug in any custom [`homestead_core::DbBackend`] via `HomesteadConfig::with_db_backend` or `ServeOptions::db_backend`; remote backends automatically enable multi-replica change/schema polling (`HOMESTEAD_REMOTE_POLL_INTERVAL_MS`, default `1000ms`) and bounded cache TTLs (`HOMESTEAD_REMOTE_CACHE_TTL_MS`, default `5000ms`).
 
 ---
 

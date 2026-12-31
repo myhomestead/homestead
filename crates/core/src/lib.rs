@@ -63,11 +63,8 @@ pub use blob_store::{
 };
 pub use db::{
     DatabaseConfig, DatabaseEnvOverrides, DbBackend, DbConn, DbExecutor, DbExecutorExt, DbFuture,
-    DbTransaction, DbTx, FromSqlValue, LibsqlConfig, SqlDialect, SqlRow, SqlValue, SqliteBackend,
-    ToSqlParam,
+    DbTransaction, DbTx, FromSqlValue, SqlDialect, SqlRow, SqlValue, SqliteBackend, ToSqlParam,
 };
-#[cfg(feature = "turso")]
-pub use db::LibsqlBackend;
 pub use device_flow::{
     ApproveDeviceInput, DeviceAuthorizationInfo, DeviceAuthorizationStart, DEVICE_GRANT_TYPE,
 };
