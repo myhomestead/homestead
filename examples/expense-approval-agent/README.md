@@ -54,11 +54,40 @@ HOMESTEAD_URL=http://localhost:8787 HOMESTEAD_WORKER_TOKEN=hbw_... \
 HOMESTEAD_URL=http://localhost:8787 node examples/expense-approval-agent/demo.mjs
 ```
 
+## Run the Pull Worker in Go
+
+To use the standard library Go worker instead of `worker.mjs`, run the server and setup in terminals 1 and 2 above. Set `HOMESTEAD_WORKER_TOKEN` to `tokens.worker` from that setup in terminal 3. Use the same `HOMESTEAD_URL` as setup (default `http://127.0.0.1:8787`).
+
+Run these commands from the repository root with Go 1.22 or later.
+
+```sh
+cd examples/expense-approval-agent/go-worker
+go test ./...
+go build .
+./go-worker
+```
+
+In terminal 4, use `tokens.agent` from setup as `HOMESTEAD_AGENT_TOKEN` and request approval for the seeded laptop.
+
+```sh
+curl -i -X PATCH "${HOMESTEAD_URL:-http://127.0.0.1:8787}/v1/expenses/exp-laptop" \
+  -H "Authorization: Bearer $HOMESTEAD_AGENT_TOKEN" \
+  -H "Content-Type: application/merge-patch+json" \
+  -d '{"status":"approved"}'
+```
+
+Expect HTTP 202. Approve the proposal in the Admin Console's Review Inbox. The worker stamps `policy_check` on recheck and rejects amounts over $5,000. The first payout attempt simulates a retryable 503 unless you set `SIMULATE_FAILURE=0`. The next attempt records a single payout and marks the expense paid.
+
+The worker reserves each `invocation_id` as the payout record ID. If the expense update failed after the payout was saved, a retry sees HTTP 409 for that ID and finishes the update. Ctrl+C or SIGTERM stops new polls and lets the current delivery finish.
+
+Run only one implementation for the example. Keep `demo.mjs` stopped while testing Go. It runs setup again, rotates the worker token and starts its own JavaScript worker.
+
 ## Files
 
 - [`homestead.yaml`](homestead.yaml) — Declarative Blueprint manifest defining collections, CEL policies, `groups/finance`, worker, agent scopes, hooks, and seed data
 - [`setup.mjs`](setup.mjs) — Repeatable, idempotent API setup script
 - [`worker.mjs`](worker.mjs) — Pull Worker implementing `before_update` (`recheck_on_approval`) and retry-safe, `invocation_id`-deduplicated `after_update` payouts
+- [`go-worker/`](go-worker/) — Standalone Go implementation of the two expense hooks, with no third-party dependencies
 - [`activity.mjs`](activity.mjs) — Activity trail helper combining Proposals, Operations, Record Revisions, and Invocations
 - [`demo.mjs`](demo.mjs) — End-to-end runnable demo script
 - [`demo.test.mjs`](demo.test.mjs) — Automated Node regression test run in CI

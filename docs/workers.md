@@ -91,6 +91,8 @@ A Pull Worker connects outbound to Homestead over HTTP long-poll using an `hbw_`
 
 ### Pull Worker HTTP protocol for any language
 
+The [Go expense worker](https://github.com/myhomestead/homestead/tree/main/examples/expense-approval-agent#run-the-pull-worker-in-go) shows how to poll, recheck an approval and deduplicate retries using only `net/http` and the Go standard library. It uses the worker token for leases and the scoped invocation token for record writes.
+
 Write a Pull Worker in Python, Go, Rust, or any other language using four JSON routes authenticated with `Authorization: Bearer hbw_...`:
 
 | Route | Purpose |
