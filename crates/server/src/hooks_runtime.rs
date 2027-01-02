@@ -1152,6 +1152,50 @@ pub fn start(hub: Arc<Hub>) {
             }
         }
     });
+
+    // Periodic retention sweep for completed invocations so the invocations table
+    // stays bounded. Configurable via HOMESTEAD_INVOCATION_RETENTION_DAYS (default 14; 0 disables).
+    let retention_secs: i64 = std::env::var("HOMESTEAD_INVOCATION_RETENTION_DAYS")
+        .ok()
+        .and_then(|v| v.trim().parse::<i64>().ok())
+        .map(|days| days.saturating_mul(24 * 60 * 60))
+        .unwrap_or(homestead_core::DEFAULT_INVOCATION_RETENTION_SECS);
+    if retention_secs > 0 {
+        let weak_prune = Arc::downgrade(&hub);
+        tokio::spawn(async move {
+            let start_at = tokio::time::Instant::now() + Duration::from_secs(60);
+            let mut tick = tokio::time::interval_at(start_at, Duration::from_secs(3600));
+            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            loop {
+                tick.tick().await;
+                let Some(hub) = weak_prune.upgrade() else {
+                    break;
+                };
+                let mut total_pruned = 0usize;
+                for _ in 0..10 {
+                    match hub.store.prune_completed_invocations(
+                        retention_secs,
+                        homestead_core::DEFAULT_INVOCATION_PRUNE_BATCH,
+                    ) {
+                        Ok(n) => {
+                            total_pruned += n;
+                            if n < homestead_core::DEFAULT_INVOCATION_PRUNE_BATCH {
+                                break;
+                            }
+                            tokio::task::yield_now().await;
+                        }
+                        Err(e) => {
+                            eprintln!("invocation retention prune failed: {e}");
+                            break;
+                        }
+                    }
+                }
+                if total_pruned > 0 {
+                    eprintln!("pruned {total_pruned} expired completed invocation(s) (retention_secs={retention_secs})");
+                }
+            }
+        });
+    }
 }
 
 // ── Declarative `transport: "ai"` Execution Helpers ─────────────────────────

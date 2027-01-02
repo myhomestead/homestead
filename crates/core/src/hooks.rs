@@ -185,7 +185,15 @@ CREATE INDEX IF NOT EXISTS invocations_ai_queue
     WHERE transport = 'ai' AND mode = 'async' AND status IN ('pending', 'leased');
 CREATE INDEX IF NOT EXISTS invocations_by_target
     ON invocations (target_kind, target_id, create_time DESC);
+CREATE INDEX IF NOT EXISTS invocations_terminal_retention
+    ON invocations (complete_time, update_time)
+    WHERE status IN ('succeeded', 'failed', 'dead_letter', 'timed_out');
 "#;
+
+/// Default retention window for completed hook/action/schedule invocations (14 days).
+pub const DEFAULT_INVOCATION_RETENTION_SECS: i64 = 14 * 24 * 60 * 60;
+/// Maximum terminal invocation rows deleted per retention batch to keep SQLite write locks short.
+pub const DEFAULT_INVOCATION_PRUNE_BATCH: usize = 1000;
 
 /// Recursion metadata attached to `hook_invocation` tokens (`hbi_`).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -4666,6 +4674,35 @@ impl Store {
         Ok(count)
     }
 
+    /// Deletes up to `max_rows` terminal invocations (`succeeded`, `failed`,
+    /// `dead_letter`, or `timed_out`) whose completion/update timestamp is at or
+    /// before `now - retention_secs`. Active (`pending` / `leased`) invocations
+    /// are never removed.
+    pub fn prune_completed_invocations(
+        &self,
+        retention_secs: i64,
+        max_rows: usize,
+    ) -> Result<usize> {
+        if max_rows == 0 {
+            return Ok(0);
+        }
+        let cutoff = timefmt::after(-retention_secs.max(0));
+        let limit = max_rows.min(i64::MAX as usize) as i64;
+        let conn = self.conn();
+        let deleted = conn.execute(
+            "DELETE FROM invocations
+             WHERE id IN (
+                 SELECT id FROM invocations
+                 WHERE status IN ('succeeded', 'failed', 'dead_letter', 'timed_out')
+                   AND COALESCE(complete_time, update_time) <= ?1
+                 ORDER BY COALESCE(complete_time, update_time) ASC
+                 LIMIT ?2
+             )",
+            params![cutoff, limit],
+        )?;
+        Ok(deleted)
+    }
+
     /// Re-enqueues a terminal async invocation (`failed`, `dead_letter`, or `timed_out`) for immediate retry.
     pub fn replay_invocation(&self, id: &str) -> Result<Invocation> {
         let id = id.trim().strip_prefix("invocations/").unwrap_or(id.trim());
@@ -5672,5 +5709,76 @@ mod tests {
         assert_eq!(verify_leased.len(), 1);
         assert_eq!(verify_leased[0].kind, "auth_email_verification_requested");
         assert_eq!(verify_leased[0].payload["verification_token"], verify.token);
+    }
+
+    #[test]
+    fn prune_completed_invocations_reclaims_only_expired_terminal_rows() {
+        let store = Store::open_in_memory().unwrap();
+        let old_ts = timefmt::after(-30 * 24 * 60 * 60);
+        let fresh_ts = timefmt::after(-60);
+
+        let insert_row = |id: &str, status: &str, ts: &str, complete: Option<&str>| {
+            let conn = store.conn();
+            conn.execute(
+                "INSERT INTO invocations (
+                    id, kind, mode, target_kind, target_id, transport, worker_id,
+                    status, attempt, max_attempts, next_attempt_time,
+                    actor_path, payload_json, create_time, update_time, complete_time
+                 ) VALUES (
+                    ?1, 'after_update', 'async', 'hook', 'hk_1', 'pull', 'w1',
+                    ?2, 1, 5, ?3,
+                    'users/u1', '{}', ?3, ?3, ?4
+                 )",
+                params![id, status, ts, complete],
+            )
+            .unwrap();
+        };
+
+        // Expired terminal rows (all 4 terminal statuses)
+        insert_row("inv_old_ok", "succeeded", &old_ts, Some(&old_ts));
+        insert_row("inv_old_fail", "failed", &old_ts, Some(&old_ts));
+        insert_row("inv_old_dlq", "dead_letter", &old_ts, Some(&old_ts));
+        insert_row("inv_old_to", "timed_out", &old_ts, None);
+
+        // Fresh terminal row within retention window
+        insert_row("inv_fresh_ok", "succeeded", &fresh_ts, Some(&fresh_ts));
+
+        // Old active rows must NEVER be pruned
+        insert_row("inv_old_pending", "pending", &old_ts, None);
+        insert_row("inv_old_leased", "leased", &old_ts, None);
+
+        // Respect batch limit first
+        let batch1 = store
+            .prune_completed_invocations(DEFAULT_INVOCATION_RETENTION_SECS, 2)
+            .unwrap();
+        assert_eq!(batch1, 2);
+
+        // Remaining 2 expired terminal rows get pruned on next pass
+        let batch2 = store
+            .prune_completed_invocations(DEFAULT_INVOCATION_RETENTION_SECS, 10)
+            .unwrap();
+        assert_eq!(batch2, 2);
+
+        // Third pass deletes nothing
+        let batch3 = store
+            .prune_completed_invocations(DEFAULT_INVOCATION_RETENTION_SECS, 10)
+            .unwrap();
+        assert_eq!(batch3, 0);
+
+        // Verify surviving rows are exactly fresh terminal + active rows
+        let remaining: Vec<String> = {
+            let conn = store.conn();
+            let mut stmt = conn
+                .prepare("SELECT id FROM invocations ORDER BY id ASC")
+                .unwrap();
+            stmt.query_map([], |r| r.get(0))
+                .unwrap()
+                .map(|r| r.unwrap())
+                .collect()
+        };
+        assert_eq!(
+            remaining,
+            vec!["inv_fresh_ok", "inv_old_leased", "inv_old_pending"]
+        );
     }
 }
