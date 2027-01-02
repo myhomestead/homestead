@@ -82,7 +82,8 @@ pub use hooks::{
     ExecutionMode, FailurePolicy, Hook, HookEvent, HookSummary, HookTokenMeta, Invocation,
     InvocationStatus, ListInvocationsParams, OutboxEventContext, Schedule, ScheduleTargetKind,
     TokenMode, TransportKind, UpdateActionInput, UpdateHookInput, UpdateScheduleInput,
-    UpdateWorkerInput, Worker, DEFAULT_MAX_TRIGGER_DEPTH, HARD_MAX_TRIGGER_DEPTH,
+    UpdateWorkerInput, Worker, DEFAULT_INVOCATION_PRUNE_BATCH, DEFAULT_INVOCATION_RETENTION_SECS,
+    DEFAULT_MAX_TRIGGER_DEPTH, HARD_MAX_TRIGGER_DEPTH,
     REDACTED_SECRET_PLACEHOLDER,
 };
 pub use manifest::{
